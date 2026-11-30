@@ -1,7 +1,7 @@
 {
   "generated_at": "2026-09-23T09:52:30Z",
   "generated_from_commit": "c4f7f3e520048e70bce21422d5e67fe2638922e3",
-  "maintenance_note": "2026-09-28: точки входа, оперблок, карта врача, назначения и прямые импорты DAO актуализированы для rework (этапы 2–4); остальная карта отражает исходный коммит генерации.",
+  "maintenance_note": "2026-09-28: уточнены точки входа, оперблок, карта врача, назначения и импорты DAO. 2026-11-30: исправлены ссылки на символы карты пациента и процесса репликации. Базовый снимок соответствует коммиту генерации.",
   "scope": [
     "run_*.py",
     "app/",
@@ -264,8 +264,8 @@
       "path": "ui/rem_card_sectors",
       "role": "Общие секции карты пациента для показателей, ИВЛ, жидкостей, назначений, событий, лаборатории, процедур, баланса и печати.",
       "entrypoints": [
-        "ui/shared/remcard_layout.py#RemCardLayout",
-        "ui/rem_card_sectors/lab_analysis_dialog.py#LabAnalysisDialog"
+        "ui/shared/remcard_layout.py#RemCardLayoutManager",
+        "ui/rem_card_sectors/lab_analysis_dialog.py#AddLabAnalysisDialog"
       ],
       "tests": [
         "tests/test_sector_ivl_mode_parameter_layout.py",
@@ -278,11 +278,11 @@
       "evidence": [
         {
           "path": "ui/shared/remcard_layout.py",
-          "symbol": "RemCardLayout"
+          "symbol": "RemCardLayoutManager"
         },
         {
           "path": "ui/rem_card_sectors/lab_analysis_dialog.py",
-          "symbol": "LabAnalysisDialog"
+          "symbol": "AddLabAnalysisDialog"
         },
         {
           "path": "ui/rem_card_sectors/s_print/builder.py",
@@ -590,7 +590,7 @@
       "role": "Поддерживает локальную SQLite-реплику только для чтения через отдельный worker и Backup API. Контролирует готовность и свежесть, учитывает блокировку снимка и повторяет синхронизацию после временных ошибок.",
       "entrypoints": [
         "app/local_replica_sync.py#LocalReplicaSync",
-        "app/local_replica_worker.py#main"
+        "app/local_replica_worker.py#_worker_main"
       ],
       "tests": [
         "tests/test_local_replica_sync.py",

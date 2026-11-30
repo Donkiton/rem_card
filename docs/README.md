@@ -8,12 +8,12 @@
 
 Ниже — подробные технические регламенты и исторические материалы, преимущественно на русском.
 
-Интерфейс и состав поставки **5.1.0**: один `RemCard.exe` с четырьмя ролями и `RemCardUpdater.exe`. [Интерактивная карта архитектуры](https://donkiton.github.io/rem_card/codemap/codemap.html) обновлена для единого входа, допуска сессий и фоновой проверки базы.
+Поставка RemCard 5.1 включает `RemCard.exe` с четырьмя ролями и `RemCardUpdater.exe`. [Интерактивная карта архитектуры](https://donkiton.github.io/rem_card/codemap/codemap.html) показывает единый вход, допуск сессий, фоновую проверку базы и основные потоки данных.
 
 ## Действующие регламенты
 
 - [public_release_automation.md](public_release_automation.md) - автоматическое обновление сайта и README через подписанные PR после публикации GitHub Release; одноразовая настройка GitHub App.
-- [windows_installer.md](windows_installer.md) - канонические исходники WPF-установщика, сборка из принятого full ZIP, изолированная приёмка и отложенное требование русского/английского для следующего выпуска.
+- [windows_installer.md](windows_installer.md) - исходники WPF-установщика, сборка из принятого full ZIP и изолированная приёмка обоих языков.
 - `versioning.md` - версия, changelog и full release-сборка.
 - `auto_update.md` - full-update, безопасная публикация в локальный и сетевой `UPD`, правила updater.
 - `how_to_build_and_update.md` - простая пошаговая инструкция сборки и публикации для владельца проекта.
@@ -29,6 +29,7 @@
 - [analytics_clinical_contract.md](analytics_clinical_contract.md) - периоды, источники, определения показателей, когорты и детализация аналитики РАО и оперблока.
 - [analytics_implementation_matrix.md](analytics_implementation_matrix.md) - состав реализованной аналитики и результаты проверок на момент её внедрения.
 - [runtime_log_storage.md](runtime_log_storage.md) - сегменты технических логов, сроки хранения, бюджет объёма и границы автоматической очистки.
+- [database_operation_diagnostics.md](database_operation_diagnostics.md) - диагностика чтения и записи SQLite, загрузки назначений и резервирования.
 - [medical_audit_log.md](medical_audit_log.md) - отдельный аудит изменений медицинских таблиц и его ограничения.
 - `crash_reporting.md` - размещение обычных логов, структурированные аварийные отчёты, обработка и срок хранения 180 дней.
 - `metric_aggregation.md` - минутные сводки штатных метрик, сохранение аномалий, временная диагностика и независимый откат второго этапа.

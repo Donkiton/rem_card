@@ -20,7 +20,10 @@ RELEASE_END = "<!-- remcard:release:end -->"
 VERSION_START = "<!-- remcard:version:start -->"
 VERSION_END = "<!-- remcard:version:end -->"
 VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-BADGE_RE = re.compile(r'(<a href="VERSION">)v' + VERSION_PATTERN + r"(</a>)")
+RELEASES_URL = "https://github.com/Donkiton/rem_card/releases"
+BADGE_RE = re.compile(
+    rf'<a href="{re.escape(RELEASES_URL)}/tag/v{VERSION_PATTERN}">v{VERSION_PATTERN}</a>'
+)
 METADATA_KEYS = {
     "schema_version", "version", "tag_name", "published_at", "release_url",
     "installer_url", "archive_url", "checksums_url", "source_commit", "changes",
@@ -109,10 +112,9 @@ def validate_metadata(metadata: dict) -> datetime:
     if published.tzinfo is None:
         raise PublicReleaseError("published_at must include a timezone")
 
-    repository_url = "https://github.com/Donkiton/rem_card/releases"
-    download_url = f"{repository_url}/download/v{version}"
+    download_url = f"{RELEASES_URL}/download/v{version}"
     expected_urls = {
-        "release_url": f"{repository_url}/tag/v{version}",
+        "release_url": f"{RELEASES_URL}/tag/v{version}",
         "installer_url": f"{download_url}/RemCard-Setup-{version}.exe",
         "archive_url": f"{download_url}/RemCard_{version}_full.zip",
         "checksums_url": f"{download_url}/SHA256SUMS.txt",
@@ -212,9 +214,9 @@ def render_documents(root: Path, metadata: dict) -> list[Path]:
             updated = _replace_region(text, RELEASE_START, RELEASE_END, body, inline=False)
             if kind == "readme":
                 if len(BADGE_RE.findall(updated)) != 1:
-                    raise PublicReleaseError(f"Expected one bounded VERSION badge in {relative}")
+                    raise PublicReleaseError(f"Expected one release badge in {relative}")
                 updated = BADGE_RE.sub(
-                    lambda match: match[1] + "v" + metadata["version"] + match[2], updated
+                    f'<a href="{metadata["release_url"]}">{metadata["tag_name"]}</a>', updated
                 )
         planned.append((path, updated.encode("utf-8")))
     metadata_path = _allowed_path(root, Path("docs/public_release.json"))
