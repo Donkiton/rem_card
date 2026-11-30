@@ -64,7 +64,7 @@ def unmanaged(text: str, kind: str) -> str:
     )
     text = text.split(start, 1)[0] + start + end + text.split(end, 1)[1]
     if kind == "readme":
-        text = renderer.BADGE_RE.sub(r"\g<1>v0.0.0\g<2>", text)
+        text = renderer.BADGE_RE.sub("<release-badge>", text)
     return text
 
 
@@ -81,6 +81,9 @@ def test_future_release_only_changes_allowed_regions_and_paths(document_root: Pa
         assert unmanaged(old, kind) == unmanaged(new, kind), relative
         assert old.count("5.1.0") == new.count("5.1.0"), relative
         assert "5.1.21" in region(new, kind), relative
+        if kind == "readme":
+            badge = renderer.BADGE_RE.search(new)
+            assert badge and badge[0] == f'<a href="{metadata["release_url"]}">{metadata["tag_name"]}</a>'
         if kind != "features":
             assert metadata["installer_url"] in new
             assert metadata["archive_url"] in new
@@ -209,10 +212,10 @@ def test_invalid_metadata_is_rejected_without_writes(document_root: Path, metada
 def test_missing_or_duplicate_readme_badge_fails_before_write(document_root: Path, metadata: dict, duplicate: bool):
     path = document_root / "README.zh-CN.md"
     text = path.read_text(encoding="utf-8")
-    text = text + '\n<a href="VERSION">v5.1.20</a>' if duplicate else renderer.BADGE_RE.sub("", text)
+    text = text + "\n" + renderer.BADGE_RE.search(text)[0] if duplicate else renderer.BADGE_RE.sub("", text)
     path.write_text(text, encoding="utf-8")
     before = snapshot(document_root)
-    with pytest.raises(renderer.PublicReleaseError, match="VERSION badge"):
+    with pytest.raises(renderer.PublicReleaseError, match="release badge"):
         renderer.render_documents(document_root, metadata)
     assert snapshot(document_root) == before
 

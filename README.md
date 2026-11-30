@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="VERSION">v5.1.20</a> · Windows · Python 3.11 · PySide6 · SQLite<br>
+  <a href="https://github.com/Donkiton/rem_card/releases/tag/v5.1.20">v5.1.20</a> · Windows · Python 3.11 · PySide6 · SQLite<br>
   <a href="https://github.com/Donkiton/rem_card/releases">Релизы</a> ·
   <a href="#что-почитать">Документация</a> ·
   <a href="https://donkiton.github.io/rem_site/">Сайт</a> ·
