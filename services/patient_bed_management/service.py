@@ -319,7 +319,12 @@ class PatientBedManagementService:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError(f"Койка {admission_data['bed_number']} уже занята другим пользователем.")
-            self._insert_initial_active_status(cursor, admission_id, admission_dt_text)
+            admission_dt = self._parse_dt(admission_dt_text)
+            if admission_dt is not None and admission_dt.tzinfo is not None:
+                admission_dt = admission_dt.astimezone().replace(tzinfo=None)
+            shift_end = ShiftService.get_next_shift_start(datetime.fromisoformat(now))
+            if recovery_bed_stay or (admission_dt is not None and admission_dt < shift_end):
+                self._insert_initial_active_status(cursor, admission_id, admission_dt_text)
             if return_bed:
                 cursor.execute(
                     self._BED_SNAPSHOT_QUERY + " WHERE b.bed_number = ?",

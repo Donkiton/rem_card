@@ -445,28 +445,26 @@ class DoctorSnapshotHydrationMixin:
         request["snapshot"] = snapshot
         return request
 
-    def _apply_card_snapshot(self, request: dict):
-        if self._is_closing:
-            return
+    def _is_current_card_snapshot_request(self, request: dict) -> bool:
         request_id = request.get("request_id")
         if request_id is None and not request.get("from_cache"):
             logger.info(
                 "DoctorRemCardWidget discarded snapshot without request_id current_request_id=%s",
                 self._snapshot_request_id,
             )
-            return
+            return False
         if request_id is not None and request_id != self._snapshot_request_id:
             logger.info(
                 "DoctorRemCardWidget discarded stale snapshot request_id=%s current_request_id=%s",
                 request_id,
                 self._snapshot_request_id,
             )
-            return
+            return False
         if (
             int(request["admission_id"]) != int(self.admission_id or 0)
             or request["shift_date"] != self._current_date
         ):
-            return
+            return False
         if request.get("context_key") != self._current_snapshot_context_key(
             load_scope=request.get("load_scope", "full")
         ):
@@ -477,8 +475,12 @@ class DoctorSnapshotHydrationMixin:
                 request.get("context_key"),
                 self._current_snapshot_context_key(load_scope=request.get("load_scope", "full")),
             )
-            return
+            return False
+        return True
 
+    def _apply_card_snapshot(self, request: dict):
+        if self._is_closing or not self._is_current_card_snapshot_request(request):
+            return
         snapshot = dict(request.get("snapshot") or {})
         movement_is_current = getattr(getattr(self.layout_manager, "sector_events", None), "card_snapshot_is_current", None)
         if callable(movement_is_current) and not movement_is_current(self.admission_id, snapshot):

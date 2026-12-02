@@ -1553,6 +1553,7 @@ def _check_vitals_datetime_sort_normalizes_space_and_t(temp_root: str) -> tuple[
 
 def _check_future_admission_date_edit_repairs_status_and_card(temp_root: str) -> tuple[bool, str]:
     from datetime import datetime, timedelta
+    from unittest.mock import patch
 
     from rem_card.data.dao.db_manager import DatabaseManager
     from rem_card.data.dao.patient_dao import PatientDAO
@@ -1577,15 +1578,17 @@ def _check_future_admission_date_edit_repairs_status_and_card(temp_root: str) ->
         patient_dao = PatientDAO(manager)
         status_service = PatientStatusService(PatientStatusDAO(manager))
 
-        admission_id = bed_service.create_patient_and_admission(
-            {"full_name": "Future Date Patient"},
-            {
-                "bed_number": 1,
-                "history_number": "REG-FUTURE-DATE",
-                "admission_datetime": future_admission,
-                "patient_gender": "Мужской",
-            },
-        )
+        # Use the same medical day for saving and for the status check below.
+        with patch.object(bed_service, "_now_text", return_value=today_admission.isoformat(sep=" ")):
+            admission_id = bed_service.create_patient_and_admission(
+                {"full_name": "Future Date Patient"},
+                {
+                    "bed_number": 1,
+                    "history_number": "REG-FUTURE-DATE",
+                    "admission_datetime": future_admission,
+                    "patient_gender": "Мужской",
+                },
+            )
 
         status_service.ensure_initial_status(admission_id, shift_start, future_admission, user_id="REGRESSION")
         status_count = manager.fetch_one_remcard(
