@@ -445,26 +445,38 @@ class DoctorSnapshotHydrationMixin:
         request["snapshot"] = snapshot
         return request
 
-    def _is_current_card_snapshot_request(self, request: dict) -> bool:
+    @staticmethod
+    def _same_card_snapshot_load(previous_snapshot: dict, snapshot: dict) -> bool:
+        return (
+            bool(previous_snapshot)
+            and previous_snapshot.get("cache_key") == snapshot.get("cache_key")
+            and int(previous_snapshot.get("version") or 0) == int(snapshot.get("version") or 0)
+            and previous_snapshot.get("scope") == snapshot.get("scope")
+            and previous_snapshot.get("load_trace_id") == snapshot.get("load_trace_id")
+        )
+
+    def _apply_card_snapshot(self, request: dict):
+        if self._is_closing:
+            return
         request_id = request.get("request_id")
         if request_id is None and not request.get("from_cache"):
             logger.info(
                 "DoctorRemCardWidget discarded snapshot without request_id current_request_id=%s",
                 self._snapshot_request_id,
             )
-            return False
+            return
         if request_id is not None and request_id != self._snapshot_request_id:
             logger.info(
                 "DoctorRemCardWidget discarded stale snapshot request_id=%s current_request_id=%s",
                 request_id,
                 self._snapshot_request_id,
             )
-            return False
+            return
         if (
             int(request["admission_id"]) != int(self.admission_id or 0)
             or request["shift_date"] != self._current_date
         ):
-            return False
+            return
         if request.get("context_key") != self._current_snapshot_context_key(
             load_scope=request.get("load_scope", "full")
         ):
@@ -475,12 +487,8 @@ class DoctorSnapshotHydrationMixin:
                 request.get("context_key"),
                 self._current_snapshot_context_key(load_scope=request.get("load_scope", "full")),
             )
-            return False
-        return True
-
-    def _apply_card_snapshot(self, request: dict):
-        if self._is_closing or not self._is_current_card_snapshot_request(request):
             return
+
         snapshot = dict(request.get("snapshot") or {})
         movement_is_current = getattr(getattr(self.layout_manager, "sector_events", None), "card_snapshot_is_current", None)
         if callable(movement_is_current) and not movement_is_current(self.admission_id, snapshot):
@@ -508,14 +516,7 @@ class DoctorSnapshotHydrationMixin:
                 snapshot.get("version"),
             )
             return
-        if (
-            previous_snapshot
-            and not request.get("from_cache")
-            and previous_snapshot.get("cache_key") == snapshot.get("cache_key")
-            and int(previous_snapshot.get("version") or 0) == int(snapshot.get("version") or 0)
-            and previous_snapshot.get("scope") == snapshot.get("scope")
-            and previous_snapshot.get("load_trace_id") == snapshot.get("load_trace_id")
-        ):
+        if not request.get("from_cache") and self._same_card_snapshot_load(previous_snapshot, snapshot):
             logger.info(
                 "DoctorRemCardWidget skipped unchanged cached snapshot admission_id=%s scope=%s version=%s",
                 request.get("admission_id"),
