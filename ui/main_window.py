@@ -6,6 +6,7 @@ from .shared.navigation_widgets import WelcomeWidget
 from .shared.custom_title_bar import CustomTitleBar
 from .styles.theme import CUSTOM_DIALOG_RADIUS, BG_MAIN
 
+from datetime import datetime
 import os
 import sys
 import ctypes
@@ -24,6 +25,7 @@ from rem_card.app.foreground_activity import (
 )
 from rem_card.app.maintenance_activity import active_maintenance_snapshot, maintenance_task
 from rem_card.app.paths import get_icon_dir, get_role_lock_path
+from rem_card.app.report_cleanup import ReportCleanupSchedule, run_report_cleanup
 from rem_card.app.role_session_lock import RoleSessionLock
 from rem_card.app.sqlite_shared import active_sqlite_operation_snapshot
 from rem_card.app.roles import (
@@ -180,6 +182,7 @@ class MainWindow(QMainWindow):
             self._network_emergency_monitor = NetworkEmergencyMonitor(self)
 
         self._schedule_maintenance()
+        self._schedule_report_cleanup()
 
         is_max_saved = self.settings.value("is_maximized", False, type=bool)
         if is_max_saved:
@@ -1742,6 +1745,30 @@ class MainWindow(QMainWindow):
             self._schedule_maintenance()
             if hasattr(self.operblock_main, 'start_auto_refresh'):
                 QTimer.singleShot(0, self.operblock_main.start_auto_refresh)
+
+    def _schedule_report_cleanup(self):
+        schedule = ReportCleanupSchedule(datetime.now())
+        timer = QTimer(self)
+        timer.setInterval(15_000)
+
+        def check_schedule():
+            now = datetime.now()
+            if self._is_closing or not schedule.take_due(now):
+                return
+            if self._current_role_key() not in (ROLE_DOCTOR, ROLE_NURSE):
+                return
+            runtime = getattr(self.container, "runtime_context", None)
+            if getattr(runtime, "mode", None) != "network":
+                return
+            threading.Thread(
+                target=run_report_cleanup,
+                args=(runtime.baza_dir, now),
+                name="RemCardReportCleanup",
+                daemon=True,
+            ).start()
+
+        timer.timeout.connect(check_schedule)
+        timer.start()
 
     def _schedule_maintenance(self):
         from PySide6.QtCore import QTimer

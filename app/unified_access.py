@@ -172,6 +172,21 @@ class _ByteLock:
             os.close(fd)
 
 
+@contextmanager
+def try_exclusive_file_lock(path: Path) -> Iterator[bool]:
+    lock = _ByteLock(path, shared=False)
+    try:
+        acquired = lock.acquire(blocking=False)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) not in (32, 33):
+            raise
+        acquired = False
+    try:
+        yield acquired
+    finally:
+        lock.release()
+
+
 class MaintenanceLease:
     """Exclusive maintenance ownership of the shared session gate."""
 

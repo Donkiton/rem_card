@@ -112,6 +112,7 @@
     "tests/test_regression_runner_infrastructure.py",
     "tests/test_remcard_commit_snapshot.py",
     "tests/test_replica_blocked_diagnostics.py",
+    "tests/test_report_cleanup.py",
     "tests/test_report_vitals_slotting.py",
     "tests/test_runtime_log_storage.py",
     "tests/test_schema_migration_lock_wait.py",

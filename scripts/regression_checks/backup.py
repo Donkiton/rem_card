@@ -315,7 +315,7 @@ def _check_backup_count_limit_enforcement(temp_root: str) -> tuple[bool, str]:
 def _check_report_cleanup_uses_creation_age(temp_root: str) -> tuple[bool, str]:
     from datetime import datetime, timedelta
 
-    from rem_card.app import backup_and_cleanup
+    from rem_card.app import report_cleanup
 
     report_dir = os.path.join(temp_root, "reports")
     os.makedirs(report_dir, exist_ok=True)
@@ -332,7 +332,7 @@ def _check_report_cleanup_uses_creation_age(temp_root: str) -> tuple[bool, str]:
     os.utime(old_report, (fresh_modified_ts, fresh_modified_ts))
     os.utime(fresh_report, (fresh_modified_ts, fresh_modified_ts))
 
-    original_getctime = backup_and_cleanup.os.path.getctime
+    original_getctime = report_cleanup.os.path.getctime
     try:
         old_abs = os.path.abspath(old_report)
         fresh_abs = os.path.abspath(fresh_report)
@@ -345,10 +345,10 @@ def _check_report_cleanup_uses_creation_age(temp_root: str) -> tuple[bool, str]:
                 return fresh_created_ts
             return original_getctime(path)
 
-        backup_and_cleanup.os.path.getctime = fake_getctime
-        backup_and_cleanup._cleanup_old_report_files(report_dir, now - timedelta(days=7))
+        report_cleanup.os.path.getctime = fake_getctime
+        report_cleanup.cleanup_old_report_files(Path(report_dir), (now - timedelta(days=7)).timestamp())
     finally:
-        backup_and_cleanup.os.path.getctime = original_getctime
+        report_cleanup.os.path.getctime = original_getctime
 
     if os.path.exists(old_report):
         return False, "old report was not removed by creation age"
