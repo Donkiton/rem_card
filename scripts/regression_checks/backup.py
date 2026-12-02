@@ -82,7 +82,6 @@ def _with_isolated_daily_backup_paths(temp_root: str):
 
     values = {
         "ARCHIV_DIR": str(archiv_dir),
-        "REPORT_DIR": str(report_dir),
         "BACKUPS_RC_DIR": str(backups_dir),
         "BACKUPS_VALID_DIR": str(valid_dir),
         "BACKUP_HEALTH_DIR": str(health_dir),
