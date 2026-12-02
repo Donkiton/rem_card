@@ -32,6 +32,7 @@ def _movement_comment_text(status, reason_text):
 class SectorEvents(BaseSectorWidget):
     status_changed = Signal()
     snapshot_ready = Signal(object)
+    committed_snapshot_ready = Signal(object)
     SNAPSHOT_CACHE_LIMIT = 10
 
     def __init__(self, parent=None):
@@ -44,8 +45,12 @@ class SectorEvents(BaseSectorWidget):
         self.user_id = "USER" 
         self.role = "Врач" # По умолчанию
         self._is_editing_time = False # Флаг для блокировки автообновления при редактировании
-        self._post_status_refresh_pending = False
-        self._post_status_emit_pending = False
+        self._post_status_context = None
+        self._post_status_report = None
+        self._displayed_snapshot = None
+        self._committed_snapshot_version = 0
+        self._outcome_context_worker = None
+        self._outcome_context_request = None
         self._current_status = None
         self._status_write_pending = False
         self._snapshot_cache = OrderedDict()
@@ -243,6 +248,9 @@ class SectorEvents(BaseSectorWidget):
         context_changed = admission_id != self.admission_id or status_service is not self.status_service
         if context_changed:
             self._invalidate_refresh_context()
+            self._displayed_snapshot = None
+            self._committed_snapshot_version = 0
+            self._clear_post_status_refresh()
         if status_service is not self.status_service:
             self._snapshot_cache.clear()
         self.admission_id = admission_id
@@ -256,6 +264,9 @@ class SectorEvents(BaseSectorWidget):
         context_changed = shift_start != self.shift_start or shift_end != self.shift_end
         if context_changed:
             self._invalidate_refresh_context()
+            self._displayed_snapshot = None
+            self._committed_snapshot_version = 0
+            self._clear_post_status_refresh()
         self.shift_date = shift_date
         self.shift_start = shift_start
         self.shift_end = shift_end
@@ -282,25 +293,6 @@ class SectorEvents(BaseSectorWidget):
             return True
         return focused_widget == self.edit_reason_text
 
-    def _late_outcome_card_state(self, reference_dt=None):
-        if not (
-            self.admission_id
-            and self.status_service
-            and self.shift_start
-            and hasattr(self.status_service, "get_late_outcome_card_state")
-        ):
-            return {}
-        try:
-            return self.status_service.get_late_outcome_card_state(
-                self.admission_id,
-                self.shift_start,
-                reference_dt=reference_dt or datetime.now(),
-            ) or {}
-        except Exception as exc:
-            from rem_card.app.logger import logger
-            logger.warning("Failed to resolve late outcome card state: %s", exc)
-            return {}
-
     def _belongs_to_late_outcome_extension(self, event) -> bool:
         if not self._is_late_outcome_for_current_card(event):
             return False
@@ -322,6 +314,17 @@ class SectorEvents(BaseSectorWidget):
         shift_start = self.shift_start.isoformat() if self.shift_start else None
         shift_end = self.shift_end.isoformat() if self.shift_end else None
         return (int(self.admission_id), shift_start, shift_end, str(self.role or ""))
+
+    def _movement_context(self):
+        return self.status_service, self._cache_key()
+
+    def _displayed_current_event(self):
+        snapshot = self._displayed_snapshot or {}
+        return snapshot.get("current_status")
+
+    def card_snapshot_is_current(self, admission_id, snapshot):
+        version = int(snapshot.get("version") or snapshot.get("change_id") or 0)
+        return admission_id != self.admission_id or version >= self._committed_snapshot_version
 
     def _observed_change_id(self):
         getter = getattr(self.status_service, "get_observed_change_state", None)
@@ -413,13 +416,24 @@ class SectorEvents(BaseSectorWidget):
             dt_start.hide()
             return dt_start
 
-        dt_start = QDateTimeEdit(event.start_time)
-        dt_start.setDisplayFormat("HH:mm")
-        dt_start.setButtonSymbols(QDateTimeEdit.NoButtons)
-        dt_start.setFixedWidth(60)
-        set_widget_style(dt_start, "border: none; background: transparent; font-weight: bold;")
+        dt_start = self._create_time_edit(event.start_time)
         layout.addWidget(dt_start)
         return dt_start
+
+    @staticmethod
+    def _create_time_edit(value):
+        edit = QDateTimeEdit(value)
+        edit.setDisplayFormat("HH:mm")
+        # Qt 6.12 collapses the styled text area when NoButtons is used.
+        edit.setButtonSymbols(QDateTimeEdit.UpDownArrows)
+        set_widget_style(edit, """
+            QDateTimeEdit { border: none; background: transparent; font-weight: bold; }
+            QDateTimeEdit::up-button, QDateTimeEdit::down-button {
+                width: 0px; height: 0px; border: 0;
+            }
+        """)
+        edit.setMinimumWidth(max(60, edit.sizeHint().width()))
+        return edit
 
     def _add_time_separator(self, layout):
         sep = QLabel("-")
@@ -472,11 +486,7 @@ class SectorEvents(BaseSectorWidget):
         btn.setToolTip(tooltip)
 
     def _add_completed_event_controls(self, layout, event, dt_start, reason_edit, is_start_outside, is_end_outside, is_archive):
-        dt_end = QDateTimeEdit(event.end_time)
-        dt_end.setDisplayFormat("HH:mm")
-        dt_end.setButtonSymbols(QDateTimeEdit.NoButtons)
-        dt_end.setFixedWidth(60)
-        set_widget_style(dt_end, "border: none; background: transparent; font-weight: bold;")
+        dt_end = self._create_time_edit(event.end_time)
         layout.addWidget(dt_end)
 
         dt_start.dateTimeChanged.connect(lambda: setattr(self, '_is_editing_time', True))
@@ -704,10 +714,18 @@ class SectorEvents(BaseSectorWidget):
             return
         self._store_snapshot(snapshot)
         self._refresh_retry_count = 0
+        post_write = self._post_status_context == self._movement_context()
+        if post_write:
+            self._committed_snapshot_version = int(snapshot.get("version") or 0)
         # Do not replace an editor that the clinician started using during IO.
         if not self._is_editing_time and not self._status_write_pending and not self._is_focus_blocking_refresh():
             self._apply_snapshot(snapshot)
             self.snapshot_ready.emit(snapshot)
+        elif post_write:
+            self.snapshot_ready.emit(snapshot)
+        if post_write:
+            self.committed_snapshot_ready.emit(snapshot)
+            self._finish_post_status_refresh()
 
     @Slot(object)
     def _on_snapshot_failed(self, exc):
@@ -718,6 +736,8 @@ class SectorEvents(BaseSectorWidget):
         if not self._get_cached_snapshot():
             self._set_loading_state("Не удалось обновить события. Повторяем загрузку...")
         self._refresh_pending = True
+        if self._post_status_context == self._movement_context():
+            self._finish_post_status_refresh()
 
     @Slot()
     def _on_snapshot_finished(self):
@@ -738,34 +758,32 @@ class SectorEvents(BaseSectorWidget):
         super().showEvent(event)
 
     def _apply_snapshot(self, snapshot):
+        self._displayed_snapshot = snapshot
         events = list(snapshot.get("events") or [])
         is_archive = bool(snapshot.get("is_archive"))
         self._clear_history_rows()
         current_ev = self._populate_history_rows(events, is_archive)
         self._update_refresh_controls(current_ev, events, is_archive, snapshot=snapshot)
 
-    def _schedule_post_status_refresh(self, *, emit_status_changed: bool = True, delay_ms: int = 150):
-        if emit_status_changed:
-            self._post_status_emit_pending = True
-        if self._post_status_refresh_pending:
-            return
+    def _schedule_post_status_refresh(self, *, report_time=None):
+        self._post_status_context = self._movement_context()
+        self._post_status_report = report_time
+        self._is_editing_time = False
+        self.content_area.setEnabled(False)
+        self.refresh(force=True)
 
-        self._post_status_refresh_pending = True
+    def _clear_post_status_refresh(self):
+        if self._post_status_context is not None and not self._status_write_pending:
+            self.content_area.setEnabled(True)
+        self._post_status_context = None
+        self._post_status_report = None
 
-        def apply_refresh():
-            self._post_status_refresh_pending = False
-            should_emit = self._post_status_emit_pending
-            self._post_status_emit_pending = False
-            if not self.admission_id or not self.status_service:
-                return
-            try:
-                self.refresh(force=True)
-                if should_emit:
-                    self.status_changed.emit()
-            except RuntimeError:
-                return
-
-        QTimer.singleShot(delay_ms, apply_refresh)
+    def _finish_post_status_refresh(self):
+        report_time = self._post_status_report
+        self._clear_post_status_refresh()
+        self.status_changed.emit()
+        if report_time is not None:
+            self._show_outcome_report_reminder(report_time)
 
     def _update_buttons_state(self, current_status, is_archive=False, *, late_allowed=False):
         self._current_status = current_status
@@ -822,20 +840,20 @@ class SectorEvents(BaseSectorWidget):
             return
 
         if hasattr(self.status_service, "enqueue_change_status"):
-            self._set_status_write_pending(True)
-            current_event = (
-                self.status_service.get_current_status(self.admission_id)
-                if hasattr(self.status_service, "get_current_status")
-                else None
-            )
+            current_event = self._displayed_current_event()
             expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
             expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
             if current_event is not None and getattr(current_event, "status", None) == status:
                 self._handle_already_current_status(status)
                 return
+            context = self._movement_context()
+            self._set_status_write_pending(True)
 
             def on_success(result):
                 self._set_status_write_pending(False)
+                if context != self._movement_context():
+                    self.refresh(force=True)
+                    return
                 if result:
                     self.edit_reason_text.clear()
                     self._schedule_post_status_refresh()
@@ -846,6 +864,8 @@ class SectorEvents(BaseSectorWidget):
             def on_error(exc):
                 self._set_status_write_pending(False)
                 self.refresh(force=True)
+                if context != self._movement_context():
+                    return
                 CustomMessageBox.warning(self, "Ошибка", f"Ошибка смены статуса: {exc}")
 
             self.status_service.enqueue_change_status(
@@ -866,11 +886,7 @@ class SectorEvents(BaseSectorWidget):
             )
             return
 
-        current_event = (
-            self.status_service.get_current_status(self.admission_id)
-            if hasattr(self.status_service, "get_current_status")
-            else None
-        )
+        current_event = self._displayed_current_event()
         expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
         expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
         if current_event is not None and getattr(current_event, "status", None) == status:
@@ -892,19 +908,55 @@ class SectorEvents(BaseSectorWidget):
             self.refresh(force=True)
 
     def _handle_structured_outcome(self, status, base_comment: str):
-        context = {}
-        if hasattr(self.status_service, "get_admission_outcome_context"):
-            try:
-                context = self.status_service.get_admission_outcome_context(self.admission_id)
-            except Exception as exc:
-                CustomMessageBox.warning(self, "Ошибка", f"Не удалось загрузить данные госпитализации: {exc}")
-                self.refresh(force=True)
-                return
+        if self._outcome_context_worker is not None:
+            return
+        service, admission_id = self.status_service, self.admission_id
+        reference = datetime.now().replace(second=0, microsecond=0)
+        shift_start = self.shift_start if self._context_is_archive() else None
 
-        late_state = {}
-        if self.shift_end and self.shift_end < datetime.now():
-            reference = datetime.now().replace(second=0, microsecond=0)
-            late_state = self._late_outcome_card_state(reference)
+        def load_context():
+            get_context = getattr(service, "get_admission_outcome_context", None)
+            get_late_state = getattr(service, "get_late_outcome_card_state", None)
+            context = get_context(admission_id) if callable(get_context) else {}
+            late_state = (
+                get_late_state(admission_id, shift_start, reference_dt=reference)
+                if shift_start and callable(get_late_state) else {}
+            )
+            return dict(context or {}), dict(late_state or {})
+
+        self._outcome_context_request = (self._movement_context(), status, base_comment, self._displayed_current_event())
+        self._outcome_context_worker = worker = AsyncCallThread(load_context)
+        self.content_area.setEnabled(False)
+        worker.succeeded.connect(self._on_outcome_context_loaded)
+        worker.failed.connect(self._on_outcome_context_failed)
+        try:
+            worker.start()
+        except Exception as exc:
+            self._on_outcome_context_failed(exc)
+
+    def _take_outcome_context_request(self):
+        request = self._outcome_context_request
+        self._outcome_context_request = None
+        self._outcome_context_worker = None
+        self.content_area.setEnabled(not self._status_write_pending and self._post_status_context is None)
+        if request is not None and not self._refresh_closed and request[0] == self._movement_context():
+            return request
+        return None
+
+    @Slot(object)
+    def _on_outcome_context_failed(self, exc):
+        if self._take_outcome_context_request() is not None:
+            CustomMessageBox.warning(self, "Ошибка", f"Не удалось загрузить данные госпитализации: {exc}")
+            self.refresh(force=True)
+
+    @Slot(object)
+    def _on_outcome_context_loaded(self, result):
+        request = self._take_outcome_context_request()
+        if request is None:
+            return
+        movement_context, status, base_comment, current_event = request
+        context, late_state = result
+        if self._context_is_archive():
             if not late_state.get("eligible"):
                 CustomMessageBox.information(
                     self,
@@ -929,6 +981,9 @@ class SectorEvents(BaseSectorWidget):
             dialog = DeathOutcomeDialog(context, self.shift_date or datetime.now(), base_comment, dialog_parent)
 
         def submit_payload(payload, outcome_dialog):
+            if movement_context != self._movement_context():
+                outcome_dialog.reject()
+                return None
             payload = dict(payload or {})
             event_time = payload.get("event_time")
             reason_text = payload.get("reason_text")
@@ -938,11 +993,6 @@ class SectorEvents(BaseSectorWidget):
             is_cpr_recovery = payload.get("record_kind") == DEATH_OUTCOME_RECOVERY
             clinical_time = payload.get("clinical_time")
             recovery_time = payload.get("recovery_time") or event_time
-            current_event = (
-                self.status_service.get_current_status(self.admission_id)
-                if hasattr(self.status_service, "get_current_status")
-                else None
-            )
             expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
             expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
             expected_admission_revision = int(context.get("revision") or 0) if context else None
@@ -950,12 +1000,14 @@ class SectorEvents(BaseSectorWidget):
             def on_success(result):
                 self._set_status_write_pending(False)
                 outcome_dialog.set_submit_pending(False)
+                if movement_context != self._movement_context():
+                    outcome_dialog.reject()
+                    self.refresh(force=True)
+                    return
                 if result:
                     self.edit_reason_text.clear()
                     outcome_dialog.accept()
-                    self._schedule_post_status_refresh()
-                    if not is_cpr_recovery:
-                        self._show_outcome_report_reminder(event_time)
+                    self._schedule_post_status_refresh(report_time=None if is_cpr_recovery else event_time)
                     return
 
                 self.refresh(force=True)
@@ -977,6 +1029,9 @@ class SectorEvents(BaseSectorWidget):
                 self._set_status_write_pending(False)
                 outcome_dialog.set_submit_pending(False)
                 self.refresh(force=True)
+                if movement_context != self._movement_context():
+                    outcome_dialog.reject()
+                    return
                 action_name = "СЛР" if is_cpr_recovery else "исхода"
                 CustomMessageBox.warning(outcome_dialog, "Ошибка", f"Ошибка фиксации {action_name}: {exc}")
 
@@ -1189,23 +1244,26 @@ class SectorEvents(BaseSectorWidget):
             return
 
         if hasattr(self.status_service, "enqueue_update_event_bounds"):
-            self.content_area.setEnabled(False)
+            context = self._movement_context()
+            self._set_status_write_pending(True)
             expected_revision = int(getattr(event_dto, "revision", 0) or 0)
 
             def on_success(result):
-                self.content_area.setEnabled(True)
+                self._set_status_write_pending(False)
                 self._is_editing_time = False
+                if result and context == self._movement_context():
+                    self._schedule_post_status_refresh()
+                    return
                 self.refresh(force=True)
-                if result:
-                    self.status_changed.emit()
-                else:
+                if context == self._movement_context():
                     CustomMessageBox.warning(self, "Ошибка линейности времени", "Невозможно изменить время: это приведет к наложению событий.\n\nПроверьте линейность движения и пересечения с другими случаями СЛР или исходом смерти.")
 
             def on_error(exc):
-                self.content_area.setEnabled(True)
+                self._set_status_write_pending(False)
                 self._is_editing_time = False
                 self.refresh(force=True)
-                CustomMessageBox.warning(self, "Ошибка", f"Не удалось сохранить изменения события: {exc}")
+                if context == self._movement_context():
+                    CustomMessageBox.warning(self, "Ошибка", f"Не удалось сохранить изменения события: {exc}")
 
             self.status_service.enqueue_update_event_bounds(
                 event_dto.id,
@@ -1250,20 +1308,19 @@ class SectorEvents(BaseSectorWidget):
         
         if reply == CustomMessageBox.Yes:
             if hasattr(self.status_service, "enqueue_rollback_last_status"):
+                current_event = self._displayed_current_event()
+                context = self._movement_context()
                 self._set_status_write_pending(True)
-                current_event = (
-                    self.status_service.get_current_status(self.admission_id)
-                    if hasattr(self.status_service, "get_current_status")
-                    else None
-                )
                 expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
                 expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
 
                 def on_success(result):
                     self._set_status_write_pending(False)
-                    if result:
+                    if context != self._movement_context():
                         self.refresh(force=True)
-                        self.status_changed.emit()
+                        return
+                    if result:
+                        self._schedule_post_status_refresh()
                     else:
                         self.refresh(force=True)
                         CustomMessageBox.warning(self, "Ошибка", "Не удалось отменить перемещение (возможно, это начальный статус).")
@@ -1271,6 +1328,8 @@ class SectorEvents(BaseSectorWidget):
                 def on_error(exc):
                     self._set_status_write_pending(False)
                     self.refresh(force=True)
+                    if context != self._movement_context():
+                        return
                     CustomMessageBox.warning(self, "Ошибка", f"Ошибка отката статуса: {exc}")
 
                 self.status_service.enqueue_rollback_last_status(
@@ -1287,11 +1346,7 @@ class SectorEvents(BaseSectorWidget):
                 )
                 return
 
-            current_event = (
-                self.status_service.get_current_status(self.admission_id)
-                if hasattr(self.status_service, "get_current_status")
-                else None
-            )
+            current_event = self._displayed_current_event()
             expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
             expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
             if self.status_service.rollback_last_status(

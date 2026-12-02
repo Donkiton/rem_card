@@ -826,6 +826,9 @@ class NurseMainWidget(QWidget):
             return
 
         snapshot = dict(request.get("snapshot") or {})
+        movement_is_current = getattr(getattr(self.layout_manager, "sector_events", None), "card_snapshot_is_current", None)
+        if callable(movement_is_current) and not movement_is_current(adm_id, snapshot):
+            return
         previous_snapshot = self._card_snapshot_cache or {}
         snapshot = self._balance_snapshot_sync.merge_card_snapshot(snapshot)
         snapshot_context = (
@@ -1741,10 +1744,10 @@ class NurseMainWidget(QWidget):
             layout.sector_2b.tab_changed.connect(self.on_tab_changed)
 
         if hasattr(layout, "register_events_status_handler"):
-            layout.register_events_status_handler(self.refresh_data)
+            layout.register_events_status_handler(self._reload_after_movement)
         elif hasattr(layout, 'sector_events') and layout.sector_events:
             layout.sector_events.role = "Медсестра"
-            layout.sector_events.status_changed.connect(self.refresh_data)
+            layout.sector_events.status_changed.connect(self._reload_after_movement)
 
         layout.beds_selection_widget.patient_selected.connect(self.on_patient_selected)
         self._orders_balance_signals_bound = False
@@ -2432,6 +2435,9 @@ class NurseMainWidget(QWidget):
             )
         except Exception as exc:
             logger.warning("Failed to prime nurse patient header from W1: %s", exc, exc_info=True)
+
+    def _reload_after_movement(self):
+        self._request_card_snapshot(show_empty_message=False, force_emit=True)
 
     def refresh_data(self):
         adm_id = self.layout_manager.current_admission_id

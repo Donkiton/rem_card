@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -177,7 +178,7 @@ def test_missed_notification_is_caught_within_a_minute(clock):
     assert patients.maybe_release_due_outcome_beds() == 1
 
 
-def test_queued_schedule_failure_is_registered_and_blocks_new_outage_checks(clock):
+def test_failed_schedule_read_leaves_no_write_and_outage_blocks_new_checks(clock):
     data = _service_harness()
     dao = _ScheduleDao()
     patients = PatientService(dao, data_service=data)
@@ -188,7 +189,8 @@ def test_queued_schedule_failure_is_registered_and_blocks_new_outage_checks(cloc
     dao.before_read = fail
     try:
         assert patients.maybe_release_due_outcome_beds_async(force=True)
-        assert _wait_until(lambda: bool(data.write_outcomes()) and data.write_outcomes()[0]["state"] == "unknown")
+        assert _wait_until(lambda: not patients._outcome_release_worker_active)
+        assert not data.write_outcomes()
         assert not patients._outcome_release_schedule_known
         data.block_new_writes_for_runtime_outage({"category": "network_unavailable"})
         assert not patients.maybe_release_due_outcome_beds_async(force=True)
@@ -201,9 +203,24 @@ def test_idle_schedule_does_not_submit_tasks_to_real_write_queue(clock):
     data = _service_harness()
     dao = _ScheduleDao()
     patients = PatientService(dao, data_service=data)
+    read_started = threading.Event()
+    finish_read = threading.Event()
+    user_write_finished = threading.Event()
+
+    def wait_on_read():
+        read_started.set()
+        assert finish_read.wait(3)
+
     try:
+        dao.before_read = wait_on_read
         assert patients.maybe_release_due_outcome_beds_async(force=True)
-        assert _wait_until(lambda: bool(data.write_outcomes()) and data.write_outcomes()[0]["state"] == "committed")
+        assert read_started.wait(1)
+        assert not data.write_outcomes()
+        assert data.enqueue_write("status_rollback:1", lambda: user_write_finished.set())
+        assert user_write_finished.wait(1)
+        finish_read.set()
+        assert _wait_until(lambda: not patients._outcome_release_worker_active)
+        dao.before_read = None
         clock.advance(16)
         assert not patients.maybe_release_due_outcome_beds_async()
         assert len(data.write_outcomes()) == 1
@@ -214,6 +231,7 @@ def test_idle_schedule_does_not_submit_tasks_to_real_write_queue(clock):
         assert _wait_until(lambda: len(data.write_outcomes()) == 2 and data.write_outcomes()[1]["state"] == "committed")
         assert dao.releases == 1
     finally:
+        finish_read.set()
         assert data.shutdown(timeout=1)
 
 

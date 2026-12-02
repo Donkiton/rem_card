@@ -27,6 +27,7 @@ from rem_card.services.operblock_service import (
     OperBlockSourceMovementChangedError,
 )
 from rem_card.services.patient_bed_management.service import PatientBedManagementService
+from rem_card.services.patient_status_service import PatientStatusService
 
 
 class _MemoryDb:
@@ -156,6 +157,36 @@ def _dispatch_and_accept(
     payload = service.get_rao_handoff_form_data(int(handoff["id"]), table_code)
     case = service.create_operation_case(payload)
     return handoff, case
+
+
+def test_new_rao_admission_dispatch_and_undo_preserve_vitals_intervals(db):
+    admitted_at = (datetime.now() - timedelta(minutes=5)).replace(second=0, microsecond=0)
+    receipt = PatientBedManagementService(db).create_patient_and_admission_with_bed(
+        {"full_name": "Тестовый пациент"},
+        {"bed_number": 1, "history_number": "QA", "admission_datetime": admitted_at},
+    )
+    assert receipt["bed"]["current_status"] == "ACTIVE"
+    assert receipt["change_id"] > 0
+    admission_id = receipt["bed"]["current_admission_id"]
+    movement = PatientStatusService(PatientStatusDAO(db))
+    first = movement.get_current_status(admission_id)
+    assert first.status == PatientStatus.ACTIVE and first.start_time == admitted_at
+    assert movement.change_status(
+        admission_id, PatientStatus.OR, expected_active_event_id=first.id, expected_active_revision=first.revision,
+    )
+    operating_room = movement.get_current_status(admission_id)
+    assert operating_room.status == PatientStatus.OR
+    assert len(OperBlockHandoffService(db).list_waiting()) == 1
+    end = operating_room.start_time + timedelta(hours=1)
+    assert movement.get_active_intervals(admission_id, admitted_at, end) == [(admitted_at, operating_room.start_time)]
+    assert not movement.is_active_at(admission_id, operating_room.start_time + timedelta(minutes=1))
+
+    assert movement.rollback_last_status(
+        admission_id, expected_active_event_id=operating_room.id, expected_active_revision=operating_room.revision,
+    )
+    assert movement.get_current_status(admission_id).id == first.id
+    assert movement.get_active_intervals(admission_id, admitted_at, end) == [(admitted_at, end)]
+    assert OperBlockHandoffService(db).list_waiting() == []
 
 
 def test_handoff_admission_time_is_editable_from_dispatch_time(db):

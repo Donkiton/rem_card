@@ -37,6 +37,30 @@ def bind_admission_commits(journal, beds):
     journal.admissionCommitted.connect(partial(show_committed_admission, beds))
 
 
+def show_committed_movement(beds, snapshot):
+    if beds is None or beds._is_closing:
+        return
+    admission_id = snapshot["admission_id"]
+    row = beds._rows_by_admission_id.get(admission_id)
+    if row is None:
+        # A rollback can restore a bed whose row has already been removed.
+        beds.refresh()
+        return
+    version = int(snapshot.get("version") or 0)
+    if not version or version < beds._beds_change_floor:
+        return
+    patient = row.patient
+    runtime = dict(getattr(patient, "_w1_runtime_snapshot", {}) or {})
+    runtime["status"] = snapshot.get("current_status")
+    beds._apply_beds_partial_snapshot({
+        "partial": True,
+        "requested_admission_ids": [admission_id],
+        "patients": [patient],
+        "runtime_snapshot": {admission_id: runtime},
+        "change_id": version,
+    })
+
+
 def show_committed_admission(beds, receipt):
     if beds._is_closing or not accept_beds_snapshot(beds, receipt):
         return

@@ -199,9 +199,9 @@ class DoctorLayoutMixin:
             layout.sector_2b.tab_changed.connect(self.on_tab_changed)
 
         if hasattr(layout, "register_events_status_handler"):
-            layout.register_events_status_handler(self.force_reload_all)
+            layout.register_events_status_handler(self._reload_after_movement)
         elif hasattr(layout, 'sector_events') and layout.sector_events:
-            layout.sector_events.status_changed.connect(self.force_reload_all)
+            layout.sector_events.status_changed.connect(self._reload_after_movement)
 
         if hasattr(layout, 'sector_3b'):
             layout.sector_3b.out_values_changed.connect(self.on_out_values_changed)

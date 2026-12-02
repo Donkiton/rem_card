@@ -1458,6 +1458,9 @@ class DataService(QObject):
             return False
         return not (description == "auto_release_outcome_beds" and result == 0)
 
+    def deliver_background_read_result(self, callback: Callable[[Any], None], result: Any) -> None:
+        self._success_callback_requested.emit(callback, result)
+
     @Slot(object, object)
     def _dispatch_success_callback(self, callback: Optional[Callable[[Any], None]], result: Any):
         if self._shutting_down or not callback:

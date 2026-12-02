@@ -462,9 +462,9 @@ class OperBlockHandoffService:
                 """,
                 (int(admission_id),),
             ).fetchone()
+            if expected_active_event_id is not None and (current is None or int(current["id"]) != int(expected_active_event_id)):
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
             if current:
-                if expected_active_event_id is not None and int(current["id"]) != int(expected_active_event_id):
-                    raise DataConflictError(DATA_CONFLICT_MESSAGE)
                 assert_revision_matches(current["revision"], expected_active_revision)
                 if str(current["status"] or "") in {
                     PatientStatus.TRANSFERRED.value,
