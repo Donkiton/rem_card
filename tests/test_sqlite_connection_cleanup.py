@@ -357,6 +357,8 @@ def test_patient_service_uses_replacement_and_cas_after_failed_transaction(manag
             department_profile TEXT, source_department TEXT, recovery_bed_stay INTEGER,
             created_at TEXT, updated_at TEXT);
         CREATE TABLE beds(bed_number INTEGER PRIMARY KEY, status TEXT, current_admission_id INTEGER, revision INTEGER);
+        CREATE TABLE patient_status_events(id INTEGER PRIMARY KEY, admission_id INTEGER, status TEXT,
+            start_time TEXT, created_by TEXT, created_at TEXT, updated_at TEXT);
     """)
     _break_write(manager)
     service = PatientBedManagementService(manager)
@@ -368,6 +370,7 @@ def test_patient_service_uses_replacement_and_cas_after_failed_transaction(manag
     assert manager._remcard_conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0] == 1
     assert manager._remcard_conn.execute("SELECT COUNT(*) FROM admissions").fetchone()[0] == 1
     assert manager._remcard_conn.execute("SELECT current_admission_id FROM beds").fetchone()[0] == admission_id
+    assert manager._remcard_conn.execute("SELECT COUNT(*) FROM patient_status_events").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("method", ["transaction", "execute"])

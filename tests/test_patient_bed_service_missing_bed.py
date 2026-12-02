@@ -61,6 +61,18 @@ class SQLiteWriteDB:
                 revision INTEGER DEFAULT 0,
                 FOREIGN KEY (current_admission_id) REFERENCES admissions(id)
             );
+            CREATE TABLE patient_status_events (
+                id INTEGER PRIMARY KEY,
+                admission_id INTEGER NOT NULL REFERENCES admissions(id),
+                status TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT,
+                created_by TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                revision INTEGER DEFAULT 0,
+                last_modified_by TEXT
+            );
             """
         )
 
@@ -114,6 +126,10 @@ class PatientBedServiceMissingBedTest(unittest.TestCase):
         self.assertEqual(bed["status"], "OCCUPIED")
         self.assertEqual(bed["current_admission_id"], admission_id)
         self.assertEqual(bed["revision"], 1)
+        event = self.db.conn.execute(
+            "SELECT admission_id, status, start_time, end_time FROM patient_status_events"
+        ).fetchone()
+        self.assertEqual(tuple(event), (admission_id, "ACTIVE", "2026-07-13T08:30:00", None))
 
     def test_move_admission_initializes_missing_target_bed(self):
         admission_id = self.service.create_patient_and_admission(

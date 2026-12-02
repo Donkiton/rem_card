@@ -558,6 +558,8 @@ class NurseRemCardLayoutManager(QWidget):
 
         self.sector_events = SectorEvents()
         self.sector_events.role = self.role
+        self.sector_events.snapshot_ready.connect(self._apply_movement_status)
+        self.sector_events.committed_snapshot_ready.connect(self._apply_committed_bed_movement)
         for handler in self._events_status_handlers:
             self.sector_events.status_changed.connect(handler)
         self._events_status_handlers.clear()
@@ -880,13 +882,17 @@ class NurseRemCardLayoutManager(QWidget):
                 hide_app_loading(self, loading_key, delay_ms=450)
 
     def refresh_current_status(self):
-        if not hasattr(self, 'patient_status_service') or not hasattr(self, 'sector_4b'): return
-        adm_id = getattr(self, 'current_admission_id', None)
-        if not adm_id: return
-        status_dto = self._current_status_dto
-        if status_dto is None:
-            status_dto = self.patient_status_service.get_current_status(adm_id)
-        self.sector_4b.update_status(status_dto)
+        if getattr(self, "current_admission_id", None) and hasattr(self, "patient_status_service"):
+            self.ensure_events_sector().refresh(force=True)
+
+    def _apply_movement_status(self, snapshot):
+        if snapshot.get("admission_id") == getattr(self, "current_admission_id", None):
+            self.set_current_status_dto(snapshot.get("current_status"))
+
+    def _apply_committed_bed_movement(self, snapshot):
+        from ..shared.w1_bed_sync import show_committed_movement
+
+        show_committed_movement(self.beds_selection_widget, snapshot)
 
     def set_current_status_dto(self, status_dto):
         self._current_status_dto = status_dto

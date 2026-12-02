@@ -480,6 +480,9 @@ class DoctorSnapshotHydrationMixin:
             return
 
         snapshot = dict(request.get("snapshot") or {})
+        movement_is_current = getattr(getattr(self.layout_manager, "sector_events", None), "card_snapshot_is_current", None)
+        if callable(movement_is_current) and not movement_is_current(self.admission_id, snapshot):
+            return
         previous_snapshot = self._card_snapshot_cache or {}
         snapshot = self._balance_snapshot_sync.merge_card_snapshot(snapshot)
         snapshot_signature = self._card_snapshot_apply_signature(snapshot)

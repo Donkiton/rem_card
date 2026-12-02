@@ -411,7 +411,7 @@ def test_initial_status_dao_returns_explicit_outcomes_and_propagates_errors():
         dao = PatientStatusDAO(db)
         shift = datetime(2026, 9, 28, 8)
         assert dao.ensure_initial_status(7, shift, shift + timedelta(hours=1)) == InitialStatusOutcome.CREATED
-        assert dao.ensure_initial_status(7, shift, shift + timedelta(hours=1)) == InitialStatusOutcome.NO_CHANGE
+        assert dao.ensure_initial_status(7, shift, shift + timedelta(hours=1)) == InitialStatusOutcome.ALREADY_COVERED
 
         db.conn.execute("DROP TABLE patient_status_events")
         with pytest.raises(sqlite3.OperationalError):

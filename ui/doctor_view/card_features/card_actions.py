@@ -388,6 +388,9 @@ class DoctorCardActionsMixin:
                 selected_date.isoformat() if hasattr(selected_date, "isoformat") else selected_date,
             )
 
+    def _reload_after_movement(self):
+        self._request_card_snapshot(show_empty_message=False, force_emit=True)
+
     def force_reload_all(self, *_, ensure_initial_status=None):
         self._ensure_card_widgets_initialized()
         from rem_card.app.logger import logger

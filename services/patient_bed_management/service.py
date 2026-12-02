@@ -305,8 +305,6 @@ class PatientBedManagementService:
                 ),
             )
             admission_id = int(cursor.lastrowid)
-            if recovery_bed_stay:
-                self._insert_initial_active_status(cursor, admission_id, admission_dt_text)
             cursor.execute(
                 """
                 UPDATE beds
@@ -321,6 +319,7 @@ class PatientBedManagementService:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError(f"Койка {admission_data['bed_number']} уже занята другим пользователем.")
+            self._insert_initial_active_status(cursor, admission_id, admission_dt_text)
             if return_bed:
                 cursor.execute(
                     self._BED_SNAPSHOT_QUERY + " WHERE b.bed_number = ?",

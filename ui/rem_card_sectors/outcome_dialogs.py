@@ -190,6 +190,7 @@ class _OutcomeDialogBase(BaseStyledDialog):
         self.base_comment = str(base_comment or "").strip()
         self.result_data: Dict[str, Any] = {}
         self._submit_handler = None
+        self._submit_pending = False
         self.content_widget.setObjectName("outcome_content")
         self.content_widget.setAttribute(Qt.WA_StyledBackground, True)
         self.setModal(True)
@@ -329,10 +330,27 @@ class _OutcomeDialogBase(BaseStyledDialog):
         self.accept()
 
     def set_submit_pending(self, pending: bool) -> None:
+        if pending == self._submit_pending:
+            return
+        self._submit_pending = pending
+        if getattr(self, "ok_btn", None) is not None:
+            if pending:
+                self._ok_button_text = self.ok_btn.text()
+            self.ok_btn.setText("Сохраняем…" if pending else self._ok_button_text)
         for button_name in ("ok_btn", "cancel_btn"):
             button = getattr(self, button_name, None)
             if button is not None:
                 button.setEnabled(not pending)
+
+    def reject(self):
+        if not self._submit_pending:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self._submit_pending:
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _section(self, title: str) -> tuple[QFrame, QVBoxLayout]:
         frame = QFrame()

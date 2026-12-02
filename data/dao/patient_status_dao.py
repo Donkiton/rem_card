@@ -840,6 +840,8 @@ class PatientStatusDAO:
                         raise DataConflictError(DATA_CONFLICT_MESSAGE)
                     logger.info(f"[StatusDAO] Admission {admission_id}: status changed {old_status} -> {new_status.value} by {user_id}")
                 else:
+                    if expected_active_event_id is not None:
+                        raise DataConflictError(DATA_CONFLICT_MESSAGE)
                     logger.warning(f"[StatusDAO] Admission {admission_id} had no active status! Creating new {new_status.value}")
 
                 # 3. Создаем новое событие
@@ -1017,6 +1019,8 @@ class PatientStatusDAO:
         expected_active_revision: Optional[int],
     ) -> bool:
         if not current_active:
+            if expected_active_event_id is not None:
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
             logger.warning(
                 "[StatusDAO] Admission %s had no active status. Creating final %s at %s",
                 admission_id,
@@ -1920,7 +1924,10 @@ class PatientStatusDAO:
         # A generic read could use a stale replica or add a fresh 10 s wait.
         operation_scope = getattr(self.db, "initial_status_operation_scope", None)
         with operation_scope() if callable(operation_scope) else nullcontext(None) as central_fetch:
-            coverage_params = (admission_id, shift_start_str, shift_start_str)
+            # The first period of a new patient starts at admission, even
+            # when the admission is several hours into the medical shift.
+            coverage_start = max(shift_start_str, min_allowed_str)
+            coverage_params = (admission_id, coverage_start, coverage_start)
             if callable(central_fetch) and central_fetch(_INITIAL_STATUS_COVERAGE_SQL, coverage_params):
                 return InitialStatusOutcome.ALREADY_COVERED
             return self._ensure_initial_status_in_transaction(admission_id, shift_start_str, min_allowed, user_id)
@@ -1929,7 +1936,8 @@ class PatientStatusDAO:
         # Missing/unknown coverage follows the original serialized path. The
         # scope above retains the preflight's absolute deadline for this recheck.
         min_allowed_str = min_allowed.replace(microsecond=0).isoformat()
-        coverage_params = (admission_id, shift_start_str, shift_start_str)
+        coverage_start = max(shift_start_str, min_allowed_str)
+        coverage_params = (admission_id, coverage_start, coverage_start)
         with self.db.remcard_transaction() as cursor:
             cursor.execute(
                 "SELECT count(*) as cnt FROM patient_status_events WHERE admission_id = ?",
