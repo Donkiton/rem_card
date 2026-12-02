@@ -20,7 +20,7 @@ def build_oral_nutrition_style(tokens: dict[str, str]) -> str:
     def t(key: str, default: str) -> str:
         return _value(tokens, key, default)
 
-    return f"""
+    return build_procedure_create_button_style("OralSummaryButton") + f"""
 QWidget#OralNutritionRoot {{
     background-color: {t("surface.window", "#f8f9fa")};
 }}
@@ -82,6 +82,9 @@ QLabel#OralNutritionStatus {{
     border-radius: {t("radius.sm", "5px")};
     padding: 5px 9px;
     font-size: 12px;
+}}
+QPushButton#OralSummaryButton:disabled {{
+    color: {t("text.disabled", "#7a8696")};
 }}
 QPushButton#OralPrimaryButton,
 QPushButton#OralSecondaryButton,
@@ -185,7 +188,7 @@ QTableWidget#OralTotalsTable QTableCornerButton::section {{
     background-color: #d9e2ec;
     border: none;
 }}
-""" + build_procedure_create_button_style("OralSummaryButton")
+"""
 
 
 def build_oral_nutrition_dialog_style(tokens: dict[str, str]) -> str:

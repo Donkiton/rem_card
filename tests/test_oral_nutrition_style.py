@@ -10,7 +10,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSettings, Qt, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QFont, QMouseEvent, QWindow  # noqa: E402
+from PySide6.QtGui import QFont, QMouseEvent, QPalette, QWindow  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -385,6 +385,73 @@ def test_oral_write_result_is_applied_on_gui_thread():
     assert widget._write_pending is False
 
 
+@pytest.mark.parametrize("outcome", ["saved", "write_error", "refresh_error", "context_changed"])
+def test_diet_save_overlay_follows_write_and_refresh(monkeypatch, outcome):
+    app = _application()
+    callbacks = {}
+    warnings = []
+
+    def enqueue_write(description, operation, *, on_success, on_error):
+        assert description == "diet_version_assign"
+        callbacks.update(success=on_success, error=on_error)
+
+    widget = OralNutritionWidget(service=SimpleNamespace(enqueue_write=enqueue_write))
+    widget.admission_id = 1
+    widget.shift_date = datetime(2026, 8, 30, 8, 0)
+    widget._snapshot = {"active": _diet_version()}
+
+    def start_refresh():
+        widget._refresh_generation += 1
+
+    monkeypatch.setattr(widget, "refresh_data", start_refresh)
+    monkeypatch.setattr(DietAssignmentDialog, "exec", lambda self: QDialog.Accepted)
+    monkeypatch.setattr(
+        CustomMessageBox, "warning", lambda *_args: warnings.append(widget._diet_save_overlay.isVisible())
+    )
+    widget.resize(1100, 760)
+    widget.show()
+    widget._render()
+    app.processEvents()
+
+    overlay = widget._diet_save_overlay
+    widget.assign_btn.click()
+    assert overlay.isVisible()
+    assert overlay.message_label.text() == "Сохраняем диету…"
+    assert overlay.spinner_label._timer.isActive()
+    assert not widget.assign_btn.isEnabled()
+
+    if outcome == "write_error":
+        callbacks["error"](RuntimeError("ошибка записи"))
+        app.processEvents()
+        assert warnings == [False]
+        assert widget.assign_btn.isEnabled()
+    elif outcome == "context_changed":
+        widget.set_context(2, widget.shift_date)
+        callbacks["success"]()
+        app.processEvents()
+        assert widget._refresh_generation == 1
+    else:
+        callbacks["success"]()
+        app.processEvents()
+        assert overlay.isVisible()
+        assert overlay.message_label.text() == "Обновляем данные…"
+        assert not widget.assign_btn.isEnabled()
+
+        widget._apply_snapshot({}, generation=0)
+        assert overlay.isVisible()
+        if outcome == "refresh_error":
+            widget._refresh_failed(RuntimeError("ошибка чтения"), generation=1)
+            assert widget.status_label.text() == "Диета сохранена. Не удалось обновить данные: ошибка чтения"
+        else:
+            snapshot = {"active": _diet_version()}
+            widget._apply_snapshot(snapshot, generation=1)
+            assert widget._snapshot is snapshot
+        assert widget.assign_btn.isEnabled()
+
+    assert not overlay.isVisible()
+    assert not overlay.spinner_label._timer.isActive()
+
+
 def test_oral_nutrition_navigation_is_named_diet_for_both_roles():
     _application()
     doctor_tabs = Sector2b()
@@ -524,9 +591,17 @@ def test_edit_selected_diet_deactivates_after_click_outside_changes_table():
     widget._render()
     app.processEvents()
 
+    text_role = QPalette.ColorRole.ButtonText
+    assert widget.assign_btn.isEnabled() is True
+    active_color = widget.assign_btn.palette().color(text_role)
+    assert widget.edit_version_btn.isEnabled() is False
+    disabled_color = widget.edit_version_btn.palette().color(text_role)
+    assert disabled_color != active_color
+
     widget.version_table.selectRow(0)
     app.processEvents()
     assert widget.edit_version_btn.isEnabled() is True
+    assert widget.edit_version_btn.palette().color(text_role) == active_color
     assert widget._selected_version() is not None
 
     QTest.mouseClick(widget.intake_table.viewport(), Qt.LeftButton, pos=QPoint(12, 12))
@@ -535,6 +610,7 @@ def test_edit_selected_diet_deactivates_after_click_outside_changes_table():
     assert widget.version_table.selectionModel().hasSelection() is False
     assert widget._selected_version() is None
     assert widget.edit_version_btn.isEnabled() is False
+    assert widget.edit_version_btn.palette().color(text_role) == disabled_color
 
 
 def test_diet_change_comment_shows_full_text_in_tooltip():
