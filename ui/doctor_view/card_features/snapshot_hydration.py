@@ -445,6 +445,16 @@ class DoctorSnapshotHydrationMixin:
         request["snapshot"] = snapshot
         return request
 
+    @staticmethod
+    def _same_card_snapshot_load(previous_snapshot: dict, snapshot: dict) -> bool:
+        return (
+            bool(previous_snapshot)
+            and previous_snapshot.get("cache_key") == snapshot.get("cache_key")
+            and int(previous_snapshot.get("version") or 0) == int(snapshot.get("version") or 0)
+            and previous_snapshot.get("scope") == snapshot.get("scope")
+            and previous_snapshot.get("load_trace_id") == snapshot.get("load_trace_id")
+        )
+
     def _apply_card_snapshot(self, request: dict):
         if self._is_closing:
             return
@@ -480,6 +490,9 @@ class DoctorSnapshotHydrationMixin:
             return
 
         snapshot = dict(request.get("snapshot") or {})
+        movement_is_current = getattr(getattr(self.layout_manager, "sector_events", None), "card_snapshot_is_current", None)
+        if callable(movement_is_current) and not movement_is_current(self.admission_id, snapshot):
+            return
         previous_snapshot = self._card_snapshot_cache or {}
         snapshot = self._balance_snapshot_sync.merge_card_snapshot(snapshot)
         snapshot_signature = self._card_snapshot_apply_signature(snapshot)
@@ -503,14 +516,7 @@ class DoctorSnapshotHydrationMixin:
                 snapshot.get("version"),
             )
             return
-        if (
-            previous_snapshot
-            and not request.get("from_cache")
-            and previous_snapshot.get("cache_key") == snapshot.get("cache_key")
-            and int(previous_snapshot.get("version") or 0) == int(snapshot.get("version") or 0)
-            and previous_snapshot.get("scope") == snapshot.get("scope")
-            and previous_snapshot.get("load_trace_id") == snapshot.get("load_trace_id")
-        ):
+        if not request.get("from_cache") and self._same_card_snapshot_load(previous_snapshot, snapshot):
             logger.info(
                 "DoctorRemCardWidget skipped unchanged cached snapshot admission_id=%s scope=%s version=%s",
                 request.get("admission_id"),

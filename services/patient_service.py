@@ -50,46 +50,46 @@ class PatientService:
         self.dao.sync_from_journal()
 
     def _release_due_outcome_beds_impl(self) -> int:
-        released = 0
         try:
-            released = self._release_due_outcome_beds_operation()
+            if self._check_outcome_release_due():
+                return self._release_due_outcome_beds_operation()
         except Exception as exc:
             logger.warning("Auto-release check failed: %s", exc)
-        return released
+        return 0
 
-    def _release_due_outcome_beds_operation(self) -> int:
-        """Run the mutation without hiding its outcome from a write owner."""
+    def _check_outcome_release_due(self) -> bool:
         started = time.perf_counter()
-        released = 0
         next_release = None
         status = "error"
-        deadline_due = False
         with self._outcome_release_guard:
             generation = self._outcome_release_schedule_generation
         get_deadline = getattr(self.dao, "get_next_outcome_bed_release_at", None)
         try:
-            if callable(get_deadline):
-                next_release = get_deadline(delay_minutes=self.outcome_release_delay_minutes)
+            if not callable(get_deadline):
+                status = "ok"
+                return True
+            next_release = get_deadline(delay_minutes=self.outcome_release_delay_minutes)
             deadline_due = next_release is not None and datetime.now() >= next_release
-            if not callable(get_deadline) or deadline_due:
-                released = self.dao.release_due_outcome_beds(delay_minutes=self.outcome_release_delay_minutes)
             with self._outcome_release_guard:
-                if generation == self._outcome_release_schedule_generation and callable(get_deadline):
+                if generation == self._outcome_release_schedule_generation:
                     self._next_outcome_release_at = next_release
                     self._outcome_release_schedule_checked_mono = time.monotonic()
-                    # Reconcile after a due attempt, without introducing a read
-                    # failure after an already committed clinical mutation.
                     self._outcome_release_schedule_known = not deadline_due
             status = "ok"
+            return deadline_due
         except Exception:
             self.invalidate_outcome_release_schedule()
             raise
         finally:
             record_metric(
                 "outcome_bed_release_check_ms", round((time.perf_counter() - started) * 1000.0, 3),
-                status=status, released_count=released,
+                status=status,
                 next_due_in_sec=None if next_release is None else round((next_release - datetime.now()).total_seconds(), 3),
             )
+
+    def _release_due_outcome_beds_operation(self) -> int:
+        # The DAO rechecks the deadline and occupancy inside the transaction.
+        released = self.dao.release_due_outcome_beds(delay_minutes=self.outcome_release_delay_minutes)
         if released > 0:
             logger.info(
                 "Auto-release completed: %s patient(s) removed from beds after outcome timeout (%s min).",
@@ -142,16 +142,26 @@ class PatientService:
             logger.warning("Auto-release check skipped: lifecycle DataService is unavailable")
             return False
 
+        settled = False
+
         def _on_settled(_state, _payload):
+            nonlocal settled
             with self._outcome_release_guard:
-                self._outcome_release_worker_active = False
+                if not settled:
+                    settled = True
+                    self._outcome_release_worker_active = False
 
         def _on_error(exc: Exception):
             logger.warning("Auto-release check failed: %s", exc)
 
-        try:
-            accepted = bool(
-                self.data_service.enqueue_write(
+        def check_then_submit():
+            accepted = False
+            try:
+                if not self._check_outcome_release_due():
+                    if on_success:
+                        self.data_service.deliver_background_read_result(on_success, 0)
+                    return
+                accepted = bool(self.data_service.enqueue_write(
                     description="auto_release_outcome_beds",
                     operation=self._release_due_outcome_beds_operation,
                     on_success=on_success,
@@ -162,17 +172,20 @@ class PatientService:
                         "write_budget_ms": 1500,
                         "queue_retries_left": 1,
                     },
-                )
-            )
+                ))
+            except Exception as exc:
+                _on_error(exc)
+            finally:
+                if not accepted:
+                    _on_settled(None, None)
+
+        try:
+            threading.Thread(target=check_then_submit, name="RemCardBedReleaseCheck", daemon=True).start()
         except Exception as exc:
-            with self._outcome_release_guard:
-                self._outcome_release_worker_active = False
+            _on_settled(None, None)
             logger.warning("Auto-release check could not be submitted: %s", exc)
             return False
-        if not accepted:
-            with self._outcome_release_guard:
-                self._outcome_release_worker_active = False
-        return accepted
+        return True
 
     def get_active_patients(self) -> List[PatientDTO]:
         self.maybe_release_due_outcome_beds()

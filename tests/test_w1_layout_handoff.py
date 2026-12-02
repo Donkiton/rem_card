@@ -27,14 +27,15 @@ from rem_card.ui.shared.remcard_layout import RemCardLayoutManager  # noqa: E402
 def test_both_bed_lists_keep_committed_admission_until_newer_removal():
     from rem_card.ui.doctor_view.components.beds_selection_widget import BedsSelectionWidget
     from rem_card.ui.nurse_view.components.nurse_beds_selection_widget import NurseBedsSelectionWidget
-    from rem_card.ui.shared.w1_bed_sync import require_beds_change, show_committed_admission
+    from rem_card.data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
+    from rem_card.ui.shared.w1_bed_sync import require_beds_change, show_committed_admission, show_committed_movement
 
     app = QApplication.instance() or QApplication([])
     bed = {
         "current_admission_id": 19, "full_name": "Тестовый пациент", "history_number": "QA",
         "bed_number": 2, "admission_datetime": "2026-10-10 13:30", "diagnosis_text": "",
         "patient_age": 40, "patient_months": None, "patient_age_unit": "years",
-        "patient_gender": "male", "birth_date": None, "diagnosis_code": "", "current_status": None,
+        "patient_gender": "male", "birth_date": None, "diagnosis_code": "", "current_status": "ACTIVE",
     }
     for widget_type in (BedsSelectionWidget, NurseBedsSelectionWidget):
         beds = widget_type(SimpleNamespace(), SimpleNamespace(), auto_initial_refresh=False)
@@ -42,14 +43,20 @@ def test_both_bed_lists_keep_committed_admission_until_newer_removal():
         show_committed_admission(beds, {"bed": bed, "change_id": 12})
         assert beds._last_ordered_row_ids == (19,)
         beds.refresh.assert_called_once()
+        current = beds._rows_by_admission_id[19].patient._w1_runtime_snapshot["status"]
+        assert current.status == PatientStatus.ACTIVE
         if widget_type is BedsSelectionWidget:
             signal = []
             beds.patient_selected.connect(lambda patient, action: signal.append((patient.id, action)))
             beds._rows_by_admission_id[19].sector_4v.btn_new_card.click()
             assert signal == [(19, "create")]
+        operating_room = PatientStatusEventDTO(id=41, admission_id=19, status=PatientStatus.OR)
+        show_committed_movement(beds, {"admission_id": 19, "version": 13, "current_status": operating_room})
+        show_committed_movement(beds, {"admission_id": 19, "version": 12, "current_status": current})
+        assert beds._rows_by_admission_id[19].patient._w1_runtime_snapshot["status"] is operating_room
         beds._apply_beds_snapshot({"patients": [], "change_id": 11})
         assert beds._last_ordered_row_ids == (19,)
-        beds._apply_beds_snapshot({"patients": [], "change_id": 13})
+        beds._apply_beds_snapshot({"patients": [], "change_id": 14})
         assert not beds._last_ordered_row_ids
         beds._apply_beds_snapshot({"patients": [], "change_id": 12})
         assert not beds._last_ordered_row_ids

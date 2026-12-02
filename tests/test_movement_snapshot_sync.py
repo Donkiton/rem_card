@@ -4,8 +4,8 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QObject, Signal, QCoreApplication, QEvent, QTimer
-from PySide6.QtWidgets import QApplication, QDialog, QVBoxLayout
+from PySide6.QtCore import QObject, Signal, QCoreApplication, QEvent, QTime, QTimer
+from PySide6.QtWidgets import QApplication, QDateTimeEdit, QDialog, QLineEdit, QVBoxLayout
 
 from rem_card.data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
 from rem_card.services.patient_status_service import PatientStatusService
@@ -59,6 +59,119 @@ def start(sector):
     sector._refresh_timer.stop()
     sector._start_snapshot_refresh()
     return sector._refresh_worker
+
+
+def test_dispatch_and_undo_use_displayed_revision_and_publish_confirmed_snapshot(sector, monkeypatch):
+    service = sector.status_service
+    initial = snapshot()
+    initial["current_status"].revision = 4
+    start(sector).complete(initial)
+    service.get_current_status = lambda *_: pytest.fail("Blocking status lookup on the UI thread")
+    submitted = []
+    service.enqueue_change_status = lambda *_args, **kwargs: submitted.append(kwargs)
+    service.enqueue_rollback_last_status = lambda *_args, **kwargs: submitted.append(kwargs)
+    monkeypatch.setattr(sector, "_show_question", lambda *_: module.CustomMessageBox.Yes)
+    published = []
+    sector.committed_snapshot_ready.connect(published.append)
+
+    sector.on_status_btn_clicked(PatientStatus.OR)
+    assert submitted[-1]["expected_active_event_id"] == 1
+    assert submitted[-1]["expected_active_revision"] == 4
+    assert sector._current_status == PatientStatus.ACTIVE
+    submitted[-1]["on_success"](True)
+    assert not published
+    operating_room = snapshot(status=PatientStatus.OR)
+    operating_room["version"] = 2
+    operating_room["current_status"].id = 2
+    operating_room["current_status"].revision = 5
+    start(sector).complete(operating_room)
+    assert published == [operating_room]
+    assert sector._current_status == PatientStatus.OR
+    assert not sector.card_snapshot_is_current(1, {"version": 1})
+
+    sector.on_rollback_clicked()
+    assert submitted[-1]["expected_active_event_id"] == 2
+    assert submitted[-1]["expected_active_revision"] == 5
+    submitted[-1]["on_success"](True)
+    restored = {**initial, "version": 3}
+    start(sector).complete(restored)
+    assert published[-1] == restored
+    assert sector._current_status == PatientStatus.ACTIVE
+
+
+def test_transfer_reads_form_context_in_worker_and_prompts_after_committed_snapshot(sector, monkeypatch):
+    recorded = []
+    service = sector.status_service
+    initial = snapshot()
+    initial["current_status"].revision = 4
+    start(sector).complete(initial)
+    service.get_current_status = lambda *_: pytest.fail("Blocking status lookup on the UI thread")
+    service.get_admission_outcome_context = lambda *_: {"revision": 9}
+    service.enqueue_change_status_with_outcome_details = lambda *_args, **kwargs: recorded.append(kwargs)
+    when = datetime.now().replace(second=0, microsecond=0)
+
+    class Dialog:
+        def __init__(self, *_args):
+            recorded.append("opened")
+
+        def set_submit_handler(self, handler):
+            self.submit = handler
+
+        def exec(self):
+            self.submit({"event_time": when}, self)
+            return QDialog.Accepted
+
+        def set_submit_pending(self, pending):
+            pass
+
+        def accept(self):
+            pass
+
+    monkeypatch.setattr(module, "TransferOutcomeDialog", Dialog)
+    monkeypatch.setattr(sector, "_show_outcome_report_reminder", lambda value: recorded.append(value))
+    sector.committed_snapshot_ready.connect(lambda result: recorded.append(result["current_status"].status))
+
+    sector.on_status_btn_clicked(PatientStatus.TRANSFERRED)
+    assert not recorded
+    worker = sector._outcome_context_worker
+    worker.complete(worker.fn(*worker.args))
+    submitted = recorded[-1]
+    assert submitted["expected_active_event_id"] == 1
+    assert submitted["expected_active_revision"] == 4
+    assert submitted["expected_admission_revision"] == 9
+    submitted["on_success"](True)
+    assert when not in recorded
+    start(sector).complete({**snapshot(status=PatientStatus.TRANSFERRED), "version": 2})
+    assert recorded[-2:] == [PatientStatus.TRANSFERRED, when]
+
+
+def test_movement_time_editors_keep_the_text_visible(sector, app):
+    result = snapshot()
+    active = result["current_status"]
+    active.start_time = datetime(2026, 12, 2, 10, 15)
+    active.end_time = datetime(2026, 12, 2, 17, 42)
+    transfer = PatientStatusEventDTO(id=2, admission_id=1, status=PatientStatus.TRANSFERRED, start_time=active.end_time)
+    result.update(events=[active, transfer], current_status=transfer)
+    sector.resize(850, 370)
+    sector.show()
+    start(sector).complete(result)
+    app.processEvents()
+    editors = [edit for edit in sector.findChildren(QDateTimeEdit) if edit.isVisible()]
+    assert sorted(edit.text() for edit in editors) == ["10:15", "17:42", "17:42"]
+    for edit in editors:
+        line = edit.findChild(QLineEdit)
+        assert line.width() >= line.fontMetrics().horizontalAdvance(edit.text())
+    start_edit = next(edit for edit in editors if edit.text() == "10:15")
+    end_edit = next(edit for edit in editors if edit is not start_edit and edit.parent() is start_edit.parent())
+    end_edit.setTime(QTime(17, 43))
+    submitted = []
+    sector.status_service.enqueue_update_event_bounds = lambda *args, **kwargs: submitted.append((args, kwargs))
+    sector.on_save_time_clicked(active, start_edit, end_edit, QLineEdit())
+    args, kwargs = submitted[0]
+    assert args[:3] == (active.id, active.start_time, datetime(2026, 12, 2, 17, 43))
+    assert kwargs["expected_revision"] == active.revision
+    kwargs["on_success"](True)
+    assert sector._refresh_pending
 
 
 @pytest.mark.parametrize("status", [PatientStatus.TRANSFERRED, PatientStatus.DEAD, PatientStatus.ACTIVE])
