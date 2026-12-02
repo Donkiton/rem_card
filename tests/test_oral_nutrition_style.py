@@ -155,9 +155,8 @@ def test_oral_nutrition_hides_redundant_plan_fact_footer_after_render():
     assert widget.status_label.isHidden()
 
 
-def test_oral_nutrition_coalesces_overlapping_snapshot_refreshes(monkeypatch):
-    app = _application()
-
+@pytest.fixture
+def oral_refresh_workers(monkeypatch):
     class FakeWorker(QObject):
         succeeded = Signal(object)
         failed = Signal(object)
@@ -185,6 +184,11 @@ def test_oral_nutrition_coalesces_overlapping_snapshot_refreshes(monkeypatch):
         "rem_card.ui.shared.components.oral_nutrition_widget.AsyncCallThread",
         FakeWorker,
     )
+    return FakeWorker.instances
+
+
+def test_oral_nutrition_coalesces_overlapping_snapshot_refreshes(oral_refresh_workers):
+    app = _application()
     service = SimpleNamespace(build_oral_nutrition_snapshot=lambda *_: {})
     widget = OralNutritionWidget(service=service, role="doctor")
     widget.admission_id = 1
@@ -193,15 +197,86 @@ def test_oral_nutrition_coalesces_overlapping_snapshot_refreshes(monkeypatch):
     widget.refresh_data()
     widget.refresh_data()
 
-    assert len(FakeWorker.instances) == 1
+    assert len(oral_refresh_workers) == 1
     assert widget._refresh_pending is True
 
-    FakeWorker.instances[0].complete({})
+    oral_refresh_workers[0].complete({})
     app.processEvents()
 
-    assert len(FakeWorker.instances) == 2
+    assert len(oral_refresh_workers) == 2
     assert widget._refresh_pending is False
-    assert widget._refresh_worker is FakeWorker.instances[1]
+    assert widget._refresh_worker is oral_refresh_workers[1]
+
+
+@pytest.mark.parametrize("delivery", ["before_callback", "during_read", "after_read"])
+def test_diet_save_reads_once_when_notification_is_covered(oral_refresh_workers, delivery):
+    app = _application()
+    callbacks = {}
+    service = SimpleNamespace(
+        enqueue_write=lambda _description, _operation, **kwargs: callbacks.update(kwargs),
+        build_oral_nutrition_snapshot=lambda *_: {},
+    )
+    widget = OralNutritionWidget(service=service)
+    widget.admission_id = 1
+    widget.shift_date = datetime(2026, 8, 30, 8)
+    widget._snapshot = {"change_id": 10}
+    notification = {
+        "forced": True, "force_sources": ["diet_version_assign"], "last_change_id": 11,
+        "changed_entities": ["diet_plan_versions"],
+    }
+
+    widget._enqueue_write("diet_version_assign", lambda: None, show_diet_progress=True)
+    if delivery == "before_callback":
+        widget.handle_data_changes(notification)
+        assert not oral_refresh_workers
+    callbacks["on_success"]()
+    app.processEvents()
+    assert len(oral_refresh_workers) == 1
+    if delivery == "during_read":
+        widget.handle_data_changes(notification)
+
+    oral_refresh_workers[0].complete({"change_id": 11})
+    if delivery == "after_read":
+        widget.handle_data_changes({**notification, "changed_entities": []})
+    app.processEvents()
+
+    assert len(oral_refresh_workers) == 1
+    assert widget._snapshot["change_id"] == 11
+    assert widget._diet_save_overlay.isHidden()
+
+
+def test_external_diet_change_after_snapshot_cursor_triggers_followup(oral_refresh_workers):
+    app = _application()
+    widget = OralNutritionWidget(service=SimpleNamespace(build_oral_nutrition_snapshot=lambda *_: {}))
+    widget.admission_id = 1
+    widget.shift_date = datetime(2026, 8, 30, 8)
+    widget._snapshot = {"change_id": 10}
+    widget.refresh_data()
+    widget.handle_data_changes({"last_change_id": 12, "changed_entities": ["oral_intake_events"]})
+
+    oral_refresh_workers[0].complete({"change_id": 11})
+    app.processEvents()
+
+    assert len(oral_refresh_workers) == 2
+    assert widget._snapshot["change_id"] == 10
+    oral_refresh_workers[1].complete({"change_id": 12})
+    assert widget._snapshot["change_id"] == 12
+
+
+@pytest.mark.parametrize("notification", [
+    {"forced": True, "force_sources": ["diet_version_assign"], "last_change_id": 4, "gap_detected": True},
+    {"last_change_id": 10, "changed_entities": ["diet_templates"],
+     "previous_settings_change_id": 4, "last_settings_change_id": 5},
+])
+def test_diet_refresh_keeps_gap_and_settings_notifications(oral_refresh_workers, notification):
+    _application()
+    widget = OralNutritionWidget(service=SimpleNamespace(build_oral_nutrition_snapshot=lambda *_: {}))
+    widget.admission_id = 1
+    widget.shift_date = datetime(2026, 8, 30, 8)
+    widget._snapshot = {"change_id": 10}
+
+    widget.handle_data_changes(notification)
+    assert len(oral_refresh_workers) == 1
 
 
 def test_intake_double_click_edits_existing_fact_instead_of_creating_one(monkeypatch):
