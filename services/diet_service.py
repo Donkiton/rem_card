@@ -591,20 +591,21 @@ class DietPlanService:
             schedule_json=resolved_schedule, details_json=resolved_details,
             change_note=str(change_note or "").strip(), last_modified_by="doctor",
         )
-        previous_shift = None
-        if version_id is not None:
-            previous = self.version_dao.get_by_id(int(version_id))
-            previous_shift = previous.shift_start if previous is not None else None
         db = self.dao.db
         current_metadata = getattr(db, "_current_thread_write_metadata", None)
         options = current_metadata() if callable(current_metadata) else {}
         options.setdefault("write_budget_ms", DIET_ASSIGNMENT_WRITE_BUDGET_MS)
         with db.remcard_transaction(source="diet_plan_version_assign", write_options=options) as cur:
+            previous = None
+            if version_id is not None:
+                previous = self.version_dao.get_by_id(int(version_id), cursor=cur)
+                if previous is None or previous.admission_id != dto.admission_id:
+                    raise ValueError("Назначение диеты не найдено")
             if template is not None:
                 self._sync_template_row_for_fk(cur, template)
-            if version_id is not None:
+            if previous is not None:
                 version = self.version_dao.update_version_by_id(
-                    dto, expected_version=expected_version, cursor=cur
+                    dto, expected_version=expected_version, cursor=cur, current=previous
                 )
             else:
                 version = self.version_dao.upsert_version(
@@ -613,8 +614,8 @@ class DietPlanService:
             # Compatibility anchors keep reports and older clients on the latest
             # effective assignment for each affected medical day.
             affected_shifts = {shift_start}
-            if previous_shift is not None:
-                affected_shifts.add(previous_shift)
+            if previous is not None:
+                affected_shifts.add(previous.shift_start)
             for affected_shift in affected_shifts:
                 self._sync_day_anchor(cur, int(admission_id), affected_shift)
             if clear_facts_mode != "preserve":
@@ -668,6 +669,7 @@ class DietPlanService:
                 last_modified_by="doctor",
             ),
             cursor=cursor,
+            skip_unchanged=True,
         )
 
     def planned_items_for_day(self, admission_id: int, shift_date: datetime) -> list[dict[str, Any]]:
@@ -711,10 +713,26 @@ class DietPlanService:
         if template_id <= 0:
             return
 
-        version = int(template.version or 1)
-        now = _now_text()
-        cursor.execute("SELECT id FROM diet_templates WHERE id = ?", (template_id,))
-        if cursor.fetchone():
+        values = (
+            template.name,
+            template.diet_text,
+            template.schedule_json,
+            template.details_json,
+            int(template.is_default or 0),
+            int(template.version or 1),
+            template.last_modified_by or "doctor",
+        )
+        cursor.execute(
+            """
+            SELECT name, diet_text, schedule_json, details_json, is_default, version, last_modified_by
+            FROM diet_templates WHERE id = ?
+            """,
+            (template_id,),
+        )
+        current = cursor.fetchone()
+        if current is not None:
+            if tuple(current) == values:
+                return
             cursor.execute(
                 """
                 UPDATE diet_templates
@@ -728,16 +746,7 @@ class DietPlanService:
                     updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
                 WHERE id = ?
                 """,
-                (
-                    template.name,
-                    template.diet_text,
-                    template.schedule_json,
-                    template.details_json,
-                    int(template.is_default or 0),
-                    version,
-                    template.last_modified_by or "doctor",
-                    template_id,
-                ),
+                (*values, template_id),
             )
             return
 
@@ -745,21 +754,11 @@ class DietPlanService:
             """
             INSERT INTO diet_templates (
                 id, name, diet_text, schedule_json, details_json, is_default, version,
-                created_at, updated_at, last_modified_by
+                last_modified_by, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'), ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'))
             """,
-            (
-                template_id,
-                template.name,
-                template.diet_text,
-                template.schedule_json,
-                template.details_json,
-                int(template.is_default or 0),
-                version,
-                template.created_at or now,
-                template.last_modified_by or "doctor",
-            ),
+            (template_id, *values, template.created_at or _now_text()),
         )
 
 
