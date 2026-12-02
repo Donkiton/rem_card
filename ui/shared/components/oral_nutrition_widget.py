@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional
 
-from PySide6.QtCore import QDateTime, QEvent, QTimer, Qt, Signal
+from PySide6.QtCore import QDateTime, QEvent, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -519,6 +519,7 @@ class OralNutritionWidget(QWidget):
         self._refresh_generation = 0
         self._refresh_worker = None
         self._refresh_pending = False
+        self._refresh_change_id = 0
         self._write_pending = False
         self._diet_refresh_pending = False
         self._context_loading = False
@@ -742,6 +743,8 @@ class OralNutritionWidget(QWidget):
         return frame, layout
 
     def set_service(self, service):
+        if self.service is not service:
+            self._invalidate_refresh_cursor()
         self.service = service
         self.refresh_data()
 
@@ -754,6 +757,7 @@ class OralNutritionWidget(QWidget):
         context_changed = self.admission_id != normalized_admission_id or self.shift_date != shift_date
         if context_changed:
             self._hide_diet_save_progress()
+            self._refresh_change_id = 0
             self._local_undo = []
             self._snapshot = {}
         self.admission_id = normalized_admission_id
@@ -765,20 +769,51 @@ class OralNutritionWidget(QWidget):
 
     def handle_data_changes(self, payload: dict):
         changed = set(payload.get("changed_entities") or [])
-        if payload.get("forced") or changed.intersection({"diet_templates", "diet_plan", "diet_plan_versions", "oral_intake_events"}):
+        full_refresh = (
+            payload.get("gap_detected")
+            or payload.get("reason")
+            or (payload.get("sync_actions") or {}).get("full_refresh_required")
+        )
+        if full_refresh:
+            self._invalidate_refresh_cursor()
             self.refresh_data()
+            return
+        forced = payload.get("forced")
+        if not forced and not changed.intersection({"diet_templates", "diet_plan", "diet_plan_versions", "oral_intake_events"}):
+            return
+
+        force_sources = set(payload.get("force_sources") or [payload.get("force_source")])
+        settings_changed = (
+            int(payload.get("last_settings_change_id") or 0) != int(payload.get("previous_settings_change_id") or 0)
+            or any((change or {}).get("settings_change") for change in payload.get("changes") or [])
+        )
+        change_id = int(payload.get("last_change_id") or 0)
+        if change_id > 0 and not settings_changed and (not forced or force_sources == {"diet_version_assign"}):
+            if change_id <= int(self._snapshot.get("change_id") or 0):
+                return
+            if self._write_pending or self._refresh_worker is not None:
+                # The post-commit or in-flight read can already cover this notification.
+                self._refresh_change_id = max(self._refresh_change_id, change_id)
+                return
+        self.refresh_data()
+
+    def _invalidate_refresh_cursor(self):
+        self._refresh_change_id = 0
+        if "change_id" in self._snapshot:
+            self._snapshot = {**self._snapshot, "change_id": 0}
 
     def refresh_data(self, *_, **__):
         self._refresh_generation += 1
         generation = self._refresh_generation
         if not self.service or not self.admission_id or not self.shift_date:
             self._refresh_pending = False
+            self._refresh_change_id = 0
             self._context_loading = False
             self._hide_diet_save_progress()
             self._snapshot = {}
             self._render()
             return
-        if self._refresh_worker is not None and self._refresh_worker.isRunning():
+        if self._refresh_worker is not None:
             self._refresh_pending = True
             return
 
@@ -800,10 +835,12 @@ class OralNutritionWidget(QWidget):
         if self._refresh_worker is not worker:
             return
         self._refresh_worker = None
-        if not self._refresh_pending:
-            return
-        self._refresh_pending = False
-        QTimer.singleShot(0, self.refresh_data)
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self.refresh_data()
+        elif not self._write_pending and self._refresh_change_id:
+            self._refresh_change_id = 0
+            self.refresh_data()
 
     def _apply_snapshot(self, result, generation=None):
         if generation is None:
@@ -812,6 +849,10 @@ class OralNutritionWidget(QWidget):
             return
         if not isinstance(result, dict):
             self._refresh_failed(RuntimeError("Получены некорректные данные о питании"), generation)
+            return
+        if int(result.get("change_id") or 0) >= self._refresh_change_id:
+            self._refresh_change_id = 0
+        elif not self._write_pending:
             return
         self._context_loading = False
         self._snapshot = result
@@ -1482,6 +1523,8 @@ class OralNutritionWidget(QWidget):
             self.data_changed.emit()
         else:
             self._update_actions()
+            if self._refresh_change_id:
+                self.refresh_data()
 
     def _apply_write_failure(self, payload):
         payload = dict(payload or {})
@@ -1490,5 +1533,7 @@ class OralNutritionWidget(QWidget):
         self._write_pending = False
         self._hide_diet_save_progress()
         self._update_actions()
+        if self._refresh_change_id:
+            self.refresh_data()
         logger.warning("Oral nutrition write failed for %s: %s", description, exc, exc_info=True)
         CustomMessageBox.warning(self, "Питание", f"Не удалось сохранить данные: {exc}")
