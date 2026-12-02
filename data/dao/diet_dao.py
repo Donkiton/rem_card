@@ -151,12 +151,22 @@ class DietPlanDAO:
         )
         return self._map(row) if row else None
 
-    def upsert_plan(self, dto: DietPlanDTO, expected_version: Optional[int] = None, cursor=None) -> DietPlanDTO:
+    def upsert_plan(
+        self,
+        dto: DietPlanDTO,
+        expected_version: Optional[int] = None,
+        cursor=None,
+        *,
+        skip_unchanged: bool = False,
+    ) -> DietPlanDTO:
         if cursor is None:
             with self.db.remcard_transaction(source="diet_plan_upsert") as cur:
-                return self.upsert_plan(dto, expected_version=expected_version, cursor=cur)
+                return self.upsert_plan(
+                    dto, expected_version=expected_version, cursor=cur, skip_unchanged=skip_unchanged,
+                )
 
         shift_start = _dt_to_db(dto.shift_start)
+        values = (dto.template_id, dto.diet_text, dto.schedule_json, dto.details_json, dto.last_modified_by or "doctor")
         cursor.execute(
             """
             SELECT *
@@ -169,6 +179,10 @@ class DietPlanDAO:
         if row:
             current = self._map(row)
             expected = int(expected_version if expected_version is not None else current.version or 0)
+            if skip_unchanged and row["version"] == expected and values == (
+                row["template_id"], row["diet_text"], row["schedule_json"], row["details_json"], row["last_modified_by"],
+            ):
+                return current
             cursor.execute(
                 """
                 UPDATE diet_plan
@@ -181,15 +195,7 @@ class DietPlanDAO:
                     updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
                 WHERE id = ? AND version = ?
                 """,
-                (
-                    dto.template_id,
-                    dto.diet_text,
-                    dto.schedule_json,
-                    dto.details_json,
-                    dto.last_modified_by or "doctor",
-                    int(current.id),
-                    expected,
-                ),
+                (*values, int(current.id), expected),
             )
             if cursor.rowcount == 0:
                 raise OptimisticLockError("План питания был изменен другим пользователем")
@@ -364,14 +370,17 @@ class DietPlanVersionDAO:
         dto: DietPlanVersionDTO,
         expected_version: Optional[int] = None,
         cursor=None,
+        *,
+        current: Optional[DietPlanVersionDTO] = None,
     ) -> DietPlanVersionDTO:
         if dto.id is None:
             raise ValueError("Diet plan version id is required")
         if cursor is None:
             with self.db.remcard_transaction(source="diet_plan_version_update") as cur:
                 return self.update_version_by_id(dto, expected_version=expected_version, cursor=cur)
-        current = self.get_by_id(int(dto.id), cursor=cursor)
         if current is None:
+            current = self.get_by_id(int(dto.id), cursor=cursor)
+        if current is None or current.id != int(dto.id) or current.admission_id != dto.admission_id:
             raise ValueError("Назначение диеты не найдено")
         expected = int(expected_version if expected_version is not None else current.version or 0)
         try:

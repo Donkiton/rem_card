@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -139,12 +140,75 @@ def test_assign_diet_and_clear_facts_rollback_together():
         plans.assign_version(1, change, template_id=10, clear_facts_mode="before")
     assert db.conn.execute("SELECT COUNT(*) FROM diet_plan_versions").fetchone()[0] == 1
     assert db.conn.execute("SELECT COUNT(*) FROM oral_intake_events").fetchone()[0] == 2
+    assert plans.get_plan(1, first).template_id == 9
+    assert db.conn.execute("SELECT id FROM diet_templates WHERE id = 10").fetchone() is None
 
     db.conn.execute("DROP TRIGGER fail_clear")
     plans.assign_version(1, change, template_id=10, clear_facts_mode="before")
     assert db.last_write_options["write_budget_ms"] == 15_000
     assert db.conn.execute("SELECT COUNT(*) FROM diet_plan_versions").fetchone()[0] == 2
     assert db.conn.execute("SELECT COUNT(*) FROM oral_intake_events").fetchone()[0] == 1
+
+
+def test_diet_edit_skips_unchanged_template_and_daily_plan():
+    db, plans, _oral = _services()
+    start = datetime(2026, 8, 29, 8)
+    earlier = plans.assign_version(1, start, template_id=9)
+    latest = plans.assign_version(1, start + timedelta(hours=4), template_id=9, diet_text="Последний план")
+    daily_plan = plans.get_plan(1, start)
+    change_id = db.conn.execute("SELECT MAX(id) FROM change_log").fetchone()[0]
+    db.conn.execute("""
+        CREATE TRIGGER reject_template_rewrite BEFORE UPDATE ON diet_templates
+        BEGIN SELECT RAISE(ABORT, 'unexpected template rewrite'); END
+    """)
+
+    note_edit = plans.assign_version(
+        1, latest.effective_from, template_id=9, diet_text=latest.diet_text, change_note="Уточнение",
+        version_id=latest.id, expected_version=latest.version,
+    )
+    earlier_edit = plans.assign_version(
+        1, start, template_id=9, diet_text="Ранний план", version_id=earlier.id, expected_version=earlier.version,
+    )
+
+    assert note_edit.change_note == "Уточнение"
+    assert earlier_edit.diet_text == "Ранний план"
+    assert plans.get_plan(1, start) == daily_plan
+    entities = db.conn.execute(
+        "SELECT entity_name FROM change_log WHERE id > ? ORDER BY id", (change_id,)
+    )
+    assert [row[0] for row in entities] == ["diet_plan_versions", "diet_plan_versions"]
+
+    db.conn.execute("DROP TRIGGER reject_template_rewrite")
+    templates = plans.template_service.templates
+    templates[9] = replace(templates[9], diet_text="Новый текст шаблона", version=2)
+    next_shift = start + timedelta(days=1)
+    moved = plans.assign_version(
+        1, next_shift, template_id=9, version_id=note_edit.id, expected_version=note_edit.version,
+    )
+    assert moved.id == latest.id
+    assert plans.get_plan(1, start).diet_text == earlier_edit.diet_text
+    assert plans.get_plan(1, next_shift).diet_text == "Новый текст шаблона"
+    assert tuple(db.conn.execute("SELECT diet_text, version FROM diet_templates WHERE id = 9").fetchone()) == (
+        "Новый текст шаблона", 2,
+    )
+
+
+def test_diet_edit_rejects_stale_version_and_other_admission():
+    db, plans, _oral = _services()
+    _insert_admission(db, admission_id=2)
+    start = datetime(2026, 8, 29, 8)
+    first = plans.assign_version(1, start, template_id=9)
+    saved = plans.assign_version(1, start, template_id=9, version_id=first.id, expected_version=first.version)
+
+    with pytest.raises(OptimisticLockError):
+        plans.assign_version(1, start, template_id=10, version_id=first.id, expected_version=first.version)
+    with pytest.raises(ValueError, match="Назначение диеты не найдено"):
+        plans.assign_version(2, start, template_id=10, version_id=first.id)
+
+    assert plans.active_at(1, start) == saved
+    assert plans.get_plan(1, start).template_id == 9
+    assert plans.get_plan(2, start) is None
+    assert db.conn.execute("SELECT id FROM diet_templates WHERE id = 10").fetchone() is None
 
 
 def test_template_assignment_preserves_doctor_schedule_edits():
