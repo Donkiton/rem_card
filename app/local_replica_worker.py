@@ -523,6 +523,19 @@ def _sync_snapshot(
             _remove_with_sidecars(temp_db_path)
 
 
+def _check_writer_lock_before_snapshot(writer_lock_path: str) -> None:
+    diagnostics = current_copy()
+    if not writer_lock_path or not diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
+        return
+    diagnostics.call(
+        "writer_lock_cleanup",
+        FileWriteLock(writer_lock_path).cleanup_abandoned,
+        source="local_replica_writer_probe",
+    )
+    if diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
+        raise LocalReplicaWriterBusy()
+
+
 def _sync_snapshot_with_network_lease(
     message: dict[str, Any],
     *,
@@ -628,14 +641,7 @@ def _sync_snapshot_with_network_lease_observed(
             progress_callback("lease_acquire")
         if debug_lease_delay_sec:
             time.sleep(debug_lease_delay_sec)
-        if writer_lock_path and diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-            diagnostics.call(
-                "writer_lock_cleanup",
-                FileWriteLock(writer_lock_path).cleanup_abandoned,
-                source="local_replica_writer_probe",
-            )
-            if diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-                raise LocalReplicaWriterBusy()
+        _check_writer_lock_before_snapshot(writer_lock_path)
         if rotation_gate is not None and os.path.exists(rotation_lock_path):
             rotation_gate.cleanup_abandoned(
                 source="local_replica_rotation_gate",
