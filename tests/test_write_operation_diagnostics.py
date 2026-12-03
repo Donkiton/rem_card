@@ -187,6 +187,101 @@ def test_fast_success_does_not_add_detailed_transaction_summary(database, events
     assert not any(row["metric"] == "sqlite_write_transaction_diagnostic" for row in events)
 
 
+@pytest.fixture
+def file_lock_observations(monkeypatch, events):
+    elapsed = [0.0]
+    monkeypatch.setattr(shared, "record_metric", lambda name, value=None, **fields:
+                        events.append({"metric": name, "value": value, **fields}))
+    monkeypatch.setattr(shared.time, "perf_counter", lambda: elapsed[0])
+
+    def advance(seconds):
+        elapsed[0] += seconds
+
+    return advance, events
+
+
+def test_slow_lock_publication_and_release_share_token(tmp_path, monkeypatch, file_lock_observations):
+    advance, events = file_lock_observations
+    lock = shared.FileWriteLock(str(tmp_path / "db.lock"))
+    publish = lock._publish_staged_payload_exclusive
+
+    def slow_publish(staged_path):
+        advance(1.25)
+        publish(staged_path)
+
+    monkeypatch.setattr(lock, "_publish_staged_payload_exclusive", slow_publish)
+    assert lock.acquire("private owner", "save_vital:123456")
+    assert lock.acquire("private owner", "save_vital:123456")
+    advance(0.25)
+    assert lock.release()
+    assert (tmp_path / "db.lock").is_file()
+    assert lock.release()
+    acquire, release = events
+    assert acquire["metric"] == "sqlite_db_lock_slow_acquire"
+    assert acquire["source"] == "save_vital"
+    assert acquire["acquired"] and not acquire["existing_lock_seen"]
+    assert acquire["value"] == acquire["phases_ms"]["publish"] == 1250
+    assert {"check_existing", "stage_file", "publish"} <= acquire["phases_ms"].keys()
+    assert release["metric"] == "sqlite_db_lock_slow_release"
+    assert acquire["lock_token"] == release["lock_token"]
+    assert release["held_ms"] == 250
+    assert release["released"]
+    assert not list(tmp_path.iterdir())
+    encoded = json.dumps(events)
+    for private in ("private owner", "123456", str(tmp_path)):
+        assert private not in encoded
+
+
+def test_slow_lock_conflict_reports_existing_owner(tmp_path, monkeypatch, file_lock_observations):
+    advance, events = file_lock_observations
+    path = tmp_path / "db.lock"
+    holder = shared.FileWriteLock(str(path))
+    contender = shared.FileWriteLock(str(path))
+    read_payload = contender._try_read_payload
+
+    def slow_read():
+        advance(1.5)
+        return read_payload()
+
+    monkeypatch.setattr(contender, "_try_read_payload", slow_read)
+    assert holder.acquire("private owner", "status_outcome_details:123456")
+    assert not contender.acquire("contender", "save_vital")
+    assert holder.release()
+    conflict = next(row for row in events if row["metric"] == "sqlite_db_lock_slow_acquire")
+    release = next(row for row in events if row["metric"] == "sqlite_db_lock_slow_release")
+    assert not conflict["acquired"] and conflict["existing_lock_seen"]
+    assert conflict["lock_holder_pid"] == shared.os.getpid()
+    assert conflict["lock_holder_host"] == shared.socket.gethostname()
+    assert conflict["lock_holder_source"] == "status_outcome_details"
+    assert conflict["lock_token"] is None
+    assert conflict["lock_holder_token"] == release["lock_token"]
+    assert conflict["phases_ms"]["inspect_existing"] == 1500
+    assert "stage_file" not in conflict["phases_ms"]
+    assert release["held_ms"] == 1500
+
+
+def test_fast_file_lock_has_no_new_events(tmp_path, file_lock_observations):
+    _, events = file_lock_observations
+    lock = shared.FileWriteLock(str(tmp_path / "db.lock"))
+    assert lock.acquire("owner", "save_vital")
+    assert lock.release()
+    assert events == []
+
+
+def test_file_lock_telemetry_failure_does_not_change_ownership(tmp_path, monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("metrics unavailable")
+
+    monkeypatch.setattr(shared, "_SLOW_DB_LOCK_MS", 0)
+    monkeypatch.setattr(shared, "record_metric", broken)
+    path = tmp_path / "db.lock"
+    lock = shared.FileWriteLock(str(path))
+    assert lock.acquire("owner", "save_vital")
+    assert path.is_file()
+    assert lock.release()
+    assert not path.exists()
+
+
 def test_nested_success_does_not_claim_outer_transaction_committed(database, events, monkeypatch):
     connection, controller = database
     monkeypatch.setattr(diagnostics, "SLOW_WRITE_MS", 0)
