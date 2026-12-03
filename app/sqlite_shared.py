@@ -3,6 +3,7 @@ import logging
 import os
 import queue
 import random
+import re
 import hashlib
 import shutil
 import socket
@@ -41,6 +42,7 @@ _SQLITE_ALLOWED_JOURNAL_MODES = {"DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL
 _SQLITE_ALLOWED_SYNCHRONOUS = {"OFF", "NORMAL", "FULL", "EXTRA"}
 _SQLITE_ALLOWED_TEMP_STORE = {"DEFAULT", "FILE", "MEMORY"}
 _LOCK_READ_UNAVAILABLE = object()
+_SLOW_DB_LOCK_MS = 1000.0
 _SQLITE_NATIVE_MAINTENANCE_LOCK = threading.RLock()
 _SQLITE_DIAGNOSTICS_LOCK = threading.Lock()
 _ACTIVE_SQLITE_OPERATIONS: dict[int, dict[str, Any]] = {}
@@ -247,6 +249,7 @@ def describe_sqlite_lock_holder(lock_path: str) -> dict[str, Any]:
             "holder_host": str(payload.get("host") or ""),
             "holder_user_id": str(payload.get("user_id") or ""),
             "holder_source": str(payload.get("source") or ""),
+            "holder_lock_token": _diagnostic_lock_token(payload.get("lock_token")),
             "holder_created_at": _payload_created_at(payload),
             "holder_age_ms": _payload_age_ms(payload),
             **{f"holder_{key}": payload.get(key) for key in
@@ -256,12 +259,17 @@ def describe_sqlite_lock_holder(lock_path: str) -> dict[str, Any]:
     return base
 
 
+def _diagnostic_lock_token(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{32}", value) else None
+
+
 def _lock_holder_metric_fields(holder: dict[str, Any] | None) -> dict[str, Any]:
     data = dict(holder or {})
     return {
         "lock_holder_pid": data.get("holder_pid"),
         "lock_holder_host": data.get("holder_host"),
         "lock_holder_source": data.get("holder_source"),
+        "lock_holder_token": data.get("holder_lock_token"),
         "lock_holder_age_ms": data.get("holder_age_ms"),
         "lock_holder_read_reason": data.get("reason", "unknown"),
         "lock_holder_kind": "file_lock",
@@ -1018,6 +1026,86 @@ def restore_from_best_available_source(
     return selected_source, quarantined_path
 
 
+@dataclass
+class _DbLockTiming:
+    source: str
+    metric_context: dict[str, Any] | None
+    started: float = field(default_factory=lambda: time.perf_counter())
+    phases_ms: dict[str, float] = field(default_factory=dict)
+    existing_lock_seen: bool = False
+    existing_payload: dict[str, Any] | None = None
+    lock_token: str | None = None
+    published: float | None = None
+    published_at_epoch: float | None = None
+    slow_acquire: bool = False
+
+    def published_lock(self, token: str):
+        self.lock_token = token
+        self.published = time.perf_counter()
+        self.published_at_epoch = round(time.time(), 3)
+
+    def _metric_fields(self) -> dict[str, Any]:
+        return {
+            "source": write_operation_family(self.source),
+            "lock_token": self.lock_token,
+            "published_at_epoch": self.published_at_epoch,
+            **write_diagnostic_fields(self.metric_context),
+        }
+
+    def report_acquire(self, acquired: bool):
+        elapsed_ms = (time.perf_counter() - self.started) * 1000.0
+        self.slow_acquire = elapsed_ms >= _SLOW_DB_LOCK_MS
+        if not self.slow_acquire:
+            return
+        try:
+            owner = self.existing_payload or {}
+            host = owner.get("host")
+            _write_metric(
+                "sqlite_db_lock_slow_acquire",
+                round(elapsed_ms, 3),
+                acquired=acquired,
+                existing_lock_seen=self.existing_lock_seen,
+                lock_holder_pid=_coerce_lock_pid(owner.get("pid")),
+                lock_holder_host=host if isinstance(host, str) and re.fullmatch(r"[\w.-]{1,253}", host) else None,
+                lock_holder_source=write_operation_family(owner.get("source")) if owner else None,
+                lock_holder_token=_diagnostic_lock_token(owner.get("lock_token")),
+                phases_ms={name: round(ms, 3) for name, ms in self.phases_ms.items()},
+                **self._metric_fields(),
+            )
+        except Exception:
+            pass
+
+    def report_release(self, started: float, released: bool):
+        if self.published is None:
+            return
+        held_ms = (started - self.published) * 1000.0
+        release_ms = (time.perf_counter() - started) * 1000.0
+        if not self.slow_acquire and held_ms + release_ms < _SLOW_DB_LOCK_MS:
+            return
+        try:
+            _write_metric(
+                "sqlite_db_lock_slow_release",
+                round(held_ms + release_ms, 3),
+                held_ms=round(held_ms, 3),
+                release_ms=round(release_ms, 3),
+                released=released,
+                **self._metric_fields(),
+            )
+        except Exception:
+            pass
+
+
+def _time_db_lock_call(timing: _DbLockTiming | None, phase: str, function, /, *args, **kwargs):
+    if timing is None:
+        return function(*args, **kwargs)
+    started = time.perf_counter()
+    try:
+        return function(*args, **kwargs)
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        timing.phases_ms[phase] = timing.phases_ms.get(phase, 0.0) + elapsed_ms
+
+
 class FileWriteLock:
     _AUDITED_SOURCES = {
         "db_rotation",
@@ -1060,6 +1148,8 @@ class FileWriteLock:
         )
         self._owner_token = None
         self._owner_thread_id = None
+        self._owner_timing: _DbLockTiming | None = None
+        self._measure_db_lock = os.path.basename(lock_path).lower() == "db.lock"
         self._reentrancy = 0
         self._mutex = threading.Lock()
 
@@ -1158,9 +1248,14 @@ class FileWriteLock:
         source: str,
         thread_id: int,
         metric_context: dict[str, Any] | None,
+        timing: _DbLockTiming | None = None,
     ) -> bool:
         """Return True only when the caller should retry exclusive publication."""
         existing = self._try_read_payload()
+        if timing is not None:
+            timing.existing_lock_seen = True
+            if isinstance(existing, dict):
+                timing.existing_payload = existing
         if existing is _LOCK_READ_UNAVAILABLE:
             return self.cleanup_abandoned(
                 source=source,
@@ -1616,17 +1711,29 @@ class FileWriteLock:
                 self._reentrancy += 1
                 return True
 
-        os.makedirs(os.path.dirname(self.lock_path), exist_ok=True)
+        timing = _DbLockTiming(source, metric_context) if self._measure_db_lock else None
+        acquired = False
+        try:
+            acquired = self._acquire(owner_id, source, thread_id, metric_context, timing)
+            return acquired
+        finally:
+            if timing is not None:
+                timing.report_acquire(acquired)
+
+    def _acquire(self, owner_id, source, thread_id, metric_context, timing) -> bool:
+        _time_db_lock_call(timing, "prepare_directory", os.makedirs, os.path.dirname(self.lock_path), exist_ok=True)
         payload = self._build_payload(owner_id, source)
         raw = json.dumps(payload, ensure_ascii=True).encode("utf-8")
 
         while True:
-            if os.path.exists(self.lock_path):
-                if self._recover_existing_for_acquire(
+            if _time_db_lock_call(timing, "check_existing", os.path.exists, self.lock_path):
+                if _time_db_lock_call(
+                    timing, "inspect_existing", self._recover_existing_for_acquire,
                     owner_id=owner_id,
                     source=source,
                     thread_id=thread_id,
                     metric_context=metric_context,
+                    timing=timing,
                 ):
                     continue
                 return False
@@ -1634,13 +1741,16 @@ class FileWriteLock:
             staged_path = ""
             created_here = False
             try:
-                staged_path = self._write_staged_payload(raw)
-                self._publish_staged_payload_exclusive(staged_path)
+                staged_path = _time_db_lock_call(timing, "stage_file", self._write_staged_payload, raw)
+                _time_db_lock_call(timing, "publish", self._publish_staged_payload_exclusive, staged_path)
                 staged_path = ""
                 created_here = True
+                if timing is not None:
+                    timing.published_lock(payload["lock_token"])
                 with self._mutex:
                     self._owner_token = payload
                     self._owner_thread_id = thread_id
+                    self._owner_timing = timing
                     self._reentrancy = 1
                 if source in self._AUDITED_SOURCES:
                     record_metric(
@@ -1654,11 +1764,13 @@ class FileWriteLock:
                 return True
             except FileExistsError:
                 self._discard_staged_payload(staged_path)
-                if self._recover_existing_for_acquire(
+                if _time_db_lock_call(
+                    timing, "inspect_existing", self._recover_existing_for_acquire,
                     owner_id=owner_id,
                     source=source,
                     thread_id=thread_id,
                     metric_context=metric_context,
+                    timing=timing,
                 ):
                     continue
                 return False
@@ -1754,10 +1866,23 @@ class FileWriteLock:
                 return True
 
             owner_token = dict(self._owner_token)
+            timing = self._owner_timing
             self._owner_token = None
             self._owner_thread_id = None
+            self._owner_timing = None
             self._reentrancy = 0
 
+        if timing is None:
+            return self._release_owned_lock(owner_token)
+        started = time.perf_counter()
+        released = False
+        try:
+            released = self._release_owned_lock(owner_token)
+            return released
+        finally:
+            timing.report_release(started, released)
+
+    def _release_owned_lock(self, owner_token: dict[str, Any]) -> bool:
         try:
             for attempt in range(10):
                 try:
