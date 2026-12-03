@@ -629,7 +629,13 @@ def _sync_snapshot_with_network_lease_observed(
         if debug_lease_delay_sec:
             time.sleep(debug_lease_delay_sec)
         if writer_lock_path and diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-            raise LocalReplicaWriterBusy()
+            diagnostics.call(
+                "writer_lock_cleanup",
+                FileWriteLock(writer_lock_path).cleanup_abandoned,
+                source="local_replica_writer_probe",
+            )
+            if diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
+                raise LocalReplicaWriterBusy()
         if rotation_gate is not None and os.path.exists(rotation_lock_path):
             rotation_gate.cleanup_abandoned(
                 source="local_replica_rotation_gate",
