@@ -685,7 +685,12 @@ def initialize_crash_session(role: str | None = None) -> str:
             },
         )
         try:
-            faulthandler.enable(file=fault_file)
+            if is_compiled() and sys.platform == "win32" and sys.version_info[:3] == (3, 11, 0):
+                # This Windows build can crash while dumping other threads
+                # from the native exception handler invoked by UI Automation.
+                faulthandler.disable()
+            else:
+                faulthandler.enable(file=fault_file)
         except Exception:
             fault_file.close()
             _remove_file(native_path)

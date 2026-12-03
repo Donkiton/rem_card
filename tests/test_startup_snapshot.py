@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import sqlite3
 import threading
 import time
@@ -70,6 +71,49 @@ def test_snapshot_validates_source_without_central_quickcheck_and_without_writes
         assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
         assert conn.execute("SELECT value FROM example").fetchone() == ("synthetic",)
     assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("owner", "pid_alive", "expect_snapshot"),
+    [
+        ("local", False, True),
+        ("local", True, False),
+        ("local", None, False),
+        ("remote", False, False),
+        ("malformed", False, False),
+    ],
+)
+def test_snapshot_recovers_only_a_proven_dead_writer(source, monkeypatch, owner, pid_alive, expect_snapshot):
+    from rem_card.app import sqlite_shared
+
+    writer_lock = source.with_name("db.lock")
+    if owner == "malformed":
+        writer_lock.write_text("{", encoding="utf-8")
+    else:
+        writer_lock.write_text(json.dumps({
+            "host": socket.gethostname() if owner == "local" else "foreign-workstation",
+            "pid": 12345,
+            "source": "status_outcome_details",
+            "lock_token": "observed-writer",
+            "timestamp": time.time() - 7200,
+        }), encoding="utf-8")
+    original_lock = writer_lock.read_bytes()
+    original_db = source.read_bytes()
+    monkeypatch.setattr(sqlite_shared, "is_local_pid_alive", lambda pid: pid_alive)
+
+    def fallback(*args, **kwargs):
+        assert not expect_snapshot, "a dead writer must not trigger the direct database check"
+        assert kwargs["fallback_reason"] == "writer_busy"
+        return True, json.dumps({"snapshot": None}), False
+
+    monkeypatch.setattr(snapshots, "_direct_without_seed", fallback)
+    result = checked(source)
+    assert (result["snapshot"] is not None) is expect_snapshot
+    if expect_snapshot:
+        assert not writer_lock.exists()
+    else:
+        assert writer_lock.read_bytes() == original_lock
+    assert source.read_bytes() == original_db
 
 
 def test_same_master_seeds_two_roles_but_does_not_confirm_freshness(source, tmp_path):

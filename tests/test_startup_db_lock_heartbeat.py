@@ -129,6 +129,30 @@ class ReplicaLeaseAbandonmentTests(unittest.TestCase):
                 self.assertFalse(self._lease(path).cleanup_abandoned(source="db_rotation_replica_wait"))
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), replacement)
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows deletion by handle")
+    def test_writer_published_after_last_path_check_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "db.lock")
+            dead = {"host": socket.gethostname(), "pid": 12345,
+                    "source": "status_outcome_details", "lock_token": "dead"}
+            replacement = {**dead, "pid": os.getpid(), "lock_token": "active"}
+            path.write_text(json.dumps(dead), encoding="utf-8")
+            lock = self._lease(path)
+            compare = lock._same_lock_snapshot
+
+            def replace_after_comparison(previous, current):
+                matched = compare(previous, current)
+                self.assertTrue(matched)
+                staged = path.with_suffix(".new")
+                staged.write_text(json.dumps(replacement), encoding="utf-8")
+                staged.replace(path)
+                return matched
+
+            with patch("rem_card.app.sqlite_shared.is_local_pid_alive", return_value=False):
+                with patch.object(lock, "_same_lock_snapshot", side_effect=replace_after_comparison):
+                    self.assertFalse(lock.cleanup_abandoned(source="local_replica_writer_probe"))
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), replacement)
+
 
 if __name__ == "__main__":
     unittest.main()

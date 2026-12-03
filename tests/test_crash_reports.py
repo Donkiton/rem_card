@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -72,6 +73,37 @@ def test_clean_session_creates_no_crash_report(tmp_path, monkeypatch):
 
     assert list((spool / "outbox").glob("*.json")) == [] if (spool / "outbox").exists() else True
     assert list((spool / "sessions").glob("*.json")) == []
+
+
+@pytest.mark.parametrize(
+    ("platform", "version", "compiled", "expected_handler_call"),
+    [
+        ("win32", (3, 11, 0), True, "disable"),
+        ("win32", (3, 11, 0), False, "enable"),
+        ("win32", (3, 11, 1), True, "enable"),
+        ("linux", (3, 11, 0), True, "enable"),
+    ],
+)
+def test_crash_session_bypasses_unsafe_automatic_handler(
+    tmp_path, monkeypatch, platform, version, compiled, expected_handler_call
+):
+    monkeypatch.setenv("REMCARD_CRASH_OUTBOX_DIR", str(tmp_path / "spool"))
+    monkeypatch.setattr(crash_reports, "sys", SimpleNamespace(platform=platform, version_info=version))
+    monkeypatch.setattr(crash_reports, "is_compiled", lambda: compiled)
+    handler_calls = []
+    manual_dumps = []
+    monkeypatch.setattr(crash_reports.faulthandler, "enable", lambda **kwargs: handler_calls.append("enable"))
+    monkeypatch.setattr(crash_reports.faulthandler, "disable", lambda: handler_calls.append("disable"))
+    monkeypatch.setattr(crash_reports.faulthandler, "dump_traceback", lambda **kwargs: manual_dumps.append(kwargs))
+    monkeypatch.setattr(crash_reports, "_ui_hang_stack_signature", lambda: "synthetic")
+
+    try:
+        assert crash_reports.initialize_crash_session(role="unified")
+        assert handler_calls == [expected_handler_call]
+        assert crash_reports.dump_current_thread_stacks() == "captured"
+        assert len(manual_dumps) == 1
+    finally:
+        crash_reports.finalize_crash_session(exit_code=0)
 
 
 def test_ui_hang_keeps_first_dump_resume_report_and_send_times(tmp_path, monkeypatch):

@@ -133,6 +133,56 @@ class _LockFileSnapshot:
     error_message_sanitized: str = ""
 
 
+def _remove_unchanged_windows_lock(path: str, snapshot: _LockFileSnapshot) -> bool:
+    """Verify contents and delete through the same handle, even on an SMB share."""
+    import ctypes
+    from ctypes import wintypes
+
+    if snapshot.size is None:
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    read_file = kernel32.ReadFile
+    read_file.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    read_file.restype = wintypes.BOOL
+    set_file_info = kernel32.SetFileInformationByHandle
+    set_file_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    set_file_info.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    read_and_delete = 0x80000000 | 0x00010000  # GENERIC_READ | DELETE
+    share_read, open_existing, open_reparse_point = 1, 3, 0x00200000
+    handle = create_file(path, read_and_delete, share_read, None, open_existing, open_reparse_point, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # Deny concurrent writes and renames while comparing the opened file.
+        content = ctypes.create_string_buffer(snapshot.size + 1)
+        read_size = wintypes.DWORD()
+        if not read_file(handle, content, len(content), ctypes.byref(read_size), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        contents_match = hashlib.sha256(content.raw[:read_size.value]).hexdigest() == snapshot.content_hash
+        if read_size.value != snapshot.size or not contents_match:
+            return False
+        delete_file = wintypes.BOOLEAN(True)
+        file_disposition_info = 4
+        if not set_file_info(handle, file_disposition_info, ctypes.byref(delete_file), ctypes.sizeof(delete_file)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+    finally:
+        close_handle(handle)
+
+
 def _timestamp_ms() -> int:
     return int(time.time() * 1000.0)
 
@@ -1368,7 +1418,17 @@ class FileWriteLock:
             )
             return False
         try:
-            os.remove(self.lock_path)
+            if os.name == "nt":
+                if not _remove_unchanged_windows_lock(self.lock_path, latest):
+                    self._record_cleanup_skipped(
+                        "changed_during_cleanup_check",
+                        latest,
+                        source=source,
+                        metric_context=metric_context,
+                    )
+                    return False
+            else:
+                os.remove(self.lock_path)
         except FileNotFoundError:
             self._record_cleanup_skipped(
                 "changed_during_cleanup_check",
