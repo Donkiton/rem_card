@@ -12,8 +12,12 @@ import pytest
 
 from rem_card.data.dao.patient_status_dao import InitialStatusOutcome, PatientStatusDAO
 from rem_card.data.dao.db_manager import DatabaseManager
+from rem_card.data.dto.remcard_dto import PatientStatus
 from rem_card.app.network_write_worker import NetworkWriteWorkerTimeout
-from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteWriteController, configure_connection
+from rem_card.app.sqlite_shared import (
+    QueuedWriteDeadlineExceeded, SQLiteBeginBusyError, SQLiteTransactionCleanupError,
+    SQLiteWriteController, configure_connection,
+)
 from rem_card.services import patient_status_service as patient_status_service_module
 from rem_card.services.patient_status_service import PatientStatusService
 from rem_card.services.remcard_facade import RemCardService
@@ -395,6 +399,48 @@ class _RunningQueue(_Queue):
             if kwargs["on_success"]:
                 kwargs["on_success"](result)
         return True
+
+
+def test_transfer_is_submitted_once_and_uses_a_begin_only_wait(monkeypatch):
+    queue = _Queue()
+    service = PatientStatusService(SimpleNamespace(db=None), data_service=queue)
+    monkeypatch.setattr(service, "change_status_with_outcome_details", lambda *_args, **_kwargs: True)
+    errors = []
+    when = datetime(2026, 12, 4, 10)
+
+    service.enqueue_change_status_with_outcome_details(7, PatientStatus.TRANSFERRED, when)
+    service.enqueue_change_status_with_outcome_details(7, PatientStatus.TRANSFERRED, when, on_error=errors.append)
+    assert len(queue.calls) == 1
+    assert len(errors) == 1
+    assert service.is_transfer_pending(7)
+    submit = queue.calls[0]
+    assert submit["write_metadata"] == {
+        "begin_busy_timeouts_ms": {"status_outcome_details": 200},
+        "queue_retryable": False,
+    }
+    assert submit["operation"]() is True
+    submit["on_settled"]("committed", True)
+    assert not service.is_transfer_pending(7)
+    service.enqueue_change_status_with_outcome_details(7, PatientStatus.TRANSFERRED, when)
+    assert len(queue.calls) == 2
+
+
+@pytest.mark.parametrize("error_type", [SQLiteBeginBusyError, SQLiteTransactionCleanupError])
+def test_transfer_preserves_database_failure_state(error_type):
+    failure = error_type("test failure")
+
+    @contextmanager
+    def transaction(**_kwargs):
+        raise failure
+        yield
+
+    dao = PatientStatusDAO(SimpleNamespace(remcard_transaction=transaction))
+    with pytest.raises(error_type) as raised:
+        dao.change_status_with_outcome_details(
+            7, PatientStatus.TRANSFERRED, datetime(2026, 12, 4, 10),
+            admission_details={"transfer_department": "Тест"},
+        )
+    assert raised.value is failure
 
 
 def _commit_busy_timeout(message="Write budget exhausted at commit"):

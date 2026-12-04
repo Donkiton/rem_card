@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -30,6 +31,46 @@ class SQLiteWriteCommitRetryTest(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def test_short_begin_yields_the_file_lock_and_restores_commit_policy(self):
+        controller = SQLiteWriteController(
+            str(self.db_path), str(self.lock_path), "test-doctor", retry_delay_ms=20,
+        )
+        with closing(sqlite3.connect(self.db_path, isolation_level=None)) as writer:
+            with closing(sqlite3.connect(self.db_path, isolation_level=None, check_same_thread=False)) as blocker:
+                writer.execute("PRAGMA busy_timeout = 1200")
+                blocker.execute("BEGIN IMMEDIATE")
+                lock_released_before_begin = threading.Event()
+                holder_waited_for_release = []
+                original_release = controller.lock.release
+                statements = []
+                writer.set_trace_callback(statements.append)
+
+                def release_file_lock():
+                    result = original_release()
+                    if result and not writer.in_transaction:
+                        lock_released_before_begin.set()
+                    return result
+
+                def release_sqlite_lock():
+                    holder_waited_for_release.append(lock_released_before_begin.wait(3.0))
+                    blocker.execute("ROLLBACK")
+
+                holder = threading.Thread(target=release_sqlite_lock, daemon=True)
+                holder.start()
+                try:
+                    with patch.object(controller.lock, "release", side_effect=release_file_lock):
+                        with controller.transaction(
+                            writer, source="status_outcome_details",
+                            write_options={"begin_busy_timeouts_ms": {"status_outcome_details": 30}},
+                        ) as cursor:
+                            assert cursor.execute("PRAGMA busy_timeout").fetchone()[0] == 1200
+                            cursor.execute("INSERT INTO clinical_events(value) VALUES ('transferred')")
+                    assert writer.execute("SELECT value FROM clinical_events").fetchall() == [("transferred",)]
+                finally:
+                    holder.join(timeout=4.0)
+                assert holder_waited_for_release == [True]
+                assert statements.index("PRAGMA busy_timeout = 30") < statements.index("BEGIN IMMEDIATE")
 
     def test_interactive_commit_waits_for_reader_without_replaying_write(self):
         reader = sqlite3.connect(

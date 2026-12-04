@@ -11,6 +11,7 @@ from rem_card.ui.shared.base_sector import BaseSectorWidget
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import PatientStatus
+from rem_card.services.patient_status_service import transfer_error_message
 from rem_card.ui.rem_card_sectors.s_print.movement import movement_comment_text
 from rem_card.ui.rem_card_sectors.outcome_dialogs import (
     DEATH_OUTCOME_RECOVERY,
@@ -1031,6 +1032,9 @@ class SectorEvents(BaseSectorWidget):
                 self.refresh(force=True)
                 if movement_context != self._movement_context():
                     outcome_dialog.reject()
+                    return
+                if status == PatientStatus.TRANSFERRED:
+                    CustomMessageBox.warning(outcome_dialog, "Перевод", transfer_error_message(exc))
                     return
                 action_name = "СЛР" if is_cpr_recovery else "исхода"
                 CustomMessageBox.warning(outcome_dialog, "Ошибка", f"Ошибка фиксации {action_name}: {exc}")

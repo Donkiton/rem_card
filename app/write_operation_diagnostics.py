@@ -12,6 +12,7 @@ from rem_card.app.local_metrics import record_metric
 
 SLOW_WRITE_MS = 500.0
 _CONTEXT = ContextVar("write_operation_diagnostic_context", default={})
+_TRANSACTION_BODY = ContextVar("write_operation_diagnostic_body", default=None)
 _ID_FIELDS = ("accepted_write_id", "request_id", "operation_id", "session_id", "task_id")
 
 
@@ -101,6 +102,23 @@ def safe_write_metric(name, value=None, **fields):
         pass
 
 
+@contextmanager
+def transaction_body_step(step: str):
+    """Time one named code path without collecting any query arguments."""
+    body = _TRANSACTION_BODY.get()
+    if body is None:
+        yield
+        return
+    trace, observation = body
+    started = trace._now()
+    previous_step = _ignore_observation(observation.set_write_step, step)
+    try:
+        yield
+    finally:
+        _ignore_observation(observation.set_write_step, previous_step)
+        _ignore_observation(trace.record_body_step, step, started)
+
+
 class WriteOperationDiagnostics:
     def __init__(self, source, metadata=None, *, clock=None, deadline=None):
         self.clock = clock or time.perf_counter
@@ -110,6 +128,7 @@ class WriteOperationDiagnostics:
         self.context = write_diagnostic_fields(metadata)
         self.family = write_operation_family(source)
         self.phases = {}
+        self.body_steps = {}
         self.stage = "prepare"
         self.failure_stage = ""
         self.error = {}
@@ -161,6 +180,23 @@ class WriteOperationDiagnostics:
             raise
         finally:
             _ignore_observation(self._record_phase, stage, started, deadline)
+
+    @contextmanager
+    def body(self, observation):
+        token = _TRANSACTION_BODY.set((self, observation))
+        try:
+            with self.phase("body"):
+                yield
+        finally:
+            _TRANSACTION_BODY.reset(token)
+            if self.body_steps and "body" in self.phases:
+                self.phases["body"]["steps"] = self.body_steps
+
+    def record_body_step(self, step, started):
+        elapsed = max(0.0, (self._now() - started) * 1000.0)
+        row = self.body_steps.setdefault(step, {"count": 0, "total_ms": 0.0})
+        row["count"] += 1
+        row["total_ms"] = round(row["total_ms"] + elapsed, 3)
 
     def _record_phase(self, stage, started, deadline=None):
         elapsed = max(0.0, (self._now() - started) * 1000.0)

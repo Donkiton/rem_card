@@ -8,14 +8,17 @@ from types import SimpleNamespace
 import pytest
 
 from rem_card.app.unified_db_schema import ensure_unified_schema
+from rem_card.data.dao.fluids_dao import FluidsDAO
 from rem_card.data.dao.vitals_dao import VitalsDAO
 from rem_card.data.dto.remcard_dto import VitalDTO
 from rem_card.services.balance_errors import IncompleteBalanceError
 from rem_card.services.concurrency import DataConflictError
 from rem_card.services.data_update_monitor import DataUpdateMonitor
+from rem_card.services.fluid_service import FluidService
 from rem_card.services.order_domain_service import OrderDomainService
 from rem_card.services.remcard_facade import RemCardService
 from rem_card.services.report_balance import build_print_balance_final
+from rem_card.services.shift_service import ShiftService
 from rem_card.services.vital_service import VitalService
 
 
@@ -125,14 +128,54 @@ def test_empty_minute_write_policy_is_unchanged(db):
 
 
 def test_empty_balance_cell_write_policy_is_unchanged(db):
-    from rem_card.data.dao.fluids_dao import FluidsDAO
-    from rem_card.services.fluid_service import FluidService
-    service = FluidService(FluidsDAO(db), None)
-    service._resolve_hour_datetime = lambda *_: SHIFT
-    service.get_balance_bounds = lambda *_: (SHIFT, SHIFT + timedelta(days=1))
+    service = FluidService(FluidsDAO(db), SimpleNamespace(shift_service=ShiftService()))
     service.upsert_hourly_output(1, SHIFT, 8, "urine", 100, expected_revision=None)
     result = service.upsert_hourly_output(1, SHIFT, 8, "urine", 200, expected_revision=None)
     assert result["new_value"] == 200
+
+
+def test_balance_write_combines_admission_status_and_cell_lookup(db):
+    service = FluidService(FluidsDAO(db), SimpleNamespace(shift_service=ShiftService()))
+    admission_time = SHIFT + timedelta(minutes=23, seconds=17, microseconds=975000)
+    db.conn.execute(
+        "UPDATE admissions SET admission_datetime=? WHERE id=1", (f" {admission_time.isoformat(sep=' ')} ",)
+    )
+    db.conn.commit()
+    queries = []
+    db.conn.set_trace_callback(queries.append)
+    try:
+        receipt = service.upsert_hourly_output(1, SHIFT, 8, "urine", 100)
+    finally:
+        db.conn.set_trace_callback(None)
+    reads = [query for query in queries if query.lstrip().startswith("SELECT")]
+    assert len(reads) == 1
+    assert "COALESCE(a.transfer_datetime" in reads[0]
+    assert db.conn.execute("SELECT datetime FROM fluids WHERE id=?", (receipt["fluid_id"],)).fetchone()[0] == (
+        admission_time.isoformat()
+    )
+
+
+def test_balance_write_checks_transfer_at_transaction_start(db, monkeypatch):
+    service = FluidService(FluidsDAO(db), SimpleNamespace(shift_service=ShiftService()))
+    original_transaction = db.remcard_transaction
+    transferred_at = SHIFT + timedelta(hours=5, minutes=40)
+
+    @contextmanager
+    def transaction_after_transfer(**kwargs):
+        db.conn.execute(
+            "INSERT INTO patient_status_events(admission_id, status, start_time) VALUES (1, 'TRANSFERRED', ?)",
+            (transferred_at.isoformat(),),
+        )
+        db.conn.commit()
+        with original_transaction(**kwargs) as cursor:
+            yield cursor
+
+    monkeypatch.setattr(db, "remcard_transaction", transaction_after_transfer)
+    with pytest.raises(ValueError, match="Время вне допустимого периода"):
+        service.upsert_hourly_output(1, SHIFT, 15, "urine", 120)
+    assert db.conn.execute("SELECT COUNT(*) FROM fluids").fetchone()[0] == 0
+    monkeypatch.setattr(db, "remcard_transaction", original_transaction)
+    assert service.upsert_hourly_output(1, SHIFT, 14, "urine", 120)["new_value"] == 120
 
 
 def test_operblock_undo_receipt_survives_worker_serialization(db, monkeypatch):

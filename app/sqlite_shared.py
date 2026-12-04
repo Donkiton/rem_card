@@ -2286,17 +2286,21 @@ class SQLiteWriteController:
         conn: sqlite3.Connection,
         state: _WriteTransactionState,
     ) -> tuple[int | None, bool]:
-        if not state.is_bounded_write:
+        begin_only_timeout_ms = state.options.get("begin_busy_timeouts_ms", {}).get(state.source)
+        if not state.is_bounded_write and begin_only_timeout_ms is None:
             return None, False
         try:
             row = conn.execute("PRAGMA busy_timeout").fetchone()
             original_busy_timeout_ms = int(row[0]) if row else SQLITE_BUSY_TIMEOUT_MS
         except Exception:
             original_busy_timeout_ms = SQLITE_BUSY_TIMEOUT_MS
-        begin_busy_timeout_ms = min(
-            max(100, int(self.retry_delay_sec * 1000.0)),
-            state.timeout_ms, max(0, int(self._remaining_ms(state.deadline))),
-        )
+        if state.is_bounded_write:
+            begin_busy_timeout_ms = min(
+                max(100, int(self.retry_delay_sec * 1000.0)),
+                state.timeout_ms, max(0, int(self._remaining_ms(state.deadline))),
+            )
+        else:
+            begin_busy_timeout_ms = min(original_busy_timeout_ms, max(0, int(begin_only_timeout_ms)))
         conn.execute(f"PRAGMA busy_timeout = {begin_busy_timeout_ms}")
         return original_busy_timeout_ms, True
 
@@ -2894,7 +2898,7 @@ class SQLiteWriteController:
                 if not _retain_cursor_on_success:
                     connection_diagnostics.cursor_opened(conn, cursor, source=source)
                 try:
-                    with trace.phase("body"):
+                    with trace.body(diagnostic):
                         yield cursor
                     status = "ok"
                     return
@@ -2929,8 +2933,12 @@ class SQLiteWriteController:
                 if not _retain_cursor_on_success:
                     connection_diagnostics.cursor_opened(conn, cursor, source=source)
                 trace.database_outcome = "unknown"
+                if busy_timeout_overridden and not state.is_bounded_write:
+                    # The short wait only limits how long a failed BEGIN can hold the file lock.
+                    self._restore_busy_timeout(conn, original_busy_timeout_ms, busy_timeout_overridden)
+                    busy_timeout_overridden = False
                 diagnostic.stage("transaction_body")
-                with trace.phase("body"):
+                with trace.body(diagnostic):
                     yield cursor
                 if state.options.get("write_budget_ms") is not None and self._remaining_ms(state.deadline) <= 0:
                     raise QueuedWriteDeadlineExceeded("Write budget exhausted before commit")

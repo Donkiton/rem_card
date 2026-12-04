@@ -8,8 +8,17 @@ from ..data.dao.patient_status_dao import InitialStatusOutcome, PatientStatusDAO
 from ..data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
 from .ventilation_service import VentilationService
 from rem_card.app.logger import logger
-from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
+from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteBeginBusyError
 from rem_card.services.operblock_handoff_service import OperBlockHandoffService
+from rem_card.services.write_dispatch import enqueue_service_write, service_write_failure_state
+
+
+def transfer_error_message(exc: Exception) -> str:
+    if service_write_failure_state(exc) == "unknown":
+        return "Результат перевода не подтверждён. Перед повтором проверьте текущий статус пациента."
+    if isinstance(exc, SQLiteBeginBusyError):
+        return "Перевод не начат: база данных занята. Повторите попытку."
+    return str(exc)
 
 class PatientStatusService:
     INITIAL_STATUS_QUEUE_DEADLINE_SEC = 15.0
@@ -17,6 +26,7 @@ class PatientStatusService:
     INITIAL_STATUS_RETRIES = 2
     INITIAL_STATUS_RETRY_DELAY_SEC = 0.1
     INITIAL_STATUS_COMPLETED_CACHE_SIZE = 512
+    TRANSFER_BEGIN_BUSY_TIMEOUT_MS = 200
 
     def __init__(
         self,
@@ -38,6 +48,8 @@ class PatientStatusService:
         self._initial_status_lock = threading.Lock()
         self._initial_status_pending: set[tuple[int, str, str]] = set()
         self._initial_status_completed: OrderedDict[tuple[int, str, str], None] = OrderedDict()
+        self._transfer_lock = threading.Lock()
+        self._pending_transfers: set[int] = set()
 
     def change_status(self, admission_id: int, new_status: PatientStatus, 
                       reason_type: Optional[str] = None, reason_text: Optional[str] = None, 
@@ -620,9 +632,10 @@ class PatientStatusService:
         on_success: Optional[Callable[[bool], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
     ):
-        self.enqueue_write(
-            description=f"status_outcome:{admission_id}:{new_status.value}",
-            operation=lambda: self.change_status_with_outcome_details(
+        description = f"status_outcome:{admission_id}:{new_status.value}"
+
+        def operation():
+            result = self.change_status_with_outcome_details(
                 admission_id,
                 new_status,
                 event_time,
@@ -635,10 +648,48 @@ class PatientStatusService:
                 expected_admission_revision=expected_admission_revision,
                 late_card_shift_start=late_card_shift_start,
                 late_outcome_reference_at=late_outcome_reference_at,
-            ),
-            on_success=on_success,
-            on_error=on_error,
-        )
+            )
+            if not result and new_status == PatientStatus.TRANSFERRED:
+                raise RuntimeError("Перевод не сохранён. Проверьте время перевода и текущий статус пациента.")
+            return result
+
+        if new_status != PatientStatus.TRANSFERRED:
+            self.enqueue_write(description, operation, on_success=on_success, on_error=on_error)
+            return
+
+        with self._transfer_lock:
+            already_pending = admission_id in self._pending_transfers
+            if not already_pending:
+                self._pending_transfers.add(admission_id)
+        if already_pending:
+            if on_error:
+                on_error(RuntimeError("Перевод пациента уже сохраняется."))
+            return
+
+        def settled(_state, _payload):
+            with self._transfer_lock:
+                self._pending_transfers.discard(admission_id)
+
+        try:
+            enqueue_service_write(
+                self.data_service,
+                description,
+                operation,
+                on_success=on_success,
+                on_error=on_error,
+                on_settled=settled,
+                write_metadata={
+                    "begin_busy_timeouts_ms": {"status_outcome_details": self.TRANSFER_BEGIN_BUSY_TIMEOUT_MS},
+                    "queue_retryable": False,
+                },
+            )
+        except Exception:
+            settled(None, None)
+            raise
+
+    def is_transfer_pending(self, admission_id: int) -> bool:
+        with self._transfer_lock:
+            return admission_id in self._pending_transfers
 
     def enqueue_record_cpr_recovery(
         self,
