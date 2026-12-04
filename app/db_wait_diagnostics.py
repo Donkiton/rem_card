@@ -101,6 +101,13 @@ class Operation:
             if token is not None:
                 self.payload['connection_token'] = token
 
+    def set_write_step(self, step):
+        with _lock:
+            previous = self.payload.pop('write_step', None)
+            if step is not None:
+                self.payload['write_step'] = step
+            return previous
+
     def worker(self, pid):
         with _lock:
             self.payload['worker_pid'] = pid
