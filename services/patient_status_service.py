@@ -668,12 +668,6 @@ class PatientStatusService:
             target="status",
         )
 
-        def synchronous_transfer():
-            result = command()
-            if not result:
-                raise RuntimeError("Перевод не сохранён. Проверьте время перевода и текущий статус пациента.")
-            return result
-
         if new_status != PatientStatus.TRANSFERRED:
             self.enqueue_write(description, command, on_success=on_success, on_error=on_error)
             return
@@ -691,14 +685,18 @@ class PatientStatusService:
             with self._transfer_lock:
                 self._pending_transfers.discard(admission_id)
 
+        def finish_transfer(result):
+            if not result and on_error:
+                on_error(RuntimeError("Перевод не сохранён. Проверьте время перевода и текущий статус пациента."))
+            elif on_success:
+                on_success(result)
+
         try:
-            journal_configured = (getattr(self.data_service, "_clinical_writes", None) is not None
-                                  or getattr(self.data_service, "_clinical_journal_error", None) is not None)
             enqueue_service_write(
                 self.data_service,
                 description,
-                command if journal_configured else synchronous_transfer,
-                on_success=on_success,
+                command,
+                on_success=finish_transfer,
                 on_error=on_error,
                 on_settled=settled,
                 write_metadata={

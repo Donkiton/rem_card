@@ -421,14 +421,13 @@ def test_balance_sequential_undo_keeps_peer_field_in_same_hour(app, peer_edited)
     from rem_card.data.dao.fluids_dao import FluidsDAO
     from rem_card.services.concurrency import DataConflictError
     from rem_card.services.fluid_service import FluidService
+    from rem_card.services.shift_service import ShiftService
     from test_collaborative_clinical_writes import ClinicalDb
 
     db = ClinicalDb()
     with closing(db.conn) as conn:
-        backend = FluidService(FluidsDAO(db), None)
-        backend._resolve_hour_datetime = lambda *_: SHIFT
+        backend = FluidService(FluidsDAO(db), SimpleNamespace(shift_service=ShiftService()))
         bounds = SHIFT, SHIFT + timedelta(days=1)
-        backend.get_balance_bounds = lambda *_: bounds
         queue = QueuedService()
         service = SimpleNamespace(enqueue_write=queue.enqueue_write, upsert_hourly_output=backend.upsert_hourly_output,
                                   undo_hourly_output=backend.undo_hourly_output)

@@ -1693,7 +1693,7 @@ class DataService(QObject):
         submissions_finished = self._wait_for_write_submissions(timeout)
         schedulers_stopped = self._stop_emergency_schedulers(timeout=timeout)
         monitor_stopped = self.stop_data_update_monitor(timeout=timeout)
-        queue_drained = submissions_finished and self._shutdown_write_queues(timeout)
+        queue_drained = submissions_finished and DataService._shutdown_write_queues(self, timeout)
         if not queue_drained:
             logger.warning("Runtime outage shutdown retained pending queued writes for retry")
         unsettled = self.unsettled_writes()
@@ -1737,7 +1737,7 @@ class DataService(QObject):
             if not monitor_stopped:
                 logger.warning("DataUpdateMonitor did not stop before DataService shutdown timeout")
         # A submission can still be persisting its intent before it reaches the queue.
-        drained = submissions_finished and self._shutdown_write_queues(timeout)
+        drained = submissions_finished and DataService._shutdown_write_queues(self, timeout)
         unsettled = self.unsettled_writes()
         # A lost commit acknowledgement is historical uncertainty, not a live
         # worker. Preserve it for diagnostics while allowing process exit.
