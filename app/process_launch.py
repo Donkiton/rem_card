@@ -5,6 +5,9 @@ import subprocess
 from typing import Any, Sequence
 
 
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
 def hidden_window_creationflags(*, detached: bool = False) -> int:
     if os.name != "nt":
         return 0
@@ -26,9 +29,12 @@ def hidden_window_startupinfo():
     return startupinfo
 
 
-def popen_hidden(args: Sequence[str], **kwargs: Any):
+def popen_hidden(args: Sequence[str], *, breakaway: bool = False, **kwargs: Any):
     if os.name == "nt":
-        kwargs.setdefault("creationflags", hidden_window_creationflags())
+        flags = kwargs.get("creationflags", hidden_window_creationflags())
+        if breakaway:
+            flags |= _CREATE_BREAKAWAY_FROM_JOB
+        kwargs["creationflags"] = flags
         startupinfo = hidden_window_startupinfo()
         if startupinfo is not None:
             kwargs.setdefault("startupinfo", startupinfo)

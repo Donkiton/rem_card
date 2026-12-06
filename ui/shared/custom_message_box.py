@@ -12,6 +12,7 @@ class CustomMessageBox(QDialog):
     No = QMessageBox.No
     Ok = QMessageBox.Ok
     Cancel = QMessageBox.Cancel
+    Retry = QMessageBox.Retry
     
     # Пользовательские роли для баланса
     SUM = 100

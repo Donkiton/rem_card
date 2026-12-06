@@ -4,12 +4,15 @@ from datetime import datetime, timedelta
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QGridLayout, QLabel, QApplication,
                              QLineEdit, QPushButton, QHBoxLayout)
 from .custom_message_box import CustomMessageBox
+from .clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from PySide6.QtCore import QEvent, QLocale, QSize, Signal, Qt
 from PySide6.QtGui import QIntValidator, QDoubleValidator, QIcon
 from ...data.dto.remcard_dto import VitalDTO
 from rem_card.ui.styles.context_menu_style import install_russian_line_edit_context_menu
 from .hybrid_shift_time_picker import HybridShiftTimePicker
 from rem_card.services.shift_service import ShiftService
+from rem_card.services.clinical_write import clinical_write
+from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.services.vital_service import CardVitalStatusError
 
 
@@ -83,6 +86,7 @@ class VitalsWidget(QWidget):
         self._eff_end = None
         self._has_vitals = False
         self._cached_vitals = None
+        self._vitals_snapshot_generation = 0
         self._forced_read_only = False
         self._extra_action_widgets = []
         self._undo_by_context = {}
@@ -293,6 +297,19 @@ class VitalsWidget(QWidget):
         self._has_vitals = bool(cached)
         self._db_cache_dirty = False
 
+    def _may_project_vital_confirmation(self, vital_id, revision, snapshot_generation, *, deleting=False) -> bool:
+        observed = next(
+            (row for row in self._cached_vitals or () if vital_id is not None and getattr(row, "id", None) == vital_id),
+            None,
+        )
+        if observed is not None:
+            observed_revision = int(getattr(observed, "revision", 0) or 0)
+            confirmed_revision = int(revision or 0)
+            return observed_revision < confirmed_revision or (deleting and observed_revision == confirmed_revision)
+        # A snapshot received while the write was pending may already show
+        # that the row was deleted or replaced. Let the next read confirm it.
+        return self._vitals_snapshot_generation == snapshot_generation
+
     def set_context(self, admission_id, shift_date):
         """Обновляет контекст виджета (пациент/дата) без его пересоздания."""
         context_changed = self._make_time_context_key(admission_id, shift_date) != self._time_context_key
@@ -323,6 +340,7 @@ class VitalsWidget(QWidget):
         self._cached_settings = dict(settings or {})
         self._eff_start, self._eff_end = effective_bounds if effective_bounds else (None, None)
         self._cached_vitals = list(vitals or [])
+        self._vitals_snapshot_generation += 1
         self._has_vitals = bool(has_vitals) or bool(self._cached_vitals)
         self._db_cache_dirty = False
         self._last_settings = None
@@ -480,6 +498,7 @@ class VitalsWidget(QWidget):
                     else:
                         vitals = self.service.get_vitals(self.admission_id, self.shift_date)
                         self._cached_vitals = list(vitals or [])
+                        self._vitals_snapshot_generation += 1
                         self._has_vitals = bool(self._cached_vitals)
                 self._db_cache_dirty = False
             
@@ -525,27 +544,40 @@ class VitalsWidget(QWidget):
         generation = self._context_generation
         if CustomMessageBox.question(self, "Подтверждение", "Вы уверены, что хотите отменить последнее внесение значений витальных функций?") != CustomMessageBox.Yes:
             return
-        self._pending_contexts.add(context)
-        self.update_undo_button_state()
+        opblock_writer = callable(getattr(self.service, "capture_vital_writer", None))
+        operation = (lambda: service.undo_vital_change(change)) if opblock_writer else clinical_write(
+            service, "undo_vital_change", change,
+        )
 
-        def on_success(result):
+        def on_success(result, snapshot_generation):
             self._pending_contexts.discard(context)
             stack.pop()
-            if result.get("revision") is not None:
+            predecessor = change.get("previous_revision")
+            if result.get("revision") is not None and predecessor is not None:
                 for previous in reversed(stack):
                     if previous["vital_id"] == change["vital_id"]:
-                        previous["revision"] = result["revision"]
+                        if previous["revision"] == predecessor:
+                            previous["revision"] = result["revision"]
                         break
             if self._write_context() != context or generation != self._context_generation:
                 self.update_undo_button_state()
                 return
-            if result["action"] == "delete":
-                self._cache_deleted_vital(result["vital_id"])
-            else:
-                result = dict(result, vital=VitalDTO(**result["vital"]))
-                self._cache_saved_vital(result["vital"])
+            revision = result.get("revision", change["revision"])
+            deleting = result["action"] == "delete"
+            project = self._may_project_vital_confirmation(
+                result["vital_id"], revision, snapshot_generation, deleting=deleting,
+            )
+            if project:
+                if deleting:
+                    self._cache_deleted_vital(result["vital_id"])
+                else:
+                    result = dict(result, vital=VitalDTO(**result["vital"]))
+                    self._cache_saved_vital(result["vital"])
             self.update_undo_button_state()
-            self.vital_changed.emit(dict(result, has_vitals=bool(self._has_vitals)))
+            if project:
+                self.vital_changed.emit(dict(result, has_vitals=bool(self._has_vitals)))
+            elif opblock_writer:
+                self.vital_changed.emit({"action": "refresh"})
             self.data_changed.emit()
 
         def on_error(exc):
@@ -553,17 +585,18 @@ class VitalsWidget(QWidget):
             logger.error("Error undoing last vital: %s", exc, exc_info=True)
             self._pending_contexts.discard(context)
             self.update_undo_button_state()
-            CustomMessageBox.critical(self, "Ошибка", f"Не удалось отменить запись: {exc}")
-
-        try:
-            service.enqueue_write(
-                description=f"undo_last_vital:{change['admission_id']}",
-                operation=lambda: service.undo_vital_change(change),
-                on_success=on_success,
-                on_error=on_error,
+            self._show_write_failure(
+                exc, service, context, generation, "Не удалось отменить запись.", operation, submit,
             )
-        except Exception as exc:
-            on_error(exc)
+
+        def submit():
+            snapshot_generation = self._vitals_snapshot_generation
+            self._submit_vital_write(
+                service, f"undo_last_vital:{change['admission_id']}", operation, context,
+                lambda result: on_success(result, snapshot_generation), on_error,
+            )
+
+        submit()
 
     def save_data(self):
         context = self._write_context()
@@ -640,14 +673,13 @@ class VitalsWidget(QWidget):
     def _enqueue_vital_save(self, dto, current_time, has_real_data, context, generation):
         service, shift_date, force = self._capture_writer(), self.shift_date, self._force_vital_status
         allow_inactive = self._allow_inactive_status_input
+        opblock_writer = callable(getattr(self.service, "capture_vital_writer", None))
         target_minute = self._minute_floor(dto.timestamp)
         cached_vitals = None if self._cached_vitals is None else tuple(self._cached_vitals)
         loaded_vitals = None
         input_texts = {field: field.text() for field in (self.sys, self.dia, self.pulse, self.temp, self.spo2, self.rr, self.cvp)}
-        self._pending_contexts.add(context)
-        self.update_undo_button_state()
 
-        def on_success(change):
+        def on_success(change, snapshot_generation):
             self._pending_contexts.discard(context)
             if isinstance(change, dict) and "vital_id" in change:
                 from rem_card.services.vital_undo import VITAL_FIELDS
@@ -674,19 +706,17 @@ class VitalsWidget(QWidget):
                 next_hour = self.service.next_full_hour(current_time, self.shift_date)
                 self._set_time_from_service(next_hour)
 
-            if self._cached_vitals is None and loaded_vitals is not None:
-                self._cached_vitals = loaded_vitals
-            self._cache_saved_vital(dto)
+            project = self._may_project_vital_confirmation(dto.id, dto.revision, snapshot_generation)
+            if project:
+                if self._cached_vitals is None and loaded_vitals is not None:
+                    self._cached_vitals = loaded_vitals
+                self._cache_saved_vital(dto)
             self.update_undo_button_state()
-            self.vital_changed.emit(
-                {
-                    "action": "upsert",
-                    "vital": dto,
-                    "has_vitals": True,
-                }
-            )
+            if project:
+                self.vital_changed.emit({"action": "upsert", "vital": dto, "has_vitals": True})
+            elif opblock_writer:
+                self.vital_changed.emit({"action": "refresh"})
             self.data_changed.emit()
-            self.update_undo_button_state()
 
         def on_error(exc):
             self._pending_contexts.discard(context)
@@ -704,31 +734,74 @@ class VitalsWidget(QWidget):
                 return
             from ...app.logger import logger
             logger.error("Error saving vital values: %s", exc, exc_info=True)
-            CustomMessageBox.critical(self, "Ошибка", f"Не удалось сохранить витальные функции: {exc}")
+            self._show_write_failure(
+                exc, service, context, generation, "Не удалось сохранить витальные функции.", operation, submit,
+            )
 
-        def operation():
+        def save_operblock():
             nonlocal loaded_vitals
-            vitals = cached_vitals
-            if vitals is None:
+            if cached_vitals is None:
                 loaded_vitals = list(service.get_vitals(dto.admission_id, shift_date) or [])
-                vitals = loaded_vitals
-            expected_revision = next((
-                int(getattr(vital, "revision", 0) or 0)
-                for vital in vitals if VitalsWidget._minute_floor(vital.timestamp) == target_minute
-            ), None)
-            add_from_card = getattr(service, "add_vital_from_card", None)
-            if callable(add_from_card):
-                return add_from_card(
-                    dto, shift_date, force=force, allow_inactive=allow_inactive, expected_revision=expected_revision,
+            revision = self._revision_for_minute(cached_vitals or loaded_vitals, target_minute, default=None)
+            return service.add_vital(dto, shift_date, force=force, expected_revision=revision)
+
+        if opblock_writer:
+            operation = save_operblock
+        else:
+            revision = self._revision_for_minute(cached_vitals, target_minute, default=EXPECTED_ABSENT)
+            vital_id = next((getattr(vital, "id", None) for vital in cached_vitals or ()
+                             if self._minute_floor(vital.timestamp) == target_minute), None)
+            identity = {"expected_vital_id": int(vital_id)} if vital_id is not None else {}
+            if callable(getattr(service, "add_vital_from_card", None)):
+                operation = clinical_write(
+                    service, "add_vital_from_card", dto, shift_date, force=force,
+                    allow_inactive=allow_inactive, expected_revision=revision, **identity,
                 )
-            return service.add_vital(dto, shift_date, force=force, expected_revision=expected_revision)
+            else:
+                operation = clinical_write(service, "add_vital", dto, shift_date, force=force,
+                                           expected_revision=revision, **identity)
+
+        def submit():
+            snapshot_generation = self._vitals_snapshot_generation
+            self._submit_vital_write(
+                service, f"save_vital:{dto.admission_id}", operation, context,
+                lambda result: on_success(result, snapshot_generation), on_error,
+            )
+
+        submit()
+
+    @staticmethod
+    def _revision_for_minute(vitals, target_minute, *, default):
+        return next((int(getattr(vital, "revision", 0) or 0) for vital in vitals or ()
+                     if VitalsWidget._minute_floor(vital.timestamp) == target_minute), default)
+
+    def _submit_vital_write(self, service, description, operation, context, on_success, on_error):
+        self._pending_contexts.add(context)
+        self.update_undo_button_state()
 
         try:
             service.enqueue_write(
-                description=f"save_vital:{dto.admission_id}",
+                description=description,
                 operation=operation,
                 on_success=on_success,
                 on_error=on_error,
             )
         except Exception as exc:
             on_error(exc)
+
+    def _show_write_failure(self, error, service, context, generation, message, operation, submit):
+        def is_current():
+            return self._write_context() == context and generation == self._context_generation
+
+        def refresh():
+            if is_current():
+                refresh_clinical_write_context(service, self.data_changed.emit, context[1])
+
+        def retry():
+            if is_current() and context not in self._pending_contexts:
+                submit()
+
+        show_clinical_write_failure(
+            self, error, message=message, refresh=refresh if is_current() else None,
+            retry=retry if is_current() else None, discard=getattr(operation, "discard", None),
+        )

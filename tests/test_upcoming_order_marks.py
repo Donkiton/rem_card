@@ -172,7 +172,9 @@ def test_shutdown_ignores_late_write_callback_and_stops_grace_timer(panel):
 
 
 @pytest.mark.parametrize("result", ["on_success", "on_error"])
-def test_previous_context_callback_cannot_confirm_or_undo_another_mark(panel, result):
+def test_previous_context_callback_notifies_without_changing_another_mark(panel, result, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(CustomMessageBox, "warning", lambda *args: warnings.append(args))
     panel.widget.handle_status_change(17, NURSE_MARK_EXECUTED)
     previous_write = panel.writes[0]
     panel.widget._clear_pending_marks()
@@ -183,6 +185,29 @@ def test_previous_context_callback_cannot_confirm_or_undo_another_mark(panel, re
     assert pending["mark"] == NURSE_MARK_NOT_EXECUTED
     assert pending["saved"] is False
     assert panel.widget._all_data[0]["comment"] == ""
+    assert len(warnings) == (result == "on_error")
+    if warnings:
+        assert "№1" in warnings[0][2]
+
+
+def test_detached_quick_mark_retry_uses_the_original_journal_command(panel, monkeypatch):
+    import sqlite3
+
+    choices = []
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions",
+                        lambda *args: choices.append(args) or CustomMessageBox.Retry)
+    panel.widget.handle_status_change(17, NURSE_MARK_EXECUTED)
+    if isinstance(panel.widget, CurrentNurseOrdersWidget):
+        panel.widget.set_context(2, panel.widget.shift_date)
+    else:
+        panel.widget._sleep_display_disabled()
+    retry_calls = []
+    failure = sqlite3.OperationalError("database is locked")
+    failure.retry_clinical_write = lambda: retry_calls.append(True)
+    panel.writes[0]["on_error"](failure)
+    assert choices and "№1" in choices[0][2]
+    assert retry_calls == [True]
+    assert not panel.widget._pending_marks
 
 
 def test_old_memory_snapshot_cannot_replace_a_newer_clear(panel):

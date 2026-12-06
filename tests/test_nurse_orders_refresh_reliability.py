@@ -13,6 +13,8 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QEventLoop, QTimer
 
 from rem_card.data.dto.remcard_dto import AdministrationDTO, OrderDTO
+from rem_card.services.clinical_write import clinical_write
+from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED
 from rem_card.services.shift_service import ShiftService
 from rem_card.services.read_coordinator import OrdersContext
 from rem_card.ui.nurse_view.components.nurse_orders_widget import NurseOrdersWidget
@@ -126,6 +128,120 @@ def test_pending_nurse_mark_does_not_block_whole_snapshot():
         )
 
         assert handled is False
+    finally:
+        widget.shutdown()
+
+
+def _nurse_mark_snapshot(widget, *, version, mark="", admin_id=77):
+    return {
+        "admission_id": widget.admission_id, "shift_date": widget.shift_date, "only_committed": True,
+        "orders": [OrderDTO(id=1, admission_id=widget.admission_id, is_committed=1)],
+        "admin_rows": [{
+            "id": admin_id, "order_id": 1, "version": version, "is_committed": 1,
+            "planned_time": ShiftService.get_day_period(widget.shift_date)[0].isoformat(),
+            "status": "planned", "cell_role": "single", "comment": mark,
+        }],
+        "change_id": 10 + version, "has_any_orders": True, "has_any_administrations": True,
+    }
+
+
+def _apply_nurse_mark_snapshot(widget, snapshot):
+    return widget._apply_snapshot_data(
+        snapshot=snapshot, admission_id=widget.admission_id, shift_date=widget.shift_date,
+    )
+
+
+@pytest.mark.parametrize("result", ["on_success", "on_error"])
+def test_late_nurse_mark_callback_cannot_replace_newer_snapshot(result, monkeypatch):
+    widget, _, _ = _make_widget()
+    widget.service.get_day_period = ShiftService.get_day_period
+    requests = []
+    widget.service.enqueue_write = lambda **request: requests.append(request)
+    monkeypatch.setattr(
+        "rem_card.ui.nurse_view.components.nurse_orders_widget.show_clinical_write_failure",
+        lambda *_args, **_kwargs: None,
+    )
+    try:
+        assert _apply_nurse_mark_snapshot(widget, _nurse_mark_snapshot(widget, version=1))
+        key, admin = next(iter(widget.model.admin_map.items()))
+        operation = clinical_write(widget.service, "set_nurse_order_mark", admin.id, NURSE_MARK_EXECUTED)
+        widget._submit_table_mark(widget.model.index(0, 1), admin, NURSE_MARK_EXECUTED, operation, 1)
+
+        assert _apply_nurse_mark_snapshot(widget, _nurse_mark_snapshot(widget, version=1))
+        assert widget.model.admin_map[key]._pending_mark == NURSE_MARK_EXECUTED
+        fresh = _nurse_mark_snapshot(widget, version=3, mark=NURSE_MARK_NOT_EXECUTED)
+        assert _apply_nurse_mark_snapshot(widget, fresh)
+        requests[0][result](RuntimeError("test error") if result == "on_error" else None)
+        assert _apply_nurse_mark_snapshot(widget, fresh)
+
+        assert widget.model.admin_map[key].version == 3
+        assert widget.model.admin_map[key].comment == NURSE_MARK_NOT_EXECUTED
+        assert not widget.balance_mark_overrides()
+    finally:
+        widget.shutdown()
+
+
+def test_old_table_mark_error_notifies_without_clearing_reopened_card(monkeypatch):
+    widget, _, shift = _make_widget()
+    widget.service.get_day_period = ShiftService.get_day_period
+    requests, notices, refreshes, retries = [], [], [], []
+    widget.service.enqueue_write = lambda **request: requests.append(request)
+    widget.service.prepare_clinical_conflict_refresh = refreshes.append
+    monkeypatch.setattr(
+        "rem_card.ui.nurse_view.components.nurse_orders_widget.show_clinical_write_failure",
+        lambda *_args, **kwargs: notices.append(kwargs),
+    )
+    try:
+        def mark():
+            assert _apply_nurse_mark_snapshot(widget, _nurse_mark_snapshot(widget, version=1))
+            admin = next(iter(widget.model.admin_map.values()))
+            operation = clinical_write(widget.service, "set_nurse_order_mark", admin.id, NURSE_MARK_EXECUTED)
+            widget._submit_table_mark(widget.model.index(0, 1), admin, NURSE_MARK_EXECUTED, operation, len(requests))
+
+        mark()
+        widget.set_context(admission_id=165, shift_date=shift)
+        widget.set_context(admission_id=164, shift_date=shift)
+        mark()
+        error = RuntimeError("test error")
+        error.retry_clinical_write = lambda: retries.append(True)
+        requests[0]["on_error"](error)
+
+        assert widget._pending_admin_ids == {77}
+        assert widget._pending_admin_write_count == 1
+        assert "№164" in notices[0]["message"]
+        notices[0]["refresh"]()
+        notices[0]["retry"]()
+        assert retries == [True]
+        assert refreshes == [164]
+    finally:
+        widget.shutdown()
+
+
+def test_stale_snapshot_after_nurse_ack_keeps_confirmed_mark_until_catch_up():
+    widget, _, _ = _make_widget()
+    widget.service.get_day_period = ShiftService.get_day_period
+    requests = []
+    widget.service.enqueue_write = lambda **request: requests.append(request)
+    try:
+        old = _nurse_mark_snapshot(widget, version=1)
+        assert _apply_nurse_mark_snapshot(widget, old)
+        widget._admin_only_snapshot_until = float("inf")
+        key, admin = next(iter(widget.model.admin_map.items()))
+        marked_at = datetime(2026, 7, 27, 8, 3)
+        operation = clinical_write(
+            widget.service, "set_nurse_order_mark", admin.id, NURSE_MARK_EXECUTED, marked_at=marked_at,
+        )
+        widget._submit_table_mark(widget.model.index(0, 1), admin, NURSE_MARK_EXECUTED, operation, 1)
+        requests[0]["on_success"](None)
+
+        assert _apply_nurse_mark_snapshot(widget, dict(old, change_id=12))
+        assert widget.model.admin_map[key].comment == NURSE_MARK_EXECUTED
+        assert widget.model.admin_map[key].version == 2
+        assert widget.model.admin_map[key].actual_time == marked_at
+        replacement = _nurse_mark_snapshot(widget, version=3, mark=NURSE_MARK_NOT_EXECUTED)
+        assert _apply_nurse_mark_snapshot(widget, replacement)
+        assert widget.model.admin_map[key].comment == NURSE_MARK_NOT_EXECUTED
+        assert not widget._confirmed_nurse_admins
     finally:
         widget.shutdown()
 

@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from rem_card.data.dao.exceptions import OptimisticLockError
+from rem_card.services.concurrency import DATA_CONFLICT_MESSAGE, EXPECTED_ABSENT
 from rem_card.data.dto.remcard_dto import (
     DietPlanDTO,
     DietPlanVersionDTO,
@@ -201,6 +202,8 @@ class DietPlanDAO:
                 raise OptimisticLockError("План питания был изменен другим пользователем")
             return self.get_plan_with_cursor(cursor, int(dto.admission_id), dto.shift_start)
 
+        if expected_version not in (None, 0):
+            raise OptimisticLockError("План питания был удален другим пользователем")
         cursor.execute(
             """
             INSERT INTO diet_plan (
@@ -322,11 +325,15 @@ class DietPlanVersionDAO:
             with self.db.remcard_transaction(source="diet_plan_version_upsert") as cur:
                 return self.upsert_version(dto, expected_version=expected_version, cursor=cur)
         effective_from = _dt_to_db(dto.effective_from)
-        cursor.execute(
-            "SELECT * FROM diet_plan_versions WHERE admission_id = ? AND effective_from = ?",
-            (int(dto.admission_id), effective_from),
-        )
-        row = cursor.fetchone()
+        row = None
+        if expected_version == EXPECTED_ABSENT:
+            if self._version_exists_at(cursor, dto.admission_id, effective_from):
+                raise OptimisticLockError("На указанное время уже существует назначение диеты")
+        else:
+            row = cursor.execute(
+                "SELECT * FROM diet_plan_versions WHERE admission_id = ? AND effective_from = ?",
+                (int(dto.admission_id), effective_from),
+            ).fetchone()
         if row:
             current = self._map(row)
             expected = int(expected_version if expected_version is not None else current.version or 0)
@@ -348,6 +355,8 @@ class DietPlanVersionDAO:
             if cursor.rowcount != 1:
                 raise OptimisticLockError("Назначение диеты было изменено другим пользователем")
             return self.get_active_at(int(dto.admission_id), dto.effective_from, cursor=cursor)
+        if expected_version not in (None, EXPECTED_ABSENT):
+            raise OptimisticLockError("Назначение диеты было удалено другим пользователем")
         cursor.execute(
             """
             INSERT INTO diet_plan_versions (
@@ -364,6 +373,16 @@ class DietPlanVersionDAO:
         )
         cursor.execute("SELECT * FROM diet_plan_versions WHERE id = ?", (int(cursor.lastrowid),))
         return self._map(cursor.fetchone())
+
+    @staticmethod
+    def _version_exists_at(cursor, admission_id: int, effective_from: str, *, exclude_id: Optional[int] = None) -> bool:
+        # Plans migrated from diet_plan can retain ISO seconds or a T separator.
+        return cursor.execute(
+            """SELECT 1 FROM diet_plan_versions
+               WHERE admission_id = ? AND REPLACE(SUBSTR(effective_from, 1, 16), 'T', ' ') = ?
+                 AND id IS NOT ? LIMIT 1""",
+            (int(admission_id), effective_from, exclude_id),
+        ).fetchone() is not None
 
     def update_version_by_id(
         self,
@@ -383,26 +402,27 @@ class DietPlanVersionDAO:
         if current is None or current.id != int(dto.id) or current.admission_id != dto.admission_id:
             raise ValueError("Назначение диеты не найдено")
         expected = int(expected_version if expected_version is not None else current.version or 0)
-        try:
-            cursor.execute(
-                """
-                UPDATE diet_plan_versions
-                SET shift_start = ?, effective_from = ?, template_id = ?, diet_name = ?,
-                    diet_text = ?, schedule_json = ?, details_json = ?, change_note = ?,
-                    version = COALESCE(version, 0) + 1, last_modified_by = ?,
-                    updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
-                WHERE id = ? AND version = ?
-                """,
-                (
-                    _dt_to_db(dto.shift_start), _dt_to_db(dto.effective_from), dto.template_id,
-                    dto.diet_name, dto.diet_text, dto.schedule_json, dto.details_json,
-                    dto.change_note, dto.last_modified_by or "doctor", int(dto.id), expected,
-                ),
-            )
-        except Exception as exc:
-            if "UNIQUE constraint failed" in str(exc):
-                raise ValueError("На указанное время уже существует изменение диеты") from exc
-            raise
+        effective_from = _dt_to_db(dto.effective_from)
+        if self._version_exists_at(cursor, dto.admission_id, effective_from, exclude_id=int(dto.id)):
+            message = "На указанное время уже существует изменение диеты"
+            if expected_version is None:
+                raise ValueError(message)
+            raise OptimisticLockError(message)
+        cursor.execute(
+            """
+            UPDATE diet_plan_versions
+            SET shift_start = ?, effective_from = ?, template_id = ?, diet_name = ?,
+                diet_text = ?, schedule_json = ?, details_json = ?, change_note = ?,
+                version = COALESCE(version, 0) + 1, last_modified_by = ?,
+                updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
+            WHERE id = ? AND version = ?
+            """,
+            (
+                _dt_to_db(dto.shift_start), effective_from, dto.template_id,
+                dto.diet_name, dto.diet_text, dto.schedule_json, dto.details_json,
+                dto.change_note, dto.last_modified_by or "doctor", int(dto.id), expected,
+            ),
+        )
         if cursor.rowcount != 1:
             raise OptimisticLockError("Назначение диеты было изменено другим пользователем")
         return self.get_by_id(int(dto.id), cursor=cursor)
@@ -744,10 +764,19 @@ class OralIntakeDAO:
             )
             return int(cur.rowcount or 0)
 
-    def clear_events(self, admission_id: int, before: Optional[datetime] = None, *, cursor=None) -> int:
+    def fact_revisions(self, admission_id: int, *, cursor=None) -> tuple[tuple[int, int], ...]:
+        sql = "SELECT id, COALESCE(version, 1) FROM oral_intake_events WHERE admission_id=? ORDER BY id"
+        params = (int(admission_id),)
+        rows = self.db.fetch_all_remcard(sql, params) if cursor is None else cursor.execute(sql, params).fetchall()
+        return tuple((int(row[0]), int(row[1])) for row in rows)
+
+    def clear_events(self, admission_id: int, before: Optional[datetime] = None, *,
+                     cursor=None, expected_facts=None) -> int:
         if cursor is None:
             with self.db.remcard_transaction(source="oral_intake_doctor_clear") as cur:
-                return self.clear_events(admission_id, before=before, cursor=cur)
+                return self.clear_events(admission_id, before=before, cursor=cur, expected_facts=expected_facts)
+        if expected_facts is not None and self.fact_revisions(admission_id, cursor=cursor) != tuple(expected_facts):
+            raise OptimisticLockError(DATA_CONFLICT_MESSAGE)
         params: list = [int(admission_id)]
         time_clause = ""
         if before is not None:

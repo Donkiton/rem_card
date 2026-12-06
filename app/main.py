@@ -665,7 +665,7 @@ def _wait_for_restart_parent(parent_pid: int, *, timeout_sec: float = 45.0) -> b
     return False
 
 
-def _launch_requested_restart(*, resume_role: str | None = None) -> bool:
+def _launch_requested_restart(*, resume_role: str | None = None, breakaway: bool = False) -> bool:
     """Перезапускает тот же entrypoint после полного выхода текущего процесса."""
     try:
         from rem_card.app.process_launch import popen_hidden
@@ -700,7 +700,8 @@ def _launch_requested_restart(*, resume_role: str | None = None) -> bool:
             ]
         if resume_role in {"doctor", "nurse"}:
             command.extend(["--resume-role", resume_role])
-        popen_hidden(command, cwd=os.getcwd())
+        launch_options = {"breakaway": True} if breakaway else {}
+        popen_hidden(command, cwd=os.getcwd(), **launch_options)
         return True
     except Exception as exc:
         _write_startup_local_log(f"restart launch failed: {exc}")
@@ -1662,14 +1663,38 @@ def _prepare_single_instance_server(QLocalSocket, QLocalServer, server_name: str
     return server, False, SINGLE_INSTANCE_ERROR
 
 
-def _show_unresponsive_single_instance_warning(role_suffix: str) -> None:
-    _show_startup_warning_without_settings(
-        "Запуск RemCard",
+def _show_unresponsive_single_instance_warning(role_suffix: str, *, observe_closing=None):
+    title = "Запуск RemCard"
+    message = (
         f"Предыдущий экземпляр роли «{role_display_name(role_suffix)}» найден, "
         "но пока не отвечает. Возможно, он сохраняет данные и завершает работу.\n\n"
         "Подождите и повторите запуск. Если ожидание не помогает, обратитесь к администратору. "
-        "Новый экземпляр пока не открыт: сохранение предыдущего должно завершиться.",
+        "Новый экземпляр пока не открыт: сохранение предыдущего должно завершиться."
     )
+    if observe_closing is None:
+        _show_startup_warning_without_settings(title, message)
+        return None
+
+    from PySide6.QtCore import QTimer
+    from rem_card.ui.shared.emergency_dialogs import EmergencyActionDialog
+
+    dialog = EmergencyActionDialog(title, message, [("Понятно", 1)])
+    timer = QTimer(dialog)
+    target = None
+
+    def refresh():
+        nonlocal target
+        target = observe_closing()
+        if target is not None:
+            dialog.finish_with_code(0)
+
+    timer.timeout.connect(refresh)
+    timer.start(200)
+    try:
+        dialog.exec()
+    finally:
+        timer.stop()
+    return target
 
 
 def _wait_for_previous_instance(QLocalSocket, QLocalServer, server_name, role_suffix, timeout_sec=12.0):

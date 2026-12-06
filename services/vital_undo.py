@@ -13,6 +13,7 @@ def vital_change(dto, before):
         "admission_id": int(dto.admission_id),
         "vital_id": int(dto.id),
         "revision": int(dto.revision or 0),
+        "previous_revision": int(before["revision"] or 0) if before is not None else None,
         "before": {key: before[key] for key in VITAL_FIELDS} if before is not None else None,
     }
 

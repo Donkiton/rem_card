@@ -69,11 +69,12 @@ def test_main_initializes_diagnostics_before_window_only_for_primary_instance(tm
     from rem_card.app import main, unified_preflight
     from rem_card.ui import unified_window
     from rem_card.services import crash_reports
-    from rem_card.app import gui_gc
+    from rem_card.app import closing_instance, gui_gc
 
     gc_steps = []
     monkeypatch.setattr(gui_gc, "disable_automatic_gui_gc", lambda: gc_steps.append("disabled"))
     monkeypatch.setattr(gui_gc, "install_gui_gc", lambda app: gc_steps.append("installed"))
+    monkeypatch.setattr(closing_instance, "ClosingInstance", lambda *_: SimpleNamespace())
 
     monkeypatch.setenv("REMCARD_CRASH_OUTBOX_DIR", str(tmp_path))
     monkeypatch.setattr(unified_main.multiprocessing, "freeze_support", lambda: None)
@@ -103,6 +104,74 @@ def test_main_initializes_diagnostics_before_window_only_for_primary_instance(tm
     assert app.exec.call_count == int(acquired)
     assert not crash_reports.current_crash_session_id()
     assert not list((tmp_path / "sessions").glob("*.json"))
+
+
+def test_second_launch_observes_shutdown_without_activating_existing_window(monkeypatch):
+    from unittest.mock import Mock
+    from PySide6 import QtWidgets
+    from rem_card.app import closing_instance, gui_gc, main
+
+    pending = object()
+    shown = []
+    app = Mock()
+    monkeypatch.setattr(QtWidgets.QApplication, "instance", lambda: app)
+    monkeypatch.setattr(gui_gc, "disable_automatic_gui_gc", lambda: None)
+    monkeypatch.setattr(gui_gc, "install_gui_gc", lambda _: None)
+    monkeypatch.setattr(closing_instance.ClosingObservation, "open", lambda *_: pending)
+    monkeypatch.setattr(closing_instance, "show_closing_dialog", shown.append)
+    monkeypatch.setattr(main, "_prepare_single_instance_server",
+                        lambda *_: pytest.fail("a closing instance was sent a SHOW request"))
+
+    unified_main.main([])
+
+    assert shown == [pending]
+    app.exec.assert_not_called()
+
+
+def test_second_launch_recovers_when_shutdown_marker_is_published_later(monkeypatch):
+    from unittest.mock import Mock
+    from PySide6.QtWidgets import QApplication
+    from rem_card.app import closing_instance, gui_gc, main
+
+    pending = object()
+    seen = iter([None, None, pending])
+    shown = []
+    app = Mock()
+    monkeypatch.setattr(QApplication, "instance", lambda: app)
+    monkeypatch.setattr(gui_gc, "disable_automatic_gui_gc", lambda: None)
+    monkeypatch.setattr(gui_gc, "install_gui_gc", lambda _: None)
+    monkeypatch.setattr(closing_instance.ClosingObservation, "open", lambda *_: next(seen))
+    monkeypatch.setattr(closing_instance, "show_closing_dialog", shown.append)
+    monkeypatch.setattr(main, "_prepare_single_instance_server", lambda *_: (None, False, main.SINGLE_INSTANCE_CLOSING))
+
+    def warning(_role, *, observe_closing):
+        assert shown == []
+        return observe_closing()
+
+    monkeypatch.setattr(main, "_show_unresponsive_single_instance_warning", warning)
+    unified_main.main([])
+    assert shown == [pending]
+    app.exec.assert_not_called()
+
+
+def test_single_instance_warning_polls_until_it_can_open_the_closing_dialog():
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    from rem_card.app import main
+
+    app = QApplication.instance() or QApplication([])
+    pending = object()
+    seen = iter([None, pending])
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(lambda: app.activeModalWidget().finish_with_code(0))
+    timeout.start(1500)
+    try:
+        assert main._show_unresponsive_single_instance_warning(
+            "RemCard", observe_closing=lambda: next(seen, None),
+        ) is pending
+    finally:
+        timeout.stop()
 
 
 def test_frozen_worker_dispatch_precedes_application_argument_parsing(monkeypatch, capsys):
@@ -188,9 +257,10 @@ def test_compiled_restart_passes_explicit_continuation(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(main, 'is_compiled', lambda: True)
     monkeypatch.setattr(main.sys, 'argv', [str(tmp_path / 'RemCard.exe')])
-    monkeypatch.setattr(process_launch, 'popen_hidden', lambda command, **kw: calls.append(command))
-    assert main._launch_requested_restart(resume_role='nurse')
-    assert calls[0][-2:] == ['--resume-role', 'nurse']
+    monkeypatch.setattr(process_launch, 'popen_hidden', lambda command, **kw: calls.append((command, kw)))
+    assert main._launch_requested_restart(resume_role='nurse', breakaway=True)
+    assert calls[0][0][-2:] == ['--resume-role', 'nurse']
+    assert calls[0][1]['breakaway'] is True
 
 
 def test_dev_restart_does_not_replay_previous_emergency_role(monkeypatch, tmp_path):

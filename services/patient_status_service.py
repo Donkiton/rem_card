@@ -9,6 +9,7 @@ from ..data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
 from .ventilation_service import VentilationService
 from rem_card.app.logger import logger
 from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteBeginBusyError
+from rem_card.services.clinical_write import clinical_write
 from rem_card.services.operblock_handoff_service import OperBlockHandoffService
 from rem_card.services.write_dispatch import enqueue_service_write, service_write_failure_state
 
@@ -55,7 +56,9 @@ class PatientStatusService:
                       reason_type: Optional[str] = None, reason_text: Optional[str] = None, 
                       user_id: Optional[str] = None,
                       expected_active_event_id: Optional[int] = None,
-                      expected_active_revision: Optional[int] = None) -> bool:
+                      expected_active_revision: Optional[int] = None,
+                      *,
+                      event_time: Optional[datetime] = None) -> bool:
         """РЎРјРµРЅР° СЃС‚Р°С‚СѓСЃР° РїР°С†РёРµРЅС‚Р°."""
         if new_status == PatientStatus.OR and self.operblock_handoff_service.is_available():
             result = self.operblock_handoff_service.dispatch_from_rao(
@@ -64,6 +67,7 @@ class PatientStatusService:
                 user_id=user_id,
                 expected_active_event_id=expected_active_event_id,
                 expected_active_revision=expected_active_revision,
+                event_time=event_time,
             )
             ok = bool(result)
         else:
@@ -75,6 +79,7 @@ class PatientStatusService:
                 user_id,
                 expected_active_event_id=expected_active_event_id,
                 expected_active_revision=expected_active_revision,
+                event_time=event_time,
             )
         if ok:
             self._sync_ventilation_for_admission(admission_id)
@@ -160,12 +165,17 @@ class PatientStatusService:
         admission_id: int,
         expected_active_event_id: Optional[int] = None,
         expected_active_revision: Optional[int] = None,
+        *,
+        expected_latest_event_id: Optional[int] = None,
+        expected_latest_revision: Optional[int] = None,
     ) -> bool:
         """РћС‚РєР°С‚ РїРѕСЃР»РµРґРЅРµРіРѕ РёР·РјРµРЅРµРЅРёСЏ СЃС‚Р°С‚СѓСЃР°."""
         ok = self.status_dao.rollback_last_status(
             admission_id,
             expected_active_event_id=expected_active_event_id,
             expected_active_revision=expected_active_revision,
+            expected_latest_event_id=expected_latest_event_id,
+            expected_latest_revision=expected_latest_revision,
         )
         if ok:
             self._sync_ventilation_for_admission(admission_id)
@@ -493,6 +503,7 @@ class PatientStatusService:
                 "admission_id": admission_id,
                 "version": version, "events": events, "is_archive": is_archive,
                 "current_status": current, "total_events": len(all_events),
+                "latest_event": all_events[-1] if all_events else None,
                 "late_state": late_state,
             }
 
@@ -555,6 +566,9 @@ class PatientStatusService:
                 status_time=current.start_time,
             )
         except Exception as exc:
+            active_transaction = getattr(self.status_dao.db, "has_active_clinical_transaction", None)
+            if callable(active_transaction) and active_transaction():
+                raise
             logger.warning(
                 "[StatusService] Failed to synchronize ventilation outcome for admission_id=%s: %s",
                 admission_id,
@@ -602,7 +616,8 @@ class PatientStatusService:
     ):
         self.enqueue_write(
             description=f"status_change:{admission_id}:{new_status.value}",
-            operation=lambda: self.change_status(
+            operation=clinical_write(
+                self, "change_status",
                 admission_id,
                 new_status,
                 reason_type,
@@ -610,6 +625,8 @@ class PatientStatusService:
                 user_id,
                 expected_active_event_id=expected_active_event_id,
                 expected_active_revision=expected_active_revision,
+                event_time=datetime.now(),
+                target="status",
             ),
             on_success=on_success,
             on_error=on_error,
@@ -633,28 +650,26 @@ class PatientStatusService:
         on_error: Optional[Callable[[Exception], None]] = None,
     ):
         description = f"status_outcome:{admission_id}:{new_status.value}"
-
-        def operation():
-            result = self.change_status_with_outcome_details(
-                admission_id,
-                new_status,
-                event_time,
-                reason_type,
-                reason_text,
-                user_id,
-                admission_details,
-                expected_active_event_id=expected_active_event_id,
-                expected_active_revision=expected_active_revision,
-                expected_admission_revision=expected_admission_revision,
-                late_card_shift_start=late_card_shift_start,
-                late_outcome_reference_at=late_outcome_reference_at,
-            )
-            if not result and new_status == PatientStatus.TRANSFERRED:
-                raise RuntimeError("Перевод не сохранён. Проверьте время перевода и текущий статус пациента.")
-            return result
+        event_time = event_time if event_time is not None else datetime.now()
+        command = clinical_write(
+            self, "change_status_with_outcome_details",
+            admission_id,
+            new_status,
+            event_time,
+            reason_type,
+            reason_text,
+            user_id,
+            admission_details,
+            expected_active_event_id=expected_active_event_id,
+            expected_active_revision=expected_active_revision,
+            expected_admission_revision=expected_admission_revision,
+            late_card_shift_start=late_card_shift_start,
+            late_outcome_reference_at=late_outcome_reference_at,
+            target="status",
+        )
 
         if new_status != PatientStatus.TRANSFERRED:
-            self.enqueue_write(description, operation, on_success=on_success, on_error=on_error)
+            self.enqueue_write(description, command, on_success=on_success, on_error=on_error)
             return
 
         with self._transfer_lock:
@@ -670,12 +685,18 @@ class PatientStatusService:
             with self._transfer_lock:
                 self._pending_transfers.discard(admission_id)
 
+        def finish_transfer(result):
+            if not result and on_error:
+                on_error(RuntimeError("Перевод не сохранён. Проверьте время перевода и текущий статус пациента."))
+            elif on_success:
+                on_success(result)
+
         try:
             enqueue_service_write(
                 self.data_service,
                 description,
-                operation,
-                on_success=on_success,
+                command,
+                on_success=finish_transfer,
                 on_error=on_error,
                 on_settled=settled,
                 write_metadata={
@@ -705,9 +726,12 @@ class PatientStatusService:
         on_success: Optional[Callable[[bool], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
     ):
+        clinical_time = clinical_time if clinical_time is not None else datetime.now()
+        recovery_time = recovery_time if recovery_time is not None else clinical_time
         self.enqueue_write(
             description=f"status_cpr_recovery:{admission_id}",
-            operation=lambda: self.record_cpr_recovery(
+            operation=clinical_write(
+                self, "record_cpr_recovery",
                 admission_id,
                 clinical_time,
                 recovery_time,
@@ -717,6 +741,7 @@ class PatientStatusService:
                 expected_active_event_id=expected_active_event_id,
                 expected_active_revision=expected_active_revision,
                 expected_admission_revision=expected_admission_revision,
+                target="status",
             ),
             on_success=on_success,
             on_error=on_error,
@@ -729,13 +754,20 @@ class PatientStatusService:
         expected_active_revision: Optional[int] = None,
         on_success: Optional[Callable[[bool], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
+        *,
+        expected_latest_event_id: Optional[int] = None,
+        expected_latest_revision: Optional[int] = None,
     ):
         self.enqueue_write(
             description=f"status_rollback:{admission_id}",
-            operation=lambda: self.rollback_last_status(
+            operation=clinical_write(
+                self, "rollback_last_status",
                 admission_id,
                 expected_active_event_id=expected_active_event_id,
                 expected_active_revision=expected_active_revision,
+                expected_latest_event_id=expected_latest_event_id,
+                expected_latest_revision=expected_latest_revision,
+                target="status",
             ),
             on_success=on_success,
             on_error=on_error,
@@ -753,12 +785,14 @@ class PatientStatusService:
     ):
         self.enqueue_write(
             description=f"status_update_bounds:{event_id}",
-            operation=lambda: self.update_event_bounds(
+            operation=clinical_write(
+                self, "update_event_bounds",
                 event_id,
                 new_start,
                 new_end,
                 new_reason,
                 expected_revision=expected_revision,
+                target="status",
             ),
             on_success=on_success,
             on_error=on_error,

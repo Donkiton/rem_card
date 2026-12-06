@@ -1,5 +1,5 @@
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -9,13 +9,14 @@ from rem_card.app.unified_db_schema import ensure_unified_schema, is_unified_sch
 from rem_card.data.dao.exceptions import OptimisticLockError
 from rem_card.data.dao.diet_dao import DietPlanDAO, DietPlanVersionDAO, OralIntakeDAO
 from rem_card.data.dto.remcard_dto import DietTemplateDTO
+from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.services.diet_service import DietPlanService, OralIntakeService, diet_details
 from rem_card.services.remcard_facade import RemCardService
 
 
 class SQLiteRemcardDB:
-    def __init__(self):
-        self.conn = sqlite3.connect(":memory:")
+    def __init__(self, path=":memory:"):
+        self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         ensure_unified_schema(self.conn)
 
@@ -74,8 +75,8 @@ def _insert_admission(db, admission_id=1):
     db.conn.commit()
 
 
-def _services():
-    db = SQLiteRemcardDB()
+def _services(path=":memory:"):
+    db = SQLiteRemcardDB(path)
     _insert_admission(db)
     table9 = DietTemplateDTO(
         id=9,
@@ -209,6 +210,43 @@ def test_diet_edit_rejects_stale_version_and_other_admission():
     assert plans.get_plan(1, start).template_id == 9
     assert plans.get_plan(2, start) is None
     assert db.conn.execute("SELECT id FROM diet_templates WHERE id = 10").fetchone() is None
+
+
+@pytest.mark.parametrize("legacy_timestamp", [False, True])
+def test_new_diet_assignment_preserves_a_peers_same_minute_when_retried(tmp_path, legacy_timestamp):
+    path = tmp_path / "central.db"
+    db, plans, _oral = _services(path)
+    peer_db = SQLiteRemcardDB(path)
+    with closing(db.conn), closing(peer_db.conn):
+        peer_plans = DietPlanService(DietPlanDAO(peer_db), plans.template_service, DietPlanVersionDAO(peer_db))
+        moment = datetime(2026, 8, 29, 10, 5)
+        assert plans.active_at(1, moment) is None
+
+        assigned = peer_plans.assign_version(1, moment, template_id=9, expected_version=EXPECTED_ABSENT)
+        if legacy_timestamp:
+            peer_db.execute_remcard(
+                "UPDATE diet_plan_versions SET effective_from = ? WHERE id = ?",
+                (moment.isoformat(), assigned.id),
+            )
+
+        with pytest.raises(OptimisticLockError, match="уже существует"):
+            plans.assign_version(1, moment.replace(second=23), template_id=10, expected_version=EXPECTED_ABSENT)
+
+        persisted, = plans.list_all_versions(1)
+        assert (persisted.id, persisted.template_id, persisted.version) == (assigned.id, 9, assigned.version)
+        edited = plans.assign_version(1, moment, template_id=10, version_id=persisted.id, expected_version=persisted.version)
+        assert (edited.id, edited.template_id, edited.version) == (persisted.id, 10, persisted.version + 1)
+
+
+def test_diet_edit_does_not_move_assignment_onto_another_versions_minute():
+    _db, plans, _oral = _services()
+    first = plans.assign_version(1, datetime(2026, 8, 29, 8), template_id=9)
+    peer = plans.assign_version(1, datetime(2026, 8, 29, 10), template_id=10)
+
+    with pytest.raises(OptimisticLockError, match="уже существует"):
+        plans.assign_version(1, peer.effective_from, template_id=9, version_id=first.id, expected_version=first.version)
+
+    assert plans.list_all_versions(1) == [first, peer]
 
 
 def test_template_assignment_preserves_doctor_schedule_edits():

@@ -218,5 +218,8 @@ def test_unified_wrapper_can_request_gui_handoff(monkeypatch, tmp_path):
 
     monkeypatch.setattr(update_launcher, "launch_update", launch)
 
-    assert update_launcher.launch_unified_update(candidate, wait_for_parent=False, wait_for_window=True) is True
-    assert calls == [(candidate, {"restart_exe": "RemCard.exe", "wait_for_parent": False, "wait_for_window": True})]
+    assert update_launcher.launch_unified_update(
+        candidate, wait_for_parent=False, wait_for_window=True, breakaway=True,
+    ) is True
+    assert calls == [(candidate, {"restart_exe": "RemCard.exe", "wait_for_parent": False,
+                                  "wait_for_window": True, "breakaway": True})]

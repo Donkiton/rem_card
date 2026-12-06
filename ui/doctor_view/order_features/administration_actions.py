@@ -239,6 +239,7 @@ class AdministrationActionsMixin:
         self._balance_mark_overrides[int(getattr(admin, "id", 0) or 0)] = {
             "mark": mark or "",
             "actual_time": actual_time,
+            "base_version": int(getattr(admin, "version", 0) or 0),
             "sequence": self._balance_mark_override_seq,
             "pending": True,
         }

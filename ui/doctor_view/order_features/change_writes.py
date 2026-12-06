@@ -274,7 +274,7 @@ class ChangeWriteCoordinationMixin:
                     self._show_write_error(description, exc)
 
         try:
-            self.service.enqueue_write(
+            return self.service.enqueue_write(
                 description=description,
                 operation=operation,
                 on_success=_on_success,
@@ -286,3 +286,4 @@ class ChangeWriteCoordinationMixin:
             if completion_delivered:
                 raise
             _on_error(exc)
+            return False

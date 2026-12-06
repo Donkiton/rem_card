@@ -10,6 +10,8 @@ from rem_card.ui.doctor_view.doctor_remcard_widget import DoctorRemCardWidget
 from rem_card.ui.doctor_view.orders_widget import OrdersWidget
 from rem_card.ui.nurse_view.nurse_main_widget import NurseMainWidget
 from rem_card.ui.nurse_view.components.nurse_orders_widget import NurseOrdersWidget
+from rem_card.ui.shared.components.current_orders_widget import CurrentNurseOrdersWidget
+from rem_card.ui.shared.components.order_mark_state import OrderMarkState
 from rem_card.ui.shared.orders_balance_adapter import (
     apply_orders_widget_mark_overrides, project_balance_orders,
 )
@@ -95,7 +97,7 @@ def test_three_administrations_count_fact_without_reducing_plan_across_tabs(role
     for count, admin in enumerate(saved[0].administrations, start=1):
         ow._balance_mark_overrides[admin.id] = {
             "mark": "nurse_executed", "actual_time": admin.planned_time,
-            "sequence": count, "pending": True,
+            "base_version": admin.version, "sequence": count, "pending": True,
         }
         ow._balance_mark_override_seq = count
         for active in (True, False, True):
@@ -122,7 +124,7 @@ def test_repeated_mark_and_failed_write_do_not_duplicate_fact(role):
     card, values, calculate = owner(role, saved)
     ow = card.layout_manager.orders_widget
     for sequence in range(1, 4):
-        ow._balance_mark_overrides[11] = {"mark": "nurse_executed", "sequence": sequence}
+        ow._balance_mark_overrides[11] = {"mark": "nurse_executed", "base_version": 0, "sequence": sequence}
         calculate()
         assert values[-1]["total"] == 100
     ow._balance_mark_overrides.clear()  # failed write rolls back the overlay
@@ -195,7 +197,7 @@ def test_local_draft_deletion_keeps_fact_and_does_not_resurrect_order():
 def test_overlay_never_changes_dose_structure_or_other_patients():
     saved = [order()]
     ow = widget(saved)
-    ow._balance_mark_overrides = {11: {"mark": "nurse_executed"}}
+    ow._balance_mark_overrides = {11: {"mark": "nurse_executed", "base_version": 0}}
     patched = apply_orders_widget_mark_overrides(saved, ow, 7, START)
     assert patched[0].comment == saved[0].comment
     assert len(patched[0].administrations) == 3
@@ -215,6 +217,82 @@ def test_remote_order_add_delete_and_execution_are_visible_with_stale_table(role
             {"overlay_sequence": 0},
         )
         assert (values[-1]["total"], values[-1]["total_daily"]) == expected
+
+
+@pytest.mark.parametrize("role", ["doctor", "nurse"])
+def test_received_revision_supersedes_older_table_mark_even_during_order_draft(role):
+    baseline = [order(hours=(1, 2))]
+    baseline[0].administrations[0].version = 4
+    card, values, calculate = owner(role, baseline)
+    ow = card.layout_manager.orders_widget
+    if role == "doctor":
+        _enable_local_draft(ow, baseline)
+    ow._admin_key_from_admin = lambda admin: (admin.order_id, admin.planned_time.isoformat())
+    ow._emit_admin_cell_changes = lambda *_args, **_kwargs: None
+    ow._emit_mark_cell_changed = lambda *_args: None
+    ow.localBalanceChanged = SimpleNamespace(emit=lambda: None)
+    ow._same_admin_not_newer = NurseOrdersWidget._same_admin_not_newer
+    index = SimpleNamespace(isValid=lambda: True)
+    admin = next(iter(ow.model.admin_map.values()))
+    submit_mark = (
+        OrdersWidget._apply_pending_order_mark if role == "doctor" else NurseOrdersWidget._apply_pending_nurse_mark
+    )
+    submit_mark(ow, index, admin, "nurse_executed")
+    assert ow._balance_mark_overrides[admin.id]["base_version"] == 4
+    calculate()
+    assert values[-1]["total"] == 100
+
+    fresh = deepcopy(baseline)
+    same_cell = fresh[0].administrations[0]
+    same_cell.version = 5
+    same_cell.comment = "nurse_not_executed"
+    card.apply_snapshot(
+        {"balance_runtime": {"start_dt": START, "end_dt": END, "orders": fresh}, "change_id": 25},
+        {"overlay_sequence": 0},
+    )
+    assert (values[-1]["total"], values[-1]["total_daily"]) == (0, 100)
+
+    # A subsequent click on the visible new revision is a different action.
+    ow.model.admin_map[ow._admin_key_from_admin(same_cell)] = deepcopy(same_cell)
+    submit_mark(ow, index, same_cell, "nurse_executed")
+    calculate()
+    assert (values[-1]["total"], values[-1]["total_daily"]) == (100, 200)
+
+
+def test_current_orders_panel_keeps_action_revision_on_retry_and_ignores_stale_balance_overlay():
+    baseline = [order(hours=(1,))]
+    admin = baseline[0].administrations[0]
+    admin.version = 4
+    card, values, calculate = owner("nurse", baseline)
+    state = OrderMarkState(60)
+    requests = []
+    panel = SimpleNamespace(
+        admission_id=7, shift_date=START, service=SimpleNamespace(), _is_shutting_down=False,
+        _all_data=[{"id": admin.id, "version": 4}], _pending_marks=state.pending, _get_pending_mark=state.get,
+        _cache_key=lambda: "card", _is_lab_order_card_id=lambda _identifier: False,
+        _render_from_cache=lambda: None, localBalanceChanged=SimpleNamespace(emit=lambda: None),
+        _enqueue_write=lambda description, operation, **callbacks: requests.append((operation, callbacks)),
+        _on_mark_write_error=lambda _identifier, _error, *, retry, **_kwargs: retry(),
+        _on_mark_write_success=lambda *_args, **_kwargs: None,
+    )
+    panel._set_pending_mark = lambda identifier, mark: state.begin(identifier, mark, panel._all_data[0])
+    card.layout_manager.nurse_orders_manager = panel
+    CurrentNurseOrdersWidget.handle_status_change(panel, admin.id, "nurse_executed")
+    calculate()
+    assert values[-1]["total"] == 100
+
+    latest = deepcopy(baseline)
+    latest[0].administrations[0].version = 5
+    latest[0].administrations[0].comment = "nurse_not_executed"
+    panel._all_data[0]["version"] = 5
+    requests[0][1]["on_error"](RuntimeError("test retry"))
+    assert requests[1][0].kwargs["expected_version"] == 4
+    assert panel._pending_marks[admin.id]["base_version"] == 4
+    card.apply_snapshot(
+        {"balance_runtime": {"start_dt": START, "end_dt": END, "orders": latest}, "change_id": 25},
+        {"overlay_sequence": 0},
+    )
+    assert (values[-1]["total"], values[-1]["total_daily"]) == (0, 0)
 
 
 def test_post_finalize_committed_baseline_prevents_visual_balance_rollback():

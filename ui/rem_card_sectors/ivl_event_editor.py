@@ -4,6 +4,7 @@ from datetime import datetime
 from PySide6.QtCore import QDateTime, Qt
 from PySide6.QtWidgets import QSizePolicy
 
+from rem_card.services.clinical_write import clinical_write
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
 
@@ -159,7 +160,7 @@ class IvlEventEditorMixin:
 
         self._enqueue_ivl_write(
             f"ivl_edit_event:{event.id}",
-            lambda: service.edit_ventilation_event(event.id, **payload),
+            clinical_write(service, "edit_ventilation_event", event.id, **payload),
             pending_text="Случай: изменение события сохраняется...",
             error_title="Ошибка изменения события ИВЛ", on_success=on_success,
             focused=True,

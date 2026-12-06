@@ -1,4 +1,6 @@
 DATA_CONFLICT_MESSAGE = "Данные изменены другим рабочим местом. Обновите карточку."
+# Stored revisions start at zero. None keeps the legacy unconditional behavior.
+EXPECTED_ABSENT = -1
 
 
 class DataConflictError(RuntimeError):
@@ -26,4 +28,9 @@ def assert_revision_matches(current_revision, expected_revision):
         return
     current = int(current_revision or 0)
     if current != expected:
+        raise DataConflictError(DATA_CONFLICT_MESSAGE)
+
+
+def assert_new_row_expected(expected_revision):
+    if normalize_expected_revision(expected_revision) not in (None, EXPECTED_ABSENT):
         raise DataConflictError(DATA_CONFLICT_MESSAGE)

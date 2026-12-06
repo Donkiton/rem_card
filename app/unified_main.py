@@ -199,7 +199,8 @@ def main(argv=None):
     from PySide6.QtWidgets import QApplication
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtCore import QTimer
-    from rem_card.app.runtime_paths import is_compiled
+    from rem_card.app.runtime_paths import get_local_cache_dir, is_compiled
+    from rem_card.app.closing_instance import ClosingInstance, ClosingObservation, show_closing_dialog
 
     app = QApplication.instance() or QApplication(sys.argv)
     install_gui_gc(app)
@@ -218,11 +219,25 @@ def main(argv=None):
     server_name = "rem_card_unified" + ("" if is_compiled() else "_dev")
     if namespace:
         server_name += "_test_" + hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:16]
+    closing_directory = get_local_cache_dir()
+    previous = ClosingObservation.open(closing_directory, server_name)
+    if previous is not None:
+        show_closing_dialog(previous)
+        return
     server, listening, status = _prepare_single_instance_server(QLocalSocket, QLocalServer, server_name, "RemCard")
     if status != SINGLE_INSTANCE_ACQUIRED:
         if status != "shown":
-            _show_unresponsive_single_instance_warning("RemCard")
+
+            def observe_closing():
+                return ClosingObservation.open(closing_directory, server_name)
+
+            previous = observe_closing()
+            if previous is None:
+                previous = _show_unresponsive_single_instance_warning("RemCard", observe_closing=observe_closing)
+            if previous is not None:
+                show_closing_dialog(previous)
         return
+    closing_instance = ClosingInstance(closing_directory, server_name)
     try:
         with _crash_session() as session:
             from rem_card.ui.unified_window import UnifiedWindow
@@ -231,7 +246,7 @@ def main(argv=None):
             window = UnifiedWindow()
             from rem_card.app.exit_watchdog import ExitWatchdog
             from rem_card.app.runtime_paths import get_runtime_logs_dir
-            window._exit_guard = ExitWatchdog(diagnostic_dir=get_runtime_logs_dir())
+            window._exit_guard = ExitWatchdog(diagnostic_dir=get_runtime_logs_dir(), instance=closing_instance)
             startup_request = build_startup_request(
                 role=args.role,
                 emergency_startup_request=args.emergency_startup_request,

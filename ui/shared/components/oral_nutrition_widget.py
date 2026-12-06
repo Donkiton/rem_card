@@ -1,3 +1,9 @@
+from rem_card.services.clinical_write import clinical_write
+from rem_card.ui.shared.clinical_write_dialog import (
+    refresh_clinical_write_context,
+    show_clinical_write_failure,
+    show_detached_clinical_write_failure,
+)
 from rem_card.ui.styles.theme_runtime import set_widget_style, style_tokens, themed_qcolor, register_theme_callback
 import logging
 from datetime import datetime, timedelta
@@ -29,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from rem_card.services.diet_service import diet_details, schedule_items
+from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.services.shift_service import ShiftService
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.base_dialog import BaseStyledDialog
@@ -416,7 +423,7 @@ class DietAssignmentDialog(SavedFramelessDialogMixin, BaseStyledDialog):
             "change_note": self.change_note_input.toPlainText().strip(),
             "clear_mode": self.clear_mode_combo.currentData(),
             "version_id": getattr(self.version, "id", None),
-            "expected_version": getattr(self.version, "version", None),
+            "expected_version": self.version.version if self.version is not None else EXPECTED_ABSENT,
         }
 
 
@@ -521,6 +528,7 @@ class OralNutritionWidget(QWidget):
         self._refresh_pending = False
         self._refresh_change_id = 0
         self._write_pending = False
+        self._write_context_epoch = 0
         self._diet_refresh_pending = False
         self._context_loading = False
         self._local_undo = []
@@ -744,6 +752,11 @@ class OralNutritionWidget(QWidget):
 
     def set_service(self, service):
         if self.service is not service:
+            self._write_context_epoch += 1
+            self._write_pending = False
+            self._snapshot = {}
+            self._local_undo = []
+            self._hide_diet_save_progress()
             self._invalidate_refresh_cursor()
         self.service = service
         self.refresh_data()
@@ -756,6 +769,8 @@ class OralNutritionWidget(QWidget):
         normalized_admission_id = int(admission_id) if admission_id else None
         context_changed = self.admission_id != normalized_admission_id or self.shift_date != shift_date
         if context_changed:
+            self._write_context_epoch += 1
+            self._write_pending = False
             self._hide_diet_save_progress()
             self._refresh_change_id = 0
             self._local_undo = []
@@ -850,15 +865,21 @@ class OralNutritionWidget(QWidget):
         if not isinstance(result, dict):
             self._refresh_failed(RuntimeError("Получены некорректные данные о питании"), generation)
             return
-        if int(result.get("change_id") or 0) >= self._refresh_change_id:
+        version = int(result.get("change_id") or 0)
+        if version < int(self._snapshot.get("change_id") or 0):
+            return
+        if version >= self._refresh_change_id:
             self._refresh_change_id = 0
         elif not self._write_pending:
             return
         self._context_loading = False
+        balance_changed = any(result.get(key) != self._snapshot.get(key) for key in ("events", "planned_rows", "change_id"))
         self._snapshot = result
         if self._diet_refresh_pending:
             self._hide_diet_save_progress()
         self._render()
+        if balance_changed:
+            self.data_changed.emit()
 
     def _refresh_failed(self, exc, generation=None):
         if generation is None:
@@ -1085,6 +1106,14 @@ class OralNutritionWidget(QWidget):
     def _open_assignment(self, version, initial_version=None):
         if self.role != "doctor" or self.read_only or self._write_pending or self._diet_refresh_pending:
             return
+        service, admission_id, shift_date = self.service, self.admission_id, self.shift_date
+
+        def is_current():
+            return (
+                not self.read_only and self.service is service
+                and self.admission_id == admission_id and self.shift_date == shift_date
+            )
+
         dialog_kwargs = {"version": version, "parent": self}
         if initial_version is not None:
             dialog_kwargs["initial_version"] = initial_version
@@ -1098,13 +1127,14 @@ class OralNutritionWidget(QWidget):
             data = None if delete_requested else dialog.data()
         finally:
             self._dispose_modal_dialog(dialog)
+        if not is_current():
+            return
         if delete_requested:
             if version is None or getattr(version, "id", None) is None:
                 return
             self._enqueue_write(
                 "diet_version_delete",
-                lambda: self.service.delete_diet_version(
-                    self.admission_id,
+                clinical_write(service, "delete_diet_version", admission_id,
                     int(version.id),
                     expected_version=version.version,
                 ),
@@ -1112,15 +1142,21 @@ class OralNutritionWidget(QWidget):
             )
             return
         clear_mode = data.pop("clear_mode")
+        clear_guard = {}
         if clear_mode != "preserve":
+            clear_guard = self._fact_clear_guard()
+            if clear_guard is None:
+                return
             text = "Будут удалены все факты питания пациента." if clear_mode == "all" else "Будут удалены факты до времени изменения диеты."
             if CustomMessageBox.question(self, "Очистка фактов", text + " Продолжить?") != CustomMessageBox.Yes:
                 return
+            if not is_current():
+                return
 
-        admission_id = self.admission_id
         self._enqueue_write(
             "diet_version_assign",
-            lambda: self.service.assign_diet_version(admission_id, clear_facts_mode=clear_mode, **data),
+            clinical_write(service, "assign_diet_version", admission_id, clear_facts_mode=clear_mode,
+                           **data, **clear_guard),
             after_success=(lambda _result: self._local_undo.clear()) if clear_mode != "preserve" else None,
             show_diet_progress=True,
         )
@@ -1183,8 +1219,7 @@ class OralNutritionWidget(QWidget):
             before_state = self._fact_state(event)
             self._enqueue_write(
                 "oral_fact_update",
-                lambda: self.service.update_oral_intake_fact(
-                    int(event.id),
+                clinical_write(self.service, "update_oral_intake_fact", int(event.id),
                     actor=self.role,
                     expected_version=event.version,
                     planned_time=planned.get("planned_dt") if planned else None,
@@ -1230,7 +1265,7 @@ class OralNutritionWidget(QWidget):
         replaced_state = self._fact_state(replaced_unplanned)
         self._enqueue_write(
             "oral_fact_create",
-            lambda: self.service.create_oral_intake_fact(self.admission_id, **kwargs),
+            clinical_write(self.service, "create_oral_intake_fact", self.admission_id, **kwargs),
             after_success=lambda result, before=replaced_state: self._remember_created_fact(
                 result,
                 before,
@@ -1299,7 +1334,7 @@ class OralNutritionWidget(QWidget):
         before_state = self._fact_state(event)
         self._enqueue_write(
             "oral_fact_delete",
-            lambda: self.service.delete_oral_intake_fact(int(event.id), expected_version=event.version),
+            clinical_write(self.service, "delete_oral_intake_fact", int(event.id), expected_version=event.version),
             after_success=lambda _result, before=before_state, planned_item=planned: self._remember_undo(
                 {
                     "kind": "recreate",
@@ -1386,13 +1421,13 @@ class OralNutritionWidget(QWidget):
             return
 
         old_event_id = action.get("event_id")
+        restored_from = action.get("before") or {}
         for previous in reversed(self._local_undo):
             if previous.get("event_id") != old_event_id:
                 continue
-            if not self._same_fact_content(previous.get("after"), restored):
-                # The same fact had an intervening state not produced by this
-                # session. Keep its old version so optimistic locking blocks
-                # the next undo instead of rolling another user's edit back.
+            if (previous.get("expected_version") != restored_from.get("version")
+                    or not self._same_fact_content(previous.get("after"), restored)):
+                # Only bridge adjacent revisions created by this session.
                 break
             previous["event_id"] = restored.get("id")
             previous["expected_version"] = restored.get("version")
@@ -1405,15 +1440,15 @@ class OralNutritionWidget(QWidget):
         if self._local_undo:
             action = self._local_undo[-1]
             if action["kind"] == "delete":
-                def operation():
-                    return self.service.delete_oral_intake_fact(
+                operation = clinical_write(
+                    self.service, "delete_oral_intake_fact",
                         int(action["event_id"]), expected_version=action.get("expected_version")
                     )
             elif action["kind"] == "restore":
                 before = action["before"]
 
-                def operation():
-                    return self.service.update_oral_intake_fact(
+                operation = clinical_write(
+                    self.service, "update_oral_intake_fact",
                         int(action["event_id"]), before["event_time"], before["amount_ml"],
                         note=before["note"], meal_name=before["meal_name"], actor=self.role,
                         planned_time=action.get("planned_time"),
@@ -1422,8 +1457,8 @@ class OralNutritionWidget(QWidget):
             else:
                 before = action["before"]
 
-                def operation():
-                    return self.service.create_oral_intake_fact(
+                operation = clinical_write(
+                    self.service, "create_oral_intake_fact",
                         self.admission_id, before["event_time"], before["amount_ml"],
                         plan_version_id=before["plan_version_id"],
                         planned_item_key=before["planned_item_key"],
@@ -1445,15 +1480,25 @@ class OralNutritionWidget(QWidget):
     def _clear_facts(self):
         if self.role != "doctor" or not self._snapshot.get("events"):
             return
+        guard = self._fact_clear_guard()
+        if guard is None:
+            return
         if CustomMessageBox.question(
             self, "Очистка фактов", "Удалить все фактические записи питания пациента?"
         ) != CustomMessageBox.Yes:
             return
         self._enqueue_write(
             "oral_facts_clear",
-            lambda: self.service.clear_oral_intake_facts(self.admission_id),
+            clinical_write(self.service, "clear_oral_intake_facts", self.admission_id, **guard),
             after_success=lambda _result: self._local_undo.clear(),
         )
+
+    def _fact_clear_guard(self):
+        revisions = self._snapshot.get("fact_revisions")
+        if revisions is not None:
+            return {"expected_facts": revisions}
+        CustomMessageBox.warning(self, "Данные питания", "Обновите вкладку перед удалением фактов питания.")
+        return None
 
     def _remember_undo(self, action):
         self._local_undo.append(action)
@@ -1463,11 +1508,13 @@ class OralNutritionWidget(QWidget):
         self._diet_refresh_pending = False
         self._diet_save_overlay.hide_loading()
 
+    def _write_context(self):
+        return self.service, self.admission_id, self.shift_date, self._write_context_epoch
+
     def _enqueue_write(self, description, operation, *, after_success=None, show_diet_progress=False):
         if not self.service or self._write_pending or self._diet_refresh_pending:
             return
-        admission_id = self.admission_id
-        shift_date = self.shift_date
+        context = self._write_context()
         self._write_pending = True
         self._update_actions()
         if show_diet_progress:
@@ -1478,9 +1525,8 @@ class OralNutritionWidget(QWidget):
                 self._write_success_ready.emit(
                     {
                         "result": _result,
+                        "context": context,
                         "after_success": after_success,
-                        "admission_id": admission_id,
-                        "shift_date": shift_date,
                         "show_diet_progress": show_diet_progress,
                     }
                 )
@@ -1489,7 +1535,10 @@ class OralNutritionWidget(QWidget):
 
         def failure(exc):
             try:
-                self._write_failure_ready.emit({"description": description, "exception": exc})
+                self._write_failure_ready.emit({
+                    "description": description, "exception": exc, "context": context, "operation": operation,
+                    "after_success": after_success, "show_diet_progress": show_diet_progress,
+                })
             except RuntimeError:
                 pass
 
@@ -1507,33 +1556,49 @@ class OralNutritionWidget(QWidget):
         success(result)
 
     def _apply_write_success(self, payload):
-        payload = dict(payload or {})
+        if payload["context"] != self._write_context():
+            return
         self._write_pending = False
         after_success = payload.get("after_success")
         if after_success is not None:
             after_success(payload.get("result"))
-        if (
-            self.admission_id == payload.get("admission_id")
-            and self.shift_date == payload.get("shift_date")
-        ):
-            if payload.get("show_diet_progress"):
-                self._diet_refresh_pending = True
-                self._diet_save_overlay.show_loading("Обновляем данные…")
-            self.refresh_data()
-            self.data_changed.emit()
-        else:
-            self._update_actions()
-            if self._refresh_change_id:
-                self.refresh_data()
+        if payload.get("show_diet_progress"):
+            self._diet_refresh_pending = True
+            self._diet_save_overlay.show_loading("Обновляем данные…")
+        self.refresh_data()
 
     def _apply_write_failure(self, payload):
-        payload = dict(payload or {})
         description = str(payload.get("description") or "oral_nutrition_write")
         exc = payload.get("exception") or RuntimeError("Неизвестная ошибка записи")
+        logger.warning("Oral nutrition write failed for %s: %s", description, exc, exc_info=True)
+        context = payload["context"]
+        service, admission_id, _, _ = context
+        operation = payload["operation"]
+        discard = getattr(operation, "discard", None)
+        message = "Не удалось сохранить данные питания."
+
+        def is_current():
+            return context == self._write_context()
+
+        if not is_current():
+            show_detached_clinical_write_failure(self, exc, message=message, admission_id=admission_id, discard=discard)
+            return
         self._write_pending = False
         self._hide_diet_save_progress()
         self._update_actions()
-        if self._refresh_change_id:
+
+        def refresh():
+            if is_current():
+                refresh_clinical_write_context(service, self.refresh_data, admission_id)
+
+        def retry():
+            if is_current():
+                self._enqueue_write(description, operation, after_success=payload.get("after_success"),
+                                    show_diet_progress=payload.get("show_diet_progress", False))
+
+        show_clinical_write_failure(
+            self, exc, message=message, retry=retry, refresh=refresh, discard=discard,
+            fallback=lambda error: CustomMessageBox.warning(self, "Питание", f"Не удалось сохранить данные: {error}"),
+        )
+        if is_current() and not self._write_pending and self._refresh_change_id and self._refresh_worker is None:
             self.refresh_data()
-        logger.warning("Oral nutrition write failed for %s: %s", description, exc, exc_info=True)
-        CustomMessageBox.warning(self, "Питание", f"Не удалось сохранить данные: {exc}")

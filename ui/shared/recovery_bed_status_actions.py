@@ -6,8 +6,11 @@ from typing import Callable
 from PySide6.QtWidgets import QDialog
 
 from rem_card.data.dto.remcard_dto import PatientStatus
+from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.services.patient_status_service import transfer_error_message
+from rem_card.services.write_dispatch import service_write_failure_state
 from rem_card.ui.rem_card_sectors.outcome_dialogs import TransferOutcomeDialog
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
 
@@ -25,10 +28,14 @@ def open_recovery_transfer_dialog(parent, remcard_service, patient, on_finished:
 
     try:
         context = status_service.get_admission_outcome_context(admission_id)
+        current_event = status_service.get_current_status(admission_id)
     except Exception as exc:
         CustomMessageBox.warning(parent, "Перевод", f"Не удалось загрузить данные госпитализации: {exc}")
         return False
 
+    expected_active_event_id = int(current_event.id) if current_event else EXPECTED_ABSENT
+    expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
+    expected_admission_revision = int(context.get("revision") or 0) if context else None
     dialog_parent = parent.window() if parent and parent.window() else parent
     dialog = TransferOutcomeDialog(context, datetime.now(), "", dialog_parent)
     if dialog.exec() != QDialog.Accepted:
@@ -38,14 +45,6 @@ def open_recovery_transfer_dialog(parent, remcard_service, patient, on_finished:
     event_time = payload.get("event_time") or datetime.now()
     reason_text = payload.get("reason_text") or ""
     admission_details = payload.get("admission_details") or {}
-    current_event = (
-        status_service.get_current_status(admission_id)
-        if hasattr(status_service, "get_current_status")
-        else None
-    )
-    expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
-    expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
-    expected_admission_revision = int(context.get("revision") or 0) if context else None
 
     def finish():
         if on_finished:
@@ -61,8 +60,16 @@ def open_recovery_transfer_dialog(parent, remcard_service, patient, on_finished:
         finish()
 
     def on_error(exc):
-        CustomMessageBox.warning(parent, "Перевод", transfer_error_message(exc))
-        finish()
+        if service_write_failure_state(exc) == "unknown":
+            CustomMessageBox.warning(parent, "Перевод", transfer_error_message(exc))
+            finish()
+            return
+        show_clinical_write_failure(
+            parent, exc, message="Не удалось зафиксировать перевод.",
+            refresh=lambda: refresh_clinical_write_context(remcard_service, finish, admission_id),
+            retry=getattr(exc, "retry_clinical_write", None),
+            fallback=lambda error: CustomMessageBox.warning(parent, "Перевод", transfer_error_message(error)),
+        )
 
     if hasattr(status_service, "enqueue_change_status_with_outcome_details"):
         status_service.enqueue_change_status_with_outcome_details(
@@ -117,6 +124,8 @@ def cancel_recovery_transfer(parent, remcard_service, patient, on_finished: Call
         CustomMessageBox.warning(parent, "Отмена перевода", "У пациента нет активного статуса перевода.")
         return False
 
+    expected_active_event_id = int(current_event.id)
+    expected_active_revision = int(getattr(current_event, "revision", 0) or 0)
     reply = CustomMessageBox.question(
         parent,
         "Отмена перевода",
@@ -126,9 +135,6 @@ def cancel_recovery_transfer(parent, remcard_service, patient, on_finished: Call
     )
     if reply != CustomMessageBox.Yes:
         return False
-
-    expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
-    expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
 
     def finish():
         if on_finished:
@@ -140,14 +146,19 @@ def cancel_recovery_transfer(parent, remcard_service, patient, on_finished: Call
         finish()
 
     def on_error(exc):
-        CustomMessageBox.warning(parent, "Отмена перевода", f"Ошибка отмены перевода: {exc}")
-        finish()
+        show_clinical_write_failure(
+            parent, exc, message="Не удалось отменить перевод.",
+            refresh=lambda: refresh_clinical_write_context(remcard_service, finish, admission_id),
+            retry=getattr(exc, "retry_clinical_write", None),
+        )
 
     if hasattr(status_service, "enqueue_rollback_last_status"):
         status_service.enqueue_rollback_last_status(
             admission_id,
             expected_active_event_id=expected_active_event_id,
             expected_active_revision=expected_active_revision,
+            expected_latest_event_id=expected_active_event_id,
+            expected_latest_revision=expected_active_revision,
             on_success=on_success,
             on_error=on_error,
         )
@@ -158,6 +169,8 @@ def cancel_recovery_transfer(parent, remcard_service, patient, on_finished: Call
             admission_id,
             expected_active_event_id=expected_active_event_id,
             expected_active_revision=expected_active_revision,
+            expected_latest_event_id=expected_active_event_id,
+            expected_latest_revision=expected_active_revision,
         )
     except Exception as exc:
         on_error(exc)

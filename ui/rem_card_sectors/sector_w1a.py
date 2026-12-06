@@ -7,12 +7,14 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel, QFrame, QScrollArea, QSizePolicy, QWidget, QVBoxLayout
 
 from rem_card.app.logger import logger
+from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.base_sector import BaseSectorWidget
 from rem_card.ui.shared.components.nurse_order_card import NurseOrderCard
 from rem_card.ui.shared.components.order_mark_state import OrderMarkState
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.ui.shared.display_settings_storage import (
     DisplaySettingsStorage,
     normalize_display_role,
@@ -787,36 +789,42 @@ class SectorW1a(BaseSectorWidget):
             return
         if mark not in (NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED):
             return
+        row = next((item for item in self._all_data if int(item.get("id") or 0) == int(admin_id)), None)
+        if row is None or self._get_pending_mark(admin_id):
+            return
+        service = self.service
+        origin = (service, row.get("admission_id"))
+        version = int(row.get("expected_revision", row.get("version", 0)) or 0)
 
         if self._is_lab_order_card_id(admin_id):
             if mark != NURSE_MARK_EXECUTED:
                 return
             lab_order_id = self._lab_order_id_from_card_id(admin_id)
 
-            def operation(oid=lab_order_id):
-                return self.service.mark_lab_order_completed(oid)
-
+            operation = clinical_write(
+                service, "mark_lab_order_completed", lab_order_id,
+                expected_revision=version, completed_at=datetime.now().replace(microsecond=0),
+            )
             description = f"lab_order_complete_panel:w1a:{lab_order_id}"
         else:
-            row = next((item for item in self._all_data if int(item.get("id") or 0) == int(admin_id)), None)
-            if row is None or int(admin_id) in self._pending_marks:
-                return
-            version = int(row.get("expected_revision", row.get("version", 0)) or 0)
-            service = self.service
-            def operation(aid=admin_id, value=mark):
-                return service.set_nurse_order_mark(aid, value, expected_version=version)
-
+            operation = clinical_write(service, "set_nurse_order_mark", admin_id, mark, expected_version=version, marked_at=datetime.now())
             description = f"nurse_order_panel_mark:w1a:{admin_id}"
 
-        self._set_pending_mark(admin_id, mark)
-        pending_mark = self._pending_marks.get(int(admin_id))
-        self._render_from_cache()
-        self._enqueue_write(
-            description,
-            operation,
-            on_success=lambda _result=None, aid=admin_id: self._on_mark_write_success(aid, pending_mark=pending_mark),
-            on_error=lambda exc, aid=admin_id: self._on_mark_write_error(aid, exc, pending_mark=pending_mark),
-        )
+        def submit():
+            if self._is_shutting_down or service is not self.service or not self._display_enabled:
+                return
+            self._set_pending_mark(admin_id, mark)
+            pending_mark = self._pending_marks.get(int(admin_id))
+            self._render_from_cache()
+            self._enqueue_write(
+                description, operation,
+                on_success=lambda _result=None: self._on_mark_write_success(admin_id, pending_mark=pending_mark),
+                on_error=lambda exc: self._on_mark_write_error(
+                    admin_id, exc, pending_mark=pending_mark, operation=operation, retry=submit, origin=origin,
+                ),
+            )
+
+        submit()
 
     def _on_mark_write_success(self, admin_id: int, *, pending_mark=None):
         if self._is_shutting_down or (
@@ -829,16 +837,35 @@ class SectorW1a(BaseSectorWidget):
         self._schedule_pending_mark_timeout()
         self.refresh_data(force=True)
 
-    def _on_mark_write_error(self, admin_id: int, exc: Exception, *, pending_mark=None):
-        if self._is_shutting_down or (
-            pending_mark is not None and self._pending_marks.get(int(admin_id)) is not pending_mark
-        ):
+    def _on_mark_write_error(self, admin_id: int, exc: Exception, *, pending_mark=None, operation=None, retry=None,
+                             origin=None):
+        if self._is_shutting_down:
             return
-        self._pending_marks.pop(int(admin_id), None)
-        self._render_from_cache()
-        self._schedule_pending_mark_timeout()
-        self.refresh_data(force=True)
-        CustomMessageBox.warning(self, "Предупреждение", f"Ошибка сохранения: {exc}")
+        current = pending_mark is None or self._pending_marks.get(int(admin_id)) is pending_mark
+        service, admission_id = origin or (self.service, None)
+        if current:
+            self._pending_marks.pop(int(admin_id), None)
+            self._render_from_cache()
+            self._schedule_pending_mark_timeout()
+
+        def refresh_visible():
+            if current:
+                self.refresh_data(force=True)
+
+        parent = self if current else self.window()
+        message = ("Не удалось сохранить отметку." if current or admission_id is None else
+                   f"Не удалось сохранить отметку в карте №{admission_id}.")
+
+        def fallback(error):
+            refresh_visible()
+            CustomMessageBox.warning(parent, "Предупреждение", f"{message} {error}")
+
+        show_clinical_write_failure(
+            parent, exc, message=message,
+            retry=retry if current else getattr(exc, "retry_clinical_write", None),
+            refresh=lambda: refresh_clinical_write_context(service, refresh_visible, admission_id),
+            discard=getattr(operation, "discard", None), fallback=fallback,
+        )
 
     def _disconnect_worker(self, worker):
         for signal, slot in (

@@ -9,6 +9,16 @@ import ast
 import json
 import os
 import time
+from unittest.mock import patch
+
+
+def _choose_clinical_conflict_refresh(dialog_type, selected_actions):
+    def choose(_parent, _title, _message, actions):
+        selected_actions.extend(label for label, code in actions if code == dialog_type.Ok)
+        return dialog_type.Ok
+
+    return patch.multiple(dialog_type, warning_with_actions=choose, warning=lambda *_: None,
+                          critical=lambda *_: None)
 
 
 def _check_local_metrics_are_buffered(temp_root: str) -> tuple[bool, str]:
@@ -142,6 +152,7 @@ def _check_sector_ivl_enqueue_error_refreshes(temp_root: str) -> tuple[bool, str
 
     from PySide6.QtWidgets import QApplication
 
+    from rem_card.services.concurrency import DataConflictError
     from rem_card.ui.rem_card_sectors import sector_ivl
 
     _ = temp_root
@@ -155,7 +166,7 @@ def _check_sector_ivl_enqueue_error_refreshes(temp_root: str) -> tuple[bool, str
         def enqueue_write(self, description, operation, on_success=None, on_error=None, write_metadata=None):
             self.enqueue_called = True
             if on_error:
-                on_error(RuntimeError("forced ivl write failure"))
+                on_error(DataConflictError("forced ivl write conflict"))
 
         def get_ventilation_summary(self, admission_id):
             self.summary_reads += 1
@@ -173,11 +184,11 @@ def _check_sector_ivl_enqueue_error_refreshes(temp_root: str) -> tuple[bool, str
         def get_patient(self, admission_id):
             return SimpleNamespace(admission_datetime=datetime(2026, 5, 3, 8, 0))
 
-    warnings: list[str] = []
-    original_warning = sector_ivl.CustomMessageBox.warning
-    sector_ivl.CustomMessageBox.warning = lambda parent, title, message: warnings.append(f"{title}: {message}")
+    actions: list[str] = []
     widget = sector_ivl.SectorIvl()
     service = FakeIvlService()
+    dialog = _choose_clinical_conflict_refresh(sector_ivl.CustomMessageBox, actions)
+    dialog.start()
     try:
         widget.set_runtime_context(service, 1)
         _wait_for_ivl_snapshot(widget, app)
@@ -193,13 +204,13 @@ def _check_sector_ivl_enqueue_error_refreshes(temp_root: str) -> tuple[bool, str
             return False, "SectorIvl did not use enqueue_write"
         if widget._ivl_write_pending:
             return False, "SectorIvl kept pending state after write error"
-        if not warnings or "forced ivl write failure" not in warnings[-1]:
-            return False, f"SectorIvl did not show write error warning: {warnings}"
+        if actions != ["Обновить"]:
+            return False, f"SectorIvl did not offer to refresh after conflict: {actions}"
         if service.summary_reads != reads_before_write + 1:
             return False, "SectorIvl did not refresh from DB/service after write error"
         return True, "ok"
     finally:
-        sector_ivl.CustomMessageBox.warning = original_warning
+        dialog.stop()
         widget.shutdown()
         widget.close()
 
@@ -209,6 +220,7 @@ def _check_balance_controller_enqueue_error_refreshes(temp_root: str) -> tuple[b
 
     from PySide6.QtWidgets import QApplication
 
+    from rem_card.services.concurrency import DataConflictError
     from rem_card.ui.shared.components import balance_controller as balance_module
     from rem_card.ui.shared.components.balance_controller import BalanceController
 
@@ -291,10 +303,8 @@ def _check_balance_controller_enqueue_error_refreshes(temp_root: str) -> tuple[b
             self.refresh_reads += 1
             return []
 
-    critical_messages: list[str] = []
-    original_critical = balance_module.CustomMessageBox.critical
-    balance_module.CustomMessageBox.critical = lambda parent, title, message: critical_messages.append(f"{title}: {message}")
-    try:
+    actions: list[str] = []
+    with _choose_clinical_conflict_refresh(balance_module.CustomMessageBox, actions):
         shift_date = datetime(2026, 5, 3, 8, 0)
         service = FakeFluidService()
         controller = BalanceController(service, admission_id=1, shift_date=shift_date)
@@ -310,26 +320,24 @@ def _check_balance_controller_enqueue_error_refreshes(temp_root: str) -> tuple[b
             return False, "BalanceController did not use enqueue_write"
         if not controller._write_pending:
             return False, "BalanceController did not enter pending state"
-        if controller.grid.enabled or controller.panel_2d.btn_save.enabled:
-            return False, "BalanceController did not disable write UI while pending"
+        if not controller.grid.enabled or controller.panel_2d.btn_save.enabled:
+            return False, "BalanceController must keep the grid available but disable saving the pending hour"
         if not service.on_error:
             return False, "BalanceController did not register error callback"
 
-        service.on_error(RuntimeError("forced balance write failure"))
+        service.on_error(DataConflictError("forced balance write conflict"))
         app.processEvents()
         if controller._write_pending:
             return False, "BalanceController kept pending state after write error"
-        if not controller.grid.enabled:
+        if not controller.grid.enabled or not controller.panel_2d.btn_save.enabled:
             return False, "BalanceController did not re-enable UI after write error"
         if controller._undo_stack:
             return False, f"BalanceController added undo state after failed write: {controller._undo_stack}"
         if not refresh_requests or service.refresh_reads != 0:
             return False, "BalanceController must request background refresh without reading DB on the UI thread"
-        if not critical_messages or "forced balance write failure" not in critical_messages[-1]:
-            return False, f"BalanceController did not show write error: {critical_messages}"
+        if actions != ["Обновить"]:
+            return False, f"BalanceController did not offer to refresh after conflict: {actions}"
         return True, "ok"
-    finally:
-        balance_module.CustomMessageBox.critical = original_critical
 
 
 def _check_diet_intake_enqueue_error_refreshes(temp_root: str) -> tuple[bool, str]:
@@ -337,6 +345,7 @@ def _check_diet_intake_enqueue_error_refreshes(temp_root: str) -> tuple[bool, st
 
     from PySide6.QtWidgets import QApplication
 
+    from rem_card.services.concurrency import DataConflictError
     from rem_card.ui.shared.components import diet_intake_widget as diet_module
     from rem_card.ui.shared.components.diet_intake_widget import DietIntakeWidget
 
@@ -371,12 +380,12 @@ def _check_diet_intake_enqueue_error_refreshes(temp_root: str) -> tuple[bool, st
         def current_shift_time(self, shift_date):
             return "08:00"
 
-    warnings: list[str] = []
-    original_warning = diet_module.CustomMessageBox.warning
-    diet_module.CustomMessageBox.warning = lambda parent, title, message: warnings.append(f"{title}: {message}")
+    actions: list[str] = []
+    service = FakeDietService()
+    widget = DietIntakeWidget(service=service, role="nurse")
+    dialog = _choose_clinical_conflict_refresh(diet_module.CustomMessageBox, actions)
+    dialog.start()
     try:
-        service = FakeDietService()
-        widget = DietIntakeWidget(service=service, role="nurse")
         widget.admission_id = 1
         widget.shift_date = datetime(2026, 5, 3, 8, 0)
         widget.btn_save.setEnabled(True)
@@ -393,19 +402,22 @@ def _check_diet_intake_enqueue_error_refreshes(temp_root: str) -> tuple[bool, st
         if not service.on_error:
             return False, "DietIntakeWidget did not register error callback"
 
-        service.on_error(RuntimeError("forced diet write failure"))
-        app.processEvents()
+        service.on_error(DataConflictError("forced diet write conflict"))
+        deadline = time.monotonic() + 2.0
+        while service.refresh_reads < 1 and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
         if widget._write_pending:
             return False, "DietIntakeWidget kept pending state after write error"
         if not widget.btn_save.isEnabled():
             return False, "DietIntakeWidget did not re-enable save after write error"
         if service.refresh_reads < 1:
             return False, "DietIntakeWidget did not refresh from service after write error"
-        if not warnings or "forced diet write failure" not in warnings[-1]:
-            return False, f"DietIntakeWidget did not show write error: {warnings}"
+        if actions != ["Обновить"]:
+            return False, f"DietIntakeWidget did not offer to refresh after conflict: {actions}"
         return True, "ok"
     finally:
-        diet_module.CustomMessageBox.warning = original_warning
+        dialog.stop()
         try:
             widget.close()
         except Exception:
@@ -1172,6 +1184,7 @@ def _check_doctor_create_card_enqueue_error_refreshes(temp_root: str) -> tuple[b
 
     from PySide6.QtWidgets import QApplication
 
+    from rem_card.services.concurrency import DataConflictError
     from rem_card.ui.doctor_view.card_features import card_actions as doctor_module
     from rem_card.ui.doctor_view.doctor_remcard_widget import DoctorRemCardWidget
 
@@ -1223,12 +1236,8 @@ def _check_doctor_create_card_enqueue_error_refreshes(temp_root: str) -> tuple[b
         def refresh_current_status(self):
             self.status_refreshes += 1
 
-    warnings: list[str] = []
-    original_warning = doctor_module.CustomMessageBox.warning
-    original_information = doctor_module.CustomMessageBox.information
-    doctor_module.CustomMessageBox.warning = lambda parent, title, message: warnings.append(f"{title}: {message}")
-    doctor_module.CustomMessageBox.information = lambda *args, **kwargs: None
-    try:
+    actions: list[str] = []
+    with _choose_clinical_conflict_refresh(doctor_module.CustomMessageBox, actions):
         service = FakeService()
         layout_manager = FakeLayoutManager()
         widget = SimpleNamespace(
@@ -1271,7 +1280,7 @@ def _check_doctor_create_card_enqueue_error_refreshes(temp_root: str) -> tuple[b
         if not service.on_error:
             return False, "DoctorRemCardWidget did not register create-card error callback"
 
-        service.on_error(RuntimeError("forced create-card failure"))
+        service.on_error(DataConflictError("forced create-card conflict"))
         app.processEvents()
         if widget._create_card_write_pending:
             return False, "DoctorRemCardWidget kept create-card pending state after error"
@@ -1279,12 +1288,9 @@ def _check_doctor_create_card_enqueue_error_refreshes(temp_root: str) -> tuple[b
             return False, "DoctorRemCardWidget did not re-enable create-card button after error"
         if widget.refresh_calls != 1:
             return False, "DoctorRemCardWidget did not refresh after create-card error"
-        if not warnings or "forced create-card failure" not in warnings[-1]:
-            return False, f"DoctorRemCardWidget did not show create-card error: {warnings}"
+        if actions != ["Обновить"]:
+            return False, f"DoctorRemCardWidget did not offer to refresh after conflict: {actions}"
         return True, "ok"
-    finally:
-        doctor_module.CustomMessageBox.warning = original_warning
-        doctor_module.CustomMessageBox.information = original_information
 
 
 def _check_doctor_archive_outcome_blocks_new_card_before_snapshot(temp_root: str) -> tuple[bool, str]:
@@ -1339,6 +1345,7 @@ def _check_patient_status_error_refreshes_checked_state(temp_root: str) -> tuple
     from PySide6.QtWidgets import QApplication
 
     from rem_card.data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
+    from rem_card.services.concurrency import DataConflictError
     from rem_card.ui.rem_card_sectors import sector_events as events_module
     from rem_card.ui.rem_card_sectors.sector_events import SectorEvents
 
@@ -1387,11 +1394,11 @@ def _check_patient_status_error_refreshes_checked_state(temp_root: str) -> tuple
             self.enqueue_called = True
             self.on_error = on_error
 
-    warnings: list[str] = []
-    original_warning = events_module.CustomMessageBox.warning
-    events_module.CustomMessageBox.warning = lambda parent, title, message: warnings.append(f"{title}: {message}")
+    actions: list[str] = []
     widget = SectorEvents()
     service = FakeStatusService()
+    dialog = _choose_clinical_conflict_refresh(events_module.CustomMessageBox, actions)
+    dialog.start()
     try:
         widget.set_patient(1, service)
         _wait_for_movement_snapshot(widget, app)
@@ -1408,7 +1415,7 @@ def _check_patient_status_error_refreshes_checked_state(temp_root: str) -> tuple
         if widget.content_area.isEnabled():
             return False, "SectorEvents did not enter pending disabled state"
 
-        service.on_error(RuntimeError("forced status failure"))
+        service.on_error(DataConflictError("forced status conflict"))
         _wait_for_movement_snapshot(widget, app)
         if not widget.content_area.isEnabled():
             return False, "SectorEvents did not re-enable after status write error"
@@ -1416,11 +1423,11 @@ def _check_patient_status_error_refreshes_checked_state(temp_root: str) -> tuple
             return False, "SectorEvents did not refresh/rollback checked state after error"
         if service.reads < 2:
             return False, "SectorEvents did not refresh from DB/service after status write error"
-        if not warnings or "forced status failure" not in warnings[-1]:
-            return False, f"SectorEvents did not show status write error: {warnings}"
+        if actions != ["Обновить"]:
+            return False, f"SectorEvents did not offer to refresh after conflict: {actions}"
         return True, "ok"
     finally:
-        events_module.CustomMessageBox.warning = original_warning
+        dialog.stop()
         widget.close()
 
 
@@ -1727,7 +1734,7 @@ def _check_nurse_pending_mark_cycle(
     if not hasattr(pending_admin, "_pending_mark"):
         return False, "nurse mark did not enter pending state"
 
-    nurse_widget._apply_committed_nurse_mark(nurse_index, nurse_admin, executed_mark)
+    nurse_widget._apply_committed_nurse_mark(nurse_admin, executed_mark)
     committed_admin = nurse_model.data(nurse_index, qt.UserRole)
     if getattr(committed_admin, "comment", "") != executed_mark:
         return False, "nurse mark did not become final after success"
@@ -1769,7 +1776,7 @@ def _check_orders_pending_states_before_commit(temp_root: str) -> tuple[bool, st
             if on_success:
                 on_success(result)
 
-        def set_doctor_order_mark(self, admin_id: int, mark: str, *, expected_version=None):
+        def set_doctor_order_mark(self, admin_id: int, mark: str, *, expected_version=None, marked_at=None):
             self.mark_calls.append(("set", int(admin_id), mark))
 
         def cancel_doctor_order_mark(self, admin_id: int, *, expected_version=None):

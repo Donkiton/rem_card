@@ -2214,8 +2214,13 @@ class DatabaseManager:
             "local_reads_preferred_after_ts": float(self._prefer_central_reads_until),
         }
 
+    def prefer_fresh_clinical_reads(self) -> None:
+        # A conflicting writer may be another workstation. Leave enough time
+        # for the caller's asynchronous refresh to start against the centre.
+        self._prefer_central_reads_until = max(self._prefer_central_reads_until, time.time() + 15.0)
+
     def _after_write_committed(self):
-        self._prefer_central_reads_until = time.time() + LOCAL_READ_AFTER_WRITE_GRACE_SEC
+        self._prefer_central_reads_until = max(self._prefer_central_reads_until, time.time() + LOCAL_READ_AFTER_WRITE_GRACE_SEC)
         self._capture_local_replica_required_cursor()
         if time.time() >= self._changelog_live_trim_grace_until:
             self._maybe_trim_change_log_live()
@@ -2379,6 +2384,11 @@ class DatabaseManager:
     def _in_current_thread_remcard_transaction(self) -> bool:
         return self._current_thread_remcard_tx_depth() > 0
 
+    def has_active_clinical_transaction(self) -> bool:
+        return self._in_current_thread_remcard_transaction() and bool(
+            self._current_thread_write_metadata().get("clinical_transaction")
+        )
+
     @contextmanager
     def _mark_current_thread_remcard_transaction(self):
         depth = self._current_thread_remcard_tx_depth()
@@ -2487,7 +2497,7 @@ class DatabaseManager:
         return root_id if counter == 1 else f"{root_id}:{counter}"
 
     def _should_use_network_write_worker(self, metadata: dict[str, Any]) -> bool:
-        if not NETWORK_WRITE_WORKER_ENABLED:
+        if not NETWORK_WRITE_WORKER_ENABLED or metadata.get("clinical_transaction"):
             return False
         if not bool(metadata.get("isolated_worker")):
             return False
@@ -3591,6 +3601,33 @@ class DatabaseManager:
             os.remove(meta_path)
 
     @contextmanager
+    def _clinical_nested_transaction(self, cursor):
+        name = f"clinical_child_{self._current_thread_remcard_tx_depth()}"
+        cursor.execute(f"SAVEPOINT {name}")
+        try:
+            yield cursor
+            cursor.execute(f"RELEASE {name}")
+        except BaseException:
+            try:
+                cursor.execute(f"ROLLBACK TO {name}")
+                cursor.execute(f"RELEASE {name}")
+            except sqlite3.Error as exc:
+                self._thread_state.clinical_savepoint_failed = True
+                raise SQLiteTransactionCleanupError("Failed to roll back nested clinical write") from exc
+            raise
+
+    def _after_clinical_commit(self, source: str) -> None:
+        # Maintenance runs after the mutation and its receipt are committed.
+        try:
+            self._request_periodic_backup(source=source)
+        except Exception:
+            logger.exception("Clinical write committed; backup scheduling failed")
+        try:
+            self._after_write_committed()
+        except Exception:
+            logger.exception("Clinical write committed; local cache or synchronization maintenance failed")
+
+    @contextmanager
     @observed_scope("central_io_wait_or_transaction")
     def remcard_transaction(self, source: str = "remcard_tx", write_options: Optional[dict[str, Any]] = None):
         statement_sink: list[tuple[str, tuple]] = []
@@ -3606,11 +3643,28 @@ class DatabaseManager:
                     conn = self._remcard_conn
                     with self.write_controller.transaction(conn, source=source, write_options=effective_write_options) as cursor:
                         with self._mark_current_thread_remcard_transaction():
-                            wrapped_cursor = RecordingCursor(cursor, statement_sink) if outer_transaction else cursor
-                            yield wrapped_cursor
+                            clinical = effective_write_options.get("clinical_transaction")
+                            if clinical and not outer_transaction:
+                                with self._clinical_nested_transaction(cursor) as nested_cursor:
+                                    yield nested_cursor
+                            elif clinical:
+                                self._thread_state.clinical_savepoint_failed = False
+                                try:
+                                    with self.write_metadata_context(effective_write_options):
+                                        yield cursor
+                                    if self._thread_state.clinical_savepoint_failed:
+                                        raise SQLiteTransactionCleanupError("A nested clinical write could not be rolled back")
+                                finally:
+                                    del self._thread_state.clinical_savepoint_failed
+                            else:
+                                wrapped_cursor = RecordingCursor(cursor, statement_sink) if outer_transaction else cursor
+                                yield wrapped_cursor
                     if conn and not self._closed and outer_transaction:
-                        self._request_periodic_backup(source=source)
-                        self._after_write_committed()
+                        if clinical:
+                            self._after_clinical_commit(source)
+                        else:
+                            self._request_periodic_backup(source=source)
+                            self._after_write_committed()
         except (sqlite3.OperationalError, sqlite3.ProgrammingError, sqlite3.DatabaseError, OSError) as exc:
             if isinstance(exc, (QueuedWriteDeadlineExceeded, SQLiteTransactionCleanupError, SQLiteBeginBusyError)) or effective_write_options.get("write_budget_ms") is not None:
                 # The owning queue controls retries and the absolute deadline.

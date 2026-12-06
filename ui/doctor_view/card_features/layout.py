@@ -412,6 +412,8 @@ class DoctorLayoutMixin:
         ow.draftStatusChanged.connect(update_save_button)
         if hasattr(ow, "draftSavePendingChanged"):
             ow.draftSavePendingChanged.connect(self.controls.set_save_pending)
+        if hasattr(ow, "draftFollowupAvailableChanged"):
+            ow.draftFollowupAvailableChanged.connect(self.controls.set_save_followup_available)
         ow.draftStatusChanged.connect(self.controls.set_rollback_active)
         ow.administrationStatusChanged.connect(self.controls.set_clean_active)
         ow.ordersPresenceChanged.connect(self.controls.set_clear_active)

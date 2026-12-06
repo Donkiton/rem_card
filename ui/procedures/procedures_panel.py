@@ -15,10 +15,14 @@ from PySide6.QtWidgets import (
 )
 
 from rem_card.data.dto.procedures_dto import ProcedureType
+from rem_card.services.clinical_write import clinical_write
 from rem_card.ui.procedures.procedure_editor_dialog import ProcedureEditorDialog
 from rem_card.ui.procedures.procedure_pdf_worker import ProcedurePdfWorker
 from rem_card.ui.procedures.procedures_list_widget import ProceduresListWidget
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import (
+    refresh_clinical_write_context, show_clinical_write_failure, submit_clinical_write,
+)
 from rem_card.ui.shared.pdf_opener import open_pdf_file
 from rem_card.ui.styles.component_styles import build_procedure_create_button_style
 
@@ -242,6 +246,12 @@ class ProceduresPanel(QWidget):
     def _cancel_procedure(self, procedure_id: int):
         if self._write_pending or not self._ensure_context():
             return
+        service, admission_id = self.remcard_service, self.admission_id
+        procedure_id = int(procedure_id)
+        revision = self.list_widget.displayed_revision(procedure_id)
+        if revision is None:
+            return
+
         answer = CustomMessageBox.question(
             self,
             "Отмена процедуры",
@@ -250,19 +260,36 @@ class ProceduresPanel(QWidget):
         if answer != CustomMessageBox.Yes:
             return
 
-        self._write_pending = True
-        self._set_status("Отмена процедуры...")
-        service = self.remcard_service
+        operation = clinical_write(service, "cancel_procedure", procedure_id, updated_by="doctor",
+                                   expected_revision=revision)
 
-        def operation():
-            return service.cancel_procedure(int(procedure_id), updated_by="doctor")
+        def is_current():
+            self._resolve_runtime_context()
+            return self.remcard_service is service and self.admission_id == admission_id
 
-        service.enqueue_write(
-            description=f"procedure_cancel_ui:{procedure_id}",
-            operation=operation,
-            on_success=lambda _result: self._finish_cancel_success(),
-            on_error=self._finish_cancel_error,
-        )
+        def on_error(error):
+            self._write_pending = False
+            if is_current():
+                self._set_status("Ошибка отмены.")
+                show_clinical_write_failure(
+                    self, error, message="Не удалось отменить процедуру.", retry=submit, discard=operation.discard,
+                    refresh=lambda: refresh_clinical_write_context(service, self.refresh, admission_id),
+                    fallback=self._finish_cancel_error,
+                )
+
+        def on_written(_result):
+            if is_current():
+                self._finish_cancel_success()
+            else:
+                self._write_pending = False
+
+        def submit():
+            if is_current() and not self._write_pending:
+                self._write_pending = True
+                self._set_status("Отмена процедуры...")
+                submit_clinical_write(service, f"procedure_cancel_ui:{procedure_id}", operation, on_written, on_error)
+
+        submit()
 
     def _finish_cancel_success(self):
         self._write_pending = False

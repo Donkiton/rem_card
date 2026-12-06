@@ -7,10 +7,11 @@ import sqlite3
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from functools import partial
+from typing import Any, Callable, Optional
 
 from rem_card.app.startup_diagnostics import measured, event, startup_span
 from rem_card.app.db_access_classifier import classify_database_access_error
@@ -486,6 +487,7 @@ def _acquire_lock_with_wait(
     source: str,
     role: Optional[str],
     baza_dir: str,
+    wait_retry: Callable[[float], None] = time.sleep,
 ) -> tuple[FileWriteLock, _LockHeartbeat]:
     lock = FileWriteLock(lock_path, stale_timeout_sec=stale_timeout_sec)
     deadline = time.monotonic() + max(1.0, wait_sec)
@@ -517,7 +519,7 @@ def _acquire_lock_with_wait(
                 role=role,
                 details={"lock_path": lock_path},
             )
-        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+        wait_retry(min(2.0, max(0.0, deadline - time.monotonic())))
     raise TimeoutError(f"Could not acquire {source} lock: {lock_path}")
 
 
@@ -782,6 +784,53 @@ def _apply_network_safe_profile_with_lock(
         return profile
     finally:
         _release_lock(db_lock, db_heartbeat)
+
+
+def _recover_sqlite_rollback_journal(*, baza_dir, db_path, role, owner_id):
+    """Let SQLite roll back a hot journal after proving the failure on the source."""
+    from rem_card.app.startup_check_worker import current_startup_check_runner
+
+    wait_retry = getattr(current_startup_check_runner(), "wait_recovery_lock", time.sleep)
+    recovery_lock = recovery_heartbeat = db_lock = db_heartbeat = None
+    try:
+        check_startup_cancelled()
+        recovery_lock, recovery_heartbeat = _acquire_lock_with_wait(
+            os.path.join(baza_dir, "locks", "recovery.lock"),
+            stale_timeout_sec=RECOVERY_LOCK_STALE_SEC,
+            wait_sec=DB_LOCK_WAIT_SEC,
+            owner_id=owner_id, source="sqlite_journal_recovery", role=role, baza_dir=baza_dir,
+            wait_retry=wait_retry,
+        )
+        check_startup_cancelled()
+        db_lock, db_heartbeat = _acquire_lock_with_wait(
+            os.path.join(os.path.dirname(db_path), "db.lock"),
+            stale_timeout_sec=120, wait_sec=DB_LOCK_WAIT_SEC,
+            owner_id=owner_id, source="sqlite_journal_db_write", role=role, baza_dir=baza_dir,
+            wait_retry=wait_retry,
+        )
+        check_startup_cancelled()
+        # A snapshot error can come from its local destination. Verify the exact
+        # SQLite result on the current central DB while holding the writer lock.
+        uri = build_sqlite_file_uri(db_path, mode="ro")
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+                conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+            return True  # another SQLite connection already recovered it
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+                return False
+        check_startup_cancelled()
+        uri = build_sqlite_file_uri(db_path, mode="rw")
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+        write_audit_event("sqlite_rollback_journal_recovered", baza_dir=baza_dir, role=role,
+                          details={"db_path": db_path})
+        return True
+    finally:
+        try:
+            _release_lock(db_lock, db_heartbeat)
+        finally:
+            _release_lock(recovery_lock, recovery_heartbeat)
 
 
 def _iter_recovery_candidates(baza_dir: str, db_path: str) -> list[str]:
@@ -1449,6 +1498,19 @@ def _run_startup_db_guard(role: Optional[str], *, generation: int) -> StartupGua
                 runner, db_path, baza_dir=baza_dir, role=role)
             if retry is not None:
                 ok, result, confirmed_corruption = retry
+        if (not ok and not confirmed_corruption and "readonly database" in result.casefold()
+                and os.path.isfile(f"{db_path}-journal")):
+            with startup_span("db_guard_sqlite_journal_recovery"):
+                recover = partial(_recover_sqlite_rollback_journal, baza_dir=baza_dir,
+                                  db_path=db_path, role=role, owner_id=owner_id)
+                run_recovery = getattr(runner, "recover_rollback_journal", None)
+                recovered_journal = run_recovery(recover) if run_recovery else recover()
+                if recovered_journal:
+                    role_admission.invalidate_role_admission()
+                    generation = role_admission.admission_generation()
+                    outcome, full_checked_monotonic, full_checked_at_epoch = _retry_full_startup_check(
+                        runner, db_path, baza_dir=baza_dir, role=role)
+                    ok, result, confirmed_corruption = outcome
         check_startup_cancelled()
         if ok:
             profile = _apply_network_safe_profile_with_lock(

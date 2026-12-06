@@ -3,7 +3,8 @@ import re
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, QTimer, Signal, Qt, Slot
@@ -28,6 +29,9 @@ from rem_card.app.runtime_outage import (
     runtime_outage_transition_allowed,
 )
 from rem_card.services.data_update_monitor import DataUpdateMonitor
+from rem_card.services.clinical_write import (
+    ClinicalJournalUnavailable, ClinicalWrite, ClinicalWriteCoordinator, is_retryable_clinical_failure,
+)
 from rem_card.services.sync_coordinator import SyncCoordinator
 from rem_card.data.dao.patient_status_dao import InitialStatusOutcome
 
@@ -113,6 +117,16 @@ class DataService(QObject):
         self._active_write_submissions = 0
         self._write_admission_open = True
         self._runtime_session_id = uuid.uuid4().hex
+        self._clinical_writes = None
+        self._clinical_journal_error = None
+        self._clinical_intake = None
+        self._clinical_submission_lock = threading.Lock()
+        self._clinical_intake_pending = 0
+        self._clinical_intake_notices = 0
+        self._clinical_intake_failures = 0
+        self._clinical_recovery_cancel = threading.Event()
+        self._clinical_recovery_lock = threading.Lock()
+        self._clinical_recovery_waiters = []
         self._monitor.changes_detected.connect(self._emit_coordinated_changes, Qt.QueuedConnection)
         self._monitor.monitor_error.connect(self._handle_monitor_error, Qt.QueuedConnection)
         self._success_callback_requested.connect(self._dispatch_success_callback, Qt.QueuedConnection)
@@ -130,6 +144,79 @@ class DataService(QObject):
 
     def set_runtime_role(self, role: str | None):
         self._runtime_role = str(role or "").strip().lower() or None
+
+    def configure_clinical_writes(self, facade, role: str, *, journal_path=None) -> None:
+        if role not in {"doctor", "nurse"} or not self._uses_direct_central_runtime():
+            return
+        from pathlib import Path
+
+        from rem_card.app.clinical_write_journal import ClinicalWriteJournal, database_generation
+        from rem_card.app.runtime_paths import get_local_cache_dir
+
+        try:
+            path = journal_path or Path(get_local_cache_dir()).parent / "clinical-writes" / "pending.db"
+            generation = database_generation(self.db.db_path)
+            journal = ClinicalWriteJournal(path, self.db.db_path, role)
+            self._clinical_writes = ClinicalWriteCoordinator(self.db, facade, journal, generation, role, self._terminal_write_state)
+            if self._clinical_intake is None:
+                self._clinical_intake = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RemCardClinicalIntake")
+            self._clinical_journal_error = None
+        except Exception as exc:
+            self._clinical_journal_error = ClinicalJournalUnavailable("Локальный журнал записей RemCard недоступен.")
+            logger.warning("Clinical write journal initialization failed (%s)", type(exc).__name__)
+
+    def recover_clinical_writes(self, on_success=None, on_error=None) -> bool:
+        coordinator = self._clinical_writes
+        if coordinator is None:
+            if self._clinical_journal_error is not None and on_error:
+                self._error_callback_requested.emit(on_error, self._clinical_journal_error)
+            return False
+        cancel = self._clinical_recovery_cancel
+        with self._clinical_recovery_lock:
+            if self._shutting_down or cancel.is_set():
+                return False
+            self._clinical_recovery_waiters.append((on_success, on_error))
+            if len(self._clinical_recovery_waiters) > 1:
+                return True
+
+        def verify_interrupted_writes():
+            result = None
+            error = None
+            try:
+                result = coordinator.recover(is_cancelled=cancel.is_set)
+            except Exception as exc:
+                error = exc
+            finally:
+                with self._clinical_recovery_lock:
+                    waiters, self._clinical_recovery_waiters = self._clinical_recovery_waiters, []
+            for success, failure in waiters:
+                if cancel.is_set():
+                    return
+                if error is None and success is not None:
+                    self._success_callback_requested.emit(success, result)
+                elif error is not None and failure is not None:
+                    self._error_callback_requested.emit(failure, error)
+
+        threading.Thread(target=verify_interrupted_writes, daemon=True, name="RemCardClinicalRecovery").start()
+        return True
+
+    def retry_recovered_clinical_write(self, operation_id, on_success=None, on_error=None) -> bool:
+        coordinator = self._clinical_writes
+        if coordinator is None:
+            return False
+        try:
+            action = coordinator.recovered_action(operation_id)
+            if action is None:
+                raise ClinicalJournalUnavailable("Эту запись сейчас нельзя повторить.")
+        except Exception as exc:
+            if on_error:
+                self._error_callback_requested.emit(on_error, exc)
+            return False
+        return self.enqueue_write(f"clinical_retry:{action.method}", action, on_success, on_error)
+
+    def discard_recovered_clinical_write(self, operation_id: str) -> bool:
+        coordinator = self._clinical_writes
+        return coordinator is not None and coordinator.journal.remove(operation_id, only_resolved=True)
 
     def set_runtime_session(self, session_id: str, role: str | None = None) -> None:
         """Attach shell identity to future write diagnostics."""
@@ -282,6 +369,25 @@ class DataService(QObject):
                     return False
                 self._write_outcome_condition.wait(remaining)
             return True
+
+    def clinical_intake_exit_state(self) -> tuple[bool, bool, int]:
+        with self._write_outcome_condition:
+            return bool(self._clinical_intake_pending), bool(self._clinical_intake_notices), self._clinical_intake_failures
+
+    def _notify_clinical_intake_error(self, callback, exc) -> None:
+        with self._write_outcome_condition:
+            self._clinical_intake_notices += 1
+            self._clinical_intake_failures += 1
+
+        def display(error):
+            try:
+                if callback is not None:
+                    callback(error)
+            finally:
+                with self._write_outcome_condition:
+                    self._clinical_intake_notices -= 1
+
+        self._error_callback_requested.emit(display, exc)
 
     def _uses_direct_central_runtime(self) -> bool:
         runtime_context = getattr(self.db, "runtime_context", None)
@@ -515,6 +621,10 @@ class DataService(QObject):
                 self._poll_maintenance_active = max(0, self._poll_maintenance_active - 1)
 
     def run_write(self, description: str, operation: Callable):
+        nested_clinical = getattr(self.db, "has_active_clinical_transaction", None)
+        if callable(nested_clinical) and nested_clinical() is True:
+            # The journaled command already owns admission, its deadline, and the final outcome.
+            return self.db.run_write_operation(operation, source=description)
         if not DataService._begin_write_submission(self):
             raise RuntimeError("Application is shutting down; synchronous write rejected")
         accepted_write_id: str | None = None
@@ -1363,6 +1473,25 @@ class DataService(QObject):
                     return False
 
                 metadata = self._opblock_interactive_write_metadata(description, write_metadata)
+                clinical_action = None
+                coordinator = getattr(self, "_clinical_writes", None)
+                if isinstance(operation, ClinicalWrite):
+                    journal_error = getattr(self, "_clinical_journal_error", None)
+                    try:
+                        if journal_error is not None:
+                            raise journal_error
+                        if coordinator is not None:
+                            clinical_action = operation
+                            if not clinical_action.is_journaled:
+                                clinical_action.freeze_payload()
+                            metadata["operation_id"] = clinical_action.operation_id
+                            metadata.setdefault("write_budget_ms", 10000)
+                            metadata["queue_retryable"] = False
+                    except Exception as exc:
+                        settle("failed", exc)
+                        if on_error:
+                            self._error_callback_requested.emit(on_error, exc)
+                        return False
                 queue_deadline = None
                 if metadata.get("queue_deadline_sec") is not None:
                     queue_deadline = time.perf_counter() + max(0.001, min(60.0, float(metadata["queue_deadline_sec"])))
@@ -1374,9 +1503,12 @@ class DataService(QObject):
                 if operation_uuid:
                     metadata["operation_id"] = operation_uuid
 
+                prepared_clinical = None
+
                 def run_operation_with_metadata():
                     with self._write_metadata_context(metadata):
-                        return operation()
+                        execute = operation if prepared_clinical is None else prepared_clinical.result()
+                        return execute()
 
                 def handle_success(result):
                     DataService._set_write_outcome(self, accepted_write_id, "committed")
@@ -1409,8 +1541,25 @@ class DataService(QObject):
                         context=_operblock_description_context(description, metadata),
                     )
 
-                def handle_error(exc: Exception):
-                    state = DataService._terminal_write_state(exc)
+                def handle_error(exc: Exception, *, rejected_intake=False):
+                    if prepared_clinical is not None and not prepared_clinical.done():
+                        prepared_clinical.add_done_callback(lambda _future: handle_error(exc))
+                        return
+                    if prepared_clinical is not None and prepared_clinical.exception() is not None and not rejected_intake:
+                        # The intake worker reports this failure even when central writes are waiting.
+                        return
+                    local_failure = isinstance(exc, ClinicalJournalUnavailable)
+                    state = "failed" if local_failure or rejected_intake else DataService._terminal_write_state(exc)
+                    if clinical_action is not None:
+                        local_state = state
+                        if prepared_clinical is not None and not rejected_intake:
+                            local_state = coordinator.failed(clinical_action.operation_id, exc)
+                        exc.discard_clinical_write = clinical_action.discard
+                        if local_state == "failed" and is_retryable_clinical_failure(exc):
+                            exc.retry_clinical_write = lambda: self.enqueue_write(
+                                description, clinical_action, on_success, on_error,
+                                write_metadata=write_metadata, on_settled=on_settled,
+                            )
                     DataService._set_write_outcome(
                         self,
                         accepted_write_id,
@@ -1420,12 +1569,42 @@ class DataService(QObject):
                     settle(state, exc)
                     logger.error("Queued write failed for %s: %s", description, exc)
                     self._mark_operblock_write_outcome(operation_uuid, description, exc)
-                    self._handle_database_access_failure(exc, source=description, write_description=description)
+                    if not local_failure and not rejected_intake:
+                        self._handle_database_access_failure(exc, source=description, write_description=description)
                     self.write_failed.emit(f"{description}: {exc}")
-                    self._error_callback_requested.emit(on_error, exc)
+                    if rejected_intake:
+                        self._notify_clinical_intake_error(on_error, exc)
+                    else:
+                        self._error_callback_requested.emit(on_error, exc)
+
+                def intake_finished(future):
+                    try:
+                        error = future.exception()
+                        if error is not None:
+                            handle_error(error, rejected_intake=True)
+                    finally:
+                        with self._write_outcome_condition:
+                            self._clinical_intake_pending -= 1
+                        DataService._finish_write_submission(self)
 
                 try:
-                    with write_diagnostic_scope(metadata):
+                    intake_order = self._clinical_submission_lock if clinical_action is not None else nullcontext()
+                    with intake_order, write_diagnostic_scope(metadata):
+                        if clinical_action is not None:
+                            # Admission can finish while an earlier operation waits on the shared DB.
+                            # Reserve the central FIFO slot in the same order as local submissions.
+                            with self._write_outcome_condition:
+                                self._active_write_submissions += 1
+                                self._clinical_intake_pending += 1
+                            try:
+                                prepared_clinical = self._clinical_intake.submit(
+                                    coordinator.prepare, clinical_action, description,
+                                )
+                            except Exception:
+                                with self._write_outcome_condition:
+                                    self._clinical_intake_pending -= 1
+                                DataService._finish_write_submission(self)
+                                raise
                         self._queue.submit(
                             func=run_operation_with_metadata,
                             description=description,
@@ -1439,6 +1618,9 @@ class DataService(QObject):
                 except Exception as exc:
                     handle_error(exc)
                     return False
+                finally:
+                    if prepared_clinical is not None:
+                        prepared_clinical.add_done_callback(intake_finished)
                 return True
         finally:
             DataService._finish_write_submission(self)
@@ -1495,6 +1677,9 @@ class DataService(QObject):
             self._shutting_down = True
             self._write_admission_open = False
             self._write_outcome_condition.notify_all()
+        recovery_cancel = getattr(self, "_clinical_recovery_cancel", None)
+        if recovery_cancel is not None:
+            recovery_cancel.set()
         unsubscribe = self._direct_central_failure_unsubscribe
         self._direct_central_failure_unsubscribe = None
         if callable(unsubscribe):
@@ -1508,7 +1693,7 @@ class DataService(QObject):
         submissions_finished = self._wait_for_write_submissions(timeout)
         schedulers_stopped = self._stop_emergency_schedulers(timeout=timeout)
         monitor_stopped = self.stop_data_update_monitor(timeout=timeout)
-        queue_drained = self._queue.shutdown(timeout=timeout)
+        queue_drained = submissions_finished and DataService._shutdown_write_queues(self, timeout)
         if not queue_drained:
             logger.warning("Runtime outage shutdown retained pending queued writes for retry")
         unsettled = self.unsettled_writes()
@@ -1551,7 +1736,8 @@ class DataService(QObject):
             monitor_stopped = bool(self._monitor.wait(max(0, int(timeout * 1000))))
             if not monitor_stopped:
                 logger.warning("DataUpdateMonitor did not stop before DataService shutdown timeout")
-        drained = self._queue.shutdown(timeout=timeout)
+        # A submission can still be persisting its intent before it reaches the queue.
+        drained = submissions_finished and DataService._shutdown_write_queues(self, timeout)
         unsettled = self.unsettled_writes()
         # A lost commit acknowledgement is historical uncertainty, not a live
         # worker. Preserve it for diagnostics while allowing process exit.
@@ -1584,6 +1770,12 @@ class DataService(QObject):
             and submissions_finished
             and not blocking_writes
         )
+
+    def _shutdown_write_queues(self, timeout: float) -> bool:
+        intake = getattr(self, "_clinical_intake", None)
+        if intake is not None:
+            intake.shutdown(wait=False)
+        return self._queue.shutdown(timeout=timeout)
 
     def request_immediate_refresh(self, *, force_emit: bool = False, source: str = ""):
         if self._monitor and self._monitor_enabled and not self._shutting_down and not self._network_outage_detected:

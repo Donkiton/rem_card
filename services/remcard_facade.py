@@ -1509,6 +1509,7 @@ class RemCardService(QObject):
                 "outcome_time": outcome_time,
                 "oral_events": oral_events,
                 "oral_plan_schedule": oral_plan_schedule,
+                "oral_change_id": self.get_latest_change_id(admission_id=admission_id, include_global=True),
                 "oral_shift_date": shift_date,
                 "oral_start_dt": oral_start_dt,
                 "oral_end_dt": oral_end_dt,
@@ -1670,8 +1671,10 @@ class RemCardService(QObject):
         shift_date: Optional[datetime] = None,
         force: bool = False,
         expected_revision: Optional[int] = None,
+        *, expected_vital_id: int | None = None,
     ):
-        return self._vitals.add_vital(dto, shift_date, force, expected_revision=expected_revision)
+        identity = {"expected_vital_id": expected_vital_id} if expected_vital_id is not None else {}
+        return self._vitals.add_vital(dto, shift_date, force, expected_revision=expected_revision, **identity)
 
     def undo_vital_change(self, change):
         return self._vitals.undo_vital_change(change)
@@ -1684,6 +1687,7 @@ class RemCardService(QObject):
         force: bool,
         allow_inactive: bool,
         expected_revision: Optional[int] = None,
+        expected_vital_id: int | None = None,
     ):
         return self._vitals.add_vital_from_card(
             dto,
@@ -1691,6 +1695,7 @@ class RemCardService(QObject):
             force=force,
             allow_inactive=allow_inactive,
             expected_revision=expected_revision,
+            **({"expected_vital_id": expected_vital_id} if expected_vital_id is not None else {}),
         )
 
     def get_latest_vital(self, admission_id: int) -> Optional[VitalDTO]:
@@ -2004,11 +2009,12 @@ class RemCardService(QObject):
     def undo_last_oral_intake_action(self, admission_id: int, actor: str) -> int:
         return self._oral_intake.undo_last_action(admission_id, actor)
 
-    def clear_oral_intake_facts(self, admission_id: int, before: Optional[datetime] = None) -> int:
-        return self._oral_intake.clear_facts(admission_id, before=before)
+    def clear_oral_intake_facts(self, admission_id: int, before: Optional[datetime] = None, *, expected_facts=None) -> int:
+        return self._oral_intake.clear_facts(admission_id, before=before, expected_facts=expected_facts)
 
     @read_scoped_snapshot
     def build_oral_nutrition_snapshot(self, admission_id: int, shift_date: datetime) -> dict:
+        fact_revisions = self.oral_intake_dao.fact_revisions(admission_id)
         versions = self.get_diet_plan_versions(admission_id, shift_date)
         planned = self.get_planned_oral_items(admission_id, shift_date)
         events = self.get_oral_intake_events(admission_id, shift_date)
@@ -2066,6 +2072,7 @@ class RemCardService(QObject):
             "active": active,
             "planned_rows": rows,
             "events": events,
+            "fact_revisions": fact_revisions,
             "history": history,
             "change_id": self.get_latest_change_id(admission_id=admission_id, include_global=True),
         }
@@ -2152,10 +2159,10 @@ class RemCardService(QObject):
         )
 
     def commit_local_order_draft_for_refresh(self, admission_id, shift_date, **draft):
-        order_ids, change_id = self._orders.commit_local_draft(
-            admission_id, shift_date, return_change_cursor=True, **draft,
+        order_ids, change_id, projection = self._orders.commit_local_draft(
+            admission_id, shift_date, return_projection=True, **draft,
         )
-        return {"order_id_map": order_ids, "committed_change_id": change_id}
+        return {"order_id_map": order_ids, "committed_change_id": change_id, "draft_projection": projection}
 
     def commit_local_order_draft(
         self,
@@ -2168,6 +2175,7 @@ class RemCardService(QObject):
         baseline_admin_map,
         expected_revisions=None,
         expected_active_order_ids=None,
+        deleted_order_ids=None,
     ):
         order_id_map = self._orders.commit_local_draft(
             admission_id,
@@ -2178,6 +2186,7 @@ class RemCardService(QObject):
             baseline_admin_map=baseline_admin_map,
             expected_revisions=expected_revisions,
             expected_active_order_ids=expected_active_order_ids,
+            deleted_order_ids=deleted_order_ids,
         )
         snapshot = None
         snapshot_started = time.perf_counter()
@@ -2330,14 +2339,22 @@ class RemCardService(QObject):
     def apply_order_right_click(self, order: OrderDTO, admin, planned_time: datetime):
         return self._orders.apply_right_click(order, admin, planned_time)
 
-    def set_nurse_order_mark(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *, expected_version: Optional[int] = None):
-        return self._orders.set_nurse_status(admin_id, mark, performer_id=performer_id, expected_version=expected_version)
+    def set_nurse_order_mark(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *,
+                             expected_version: Optional[int] = None, marked_at: datetime | None = None):
+        return self._orders.set_nurse_status(
+            admin_id, mark, performer_id=performer_id, expected_version=expected_version,
+            **({"marked_at": marked_at} if marked_at is not None else {}),
+        )
 
     def cancel_nurse_order_mark(self, admin_id: int, *, expected_version: Optional[int] = None):
         return self._orders.cancel_nurse_action(admin_id, expected_version=expected_version)
 
-    def set_doctor_order_mark(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *, expected_version: Optional[int] = None):
-        return self._orders.set_doctor_status(admin_id, mark, performer_id=performer_id, expected_version=expected_version)
+    def set_doctor_order_mark(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *,
+                              expected_version: Optional[int] = None, marked_at: datetime | None = None):
+        return self._orders.set_doctor_status(
+            admin_id, mark, performer_id=performer_id, expected_version=expected_version,
+            **({"marked_at": marked_at} if marked_at is not None else {}),
+        )
 
     def cancel_doctor_order_mark(self, admin_id: int, *, expected_version: Optional[int] = None):
         return self._orders.cancel_doctor_action(admin_id, expected_version=expected_version)
@@ -2939,6 +2956,17 @@ class RemCardService(QObject):
         )
 
     # --- Write Orchestration ---
+    def prepare_clinical_conflict_refresh(self, admission_id: int | None = None) -> None:
+        self.orders_dao.db.prefer_fresh_clinical_reads()
+        self._vitals.invalidate_cache()
+        coordinator = self.read_coordinator
+        if coordinator is not None and admission_id is not None:
+            coordinator.invalidate_patient_vitals_for_admission(admission_id, reason="clinical_conflict")
+            coordinator.invalidate_patient_card_for_admission(admission_id, reason="clinical_conflict")
+            coordinator.invalidate_orders_for_admission(admission_id, reason="clinical_conflict")
+        if self.data_service:
+            self.data_service.request_immediate_refresh(force_emit=True, source="clinical_conflict")
+
     def run_write(self, description: str, operation: Callable):
         """
         Р•РґРёРЅР°СЏ СЃРёРЅС…СЂРѕРЅРЅР°СЏ С‚РѕС‡РєР° Р·Р°РїРёСЃРё.
@@ -3081,6 +3109,7 @@ class RemCardService(QObject):
         *,
         created_by_role: str = "doctor",
         created_by_user: Optional[str] = None,
+        expected_revisions: dict[int, int] | None = None,
     ):
         target_start, target_end = self.get_day_period(target_shift_date)
         source_start, _ = self.get_day_period(source_shift_date)
@@ -3094,6 +3123,7 @@ class RemCardService(QObject):
             source_orders=source_orders,
             created_by_role=created_by_role,
             created_by_user=created_by_user,
+            **({"expected_revisions": expected_revisions} if expected_revisions is not None else {}),
         )
 
     def list_lab_analysis_templates(self):
@@ -3123,8 +3153,12 @@ class RemCardService(QObject):
     def update_lab_order_details(self, order_id: int, **kwargs):
         return self._lab_orders.update_lab_order_details(int(order_id), **kwargs)
 
-    def delete_lab_orders(self, admission_id: int, *, order_ids: Sequence[int]):
-        return self._lab_orders.delete_lab_orders(int(admission_id), order_ids=order_ids)
+    def delete_lab_orders(self, admission_id: int, *, order_ids: Sequence[int],
+                          expected_revisions: dict[int, int] | None = None):
+        return self._lab_orders.delete_lab_orders(
+            int(admission_id), order_ids=order_ids,
+            **({"expected_revisions": expected_revisions} if expected_revisions is not None else {}),
+        )
 
     def mark_lab_order_completed(self, order_id: int, **kwargs):
         return self._lab_orders.mark_completed(int(order_id), **kwargs)
@@ -3188,8 +3222,12 @@ class RemCardService(QObject):
     def mark_transfusion_protocols_printed(self, procedure_ids):
         return self._procedures.mark_protocols_printed([int(value) for value in procedure_ids if value])
 
-    def cancel_procedure(self, procedure_id: int, *, updated_by: str = "doctor"):
-        return self._procedures.cancel_procedure(procedure_id, updated_by=updated_by)
+    def cancel_procedure(self, procedure_id: int, *, updated_by: str = "doctor",
+                         expected_revision: int | None = None):
+        return self._procedures.cancel_procedure(
+            procedure_id, updated_by=updated_by,
+            **({"expected_revision": expected_revision} if expected_revision is not None else {}),
+        )
 
     def render_procedure_document(self, procedure_id: int, document_kind: str) -> str:
         return self._procedures_print.render_document(procedure_id, document_kind)

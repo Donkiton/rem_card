@@ -1,4 +1,4 @@
-"""Process exit guard that remains active when the Qt event loop is blocked."""
+"""Publish the shutdown deadline and record a slow exit without terminating it."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 
 _DIAGNOSTIC_WAIT_SEC = 0.1
+_PUBLISH_RETRY_SEC = 0.2
 
 
 @dataclass(slots=True)
@@ -23,16 +23,17 @@ class _ArmSession:
     started_monotonic: float
     deadline_monotonic: float
     wake: threading.Event = field(default_factory=threading.Event)
+    marker_pending: bool = False
 
 
 class ExitWatchdog:
-    """Force process termination if an armed shutdown does not finish in time."""
+    """Keep a diagnostic deadline independent of the Qt event loop."""
 
     def __init__(
         self,
         timeout_sec: float = 30.0,
         diagnostic_dir: str | os.PathLike[str] | None = None,
-        terminate: Callable[[int], Any] | None = None,
+        instance=None,
     ) -> None:
         timeout = float(timeout_sec)
         if not math.isfinite(timeout) or timeout < 0.0:
@@ -40,21 +41,24 @@ class ExitWatchdog:
 
         self.timeout_sec = timeout
         self.diagnostic_dir = Path(diagnostic_dir) if diagnostic_dir is not None else None
-        self._terminate = terminate if terminate is not None else os._exit
+        self._instance = instance
         self._lock = threading.Lock()
         self._session: _ArmSession | None = None
         self._generation = 0
-        self._termination_started = False
 
     @property
     def armed(self) -> bool:
         with self._lock:
-            return self._session is not None and not self._termination_started
+            return self._session is not None
+
+    @property
+    def handoff_breakaway(self) -> bool:
+        return bool(getattr(self._instance, "job", None))
 
     def arm(self, stage: str = "shutdown") -> None:
         """Start one deadline; repeated calls leave the original deadline intact."""
         with self._lock:
-            if self._session is not None or self._termination_started:
+            if self._session is not None:
                 return
             now = time.monotonic()
             self._generation += 1
@@ -65,6 +69,8 @@ class ExitWatchdog:
                 deadline_monotonic=now + self.timeout_sec,
             )
             self._session = session
+            if self._instance is not None:
+                session.marker_pending = self._instance.publish(now) is False
 
         thread = threading.Thread(
             target=self._watch,
@@ -78,12 +84,13 @@ class ExitWatchdog:
             with self._lock:
                 if self._session is session:
                     self._session = None
-            session.wake.set()
+                    if self._instance is not None:
+                        self._instance.cancel()
             raise
 
     def set_stage(self, stage: str) -> None:
         with self._lock:
-            if self._session is not None and not self._termination_started:
+            if self._session is not None:
                 self._session.stage = str(stage)
 
     def disarm(self) -> None:
@@ -91,48 +98,40 @@ class ExitWatchdog:
         with self._lock:
             session = self._session
             self._session = None
+            if session is not None and self._instance is not None:
+                self._instance.cancel()
         if session is not None:
             session.wake.set()
 
-    def force(self) -> None:
-        """Trigger termination immediately, even if the guard was not armed."""
-        with self._lock:
-            if self._termination_started:
-                return
-            session = self._session
-            if session is None:
-                now = time.monotonic()
-                self._generation += 1
-                session = _ArmSession(
-                    generation=self._generation,
-                    stage="forced",
-                    started_monotonic=now,
-                    deadline_monotonic=now,
-                )
-                self._session = session
-        self._finish(session, reason="forced")
-
     def _watch(self, session: _ArmSession) -> None:
+        reported_delay = False
         while True:
             remaining = session.deadline_monotonic - time.monotonic()
-            if remaining <= 0.0:
-                break
-            if session.wake.wait(remaining):
+            if not reported_delay and remaining <= 0:
+                self._record_delay(session)
+                reported_delay = True
+            if not session.marker_pending and reported_delay:
                 return
-        self._finish(session, reason="timeout")
+            delay = _PUBLISH_RETRY_SEC if session.marker_pending else remaining
+            if not reported_delay:
+                delay = min(delay, max(0.0, remaining))
+            if session.wake.wait(delay):
+                return
+            if session.marker_pending:
+                with self._lock:
+                    if self._session is not session:
+                        return
+                    session.marker_pending = self._instance.publish(session.started_monotonic) is False
 
-    def _finish(self, session: _ArmSession, *, reason: str) -> None:
+    def _record_delay(self, session: _ArmSession) -> None:
         with self._lock:
-            if self._session is not session or self._termination_started:
+            if self._session is not session:
                 return
-            self._termination_started = True
-            self._session = None
             stage = session.stage
-        session.wake.set()
 
         triggered = time.monotonic()
         payload = {
-            "reason": reason,
+            "reason": "slow_shutdown",
             "pid": os.getpid(),
             "stage": stage,
             "timing": {
@@ -145,7 +144,6 @@ class ExitWatchdog:
             },
         }
         self._save_diagnostic_bounded(payload)
-        self._terminate(2)
 
     def _save_diagnostic_bounded(self, payload: dict[str, Any]) -> None:
         if self.diagnostic_dir is None:

@@ -22,6 +22,7 @@ from rem_card.ui.shared.orders_balance_adapter import (
     apply_orders_widget_mark_overrides,
     project_balance_orders,
     oral_totals_from_runtime,
+    read_local_oral_balance_state,
 )
 from rem_card.ui.shared.balance_snapshot_sync import BalanceSnapshotSync, show_balance_sync_status
 from rem_card.ui.shared.recovery_elapsed_time import (
@@ -1941,18 +1942,7 @@ class NurseMainWidget(QWidget):
             return None
         if getattr(widget, "shift_date", None) != self._current_date:
             return None
-        snapshot = getattr(widget, "_snapshot", None)
-        if isinstance(snapshot, dict) and "events" in snapshot and "planned_rows" in snapshot:
-            return (
-                list(snapshot.get("events") or []),
-                list(snapshot.get("planned_rows") or []),
-            )
-        if not hasattr(widget, "_events") and not hasattr(widget, "_plan"):
-            return None
-        return (
-            list(getattr(widget, "_events", []) or []),
-            getattr(widget, "_plan", None),
-        )
+        return read_local_oral_balance_state(widget, getattr(self, "_balance_runtime_cache", None))
 
     @after_window_transition
     def _schedule_card_ui_prewarm(self):

@@ -35,6 +35,7 @@ class OrdersWidget(
     balanceSnapshotRequired = Signal()
     committedOrdersBalanceReady = Signal(object)
     localDraftResolutionFinished = Signal(bool)
+    draftFollowupAvailableChanged = Signal(bool)
     _LOCAL_SILENT_FORCE_PREFIXES = (
         "orders_add_input:",
         "orders_add_cvp:",
@@ -144,6 +145,10 @@ class OrdersWidget(
         self._local_draft_dirty_admin_keys = set()
         self._local_deleted_orders = {}
         self._local_draft_save_pending = False
+        self._submitted_local_draft = None
+        self._submitted_local_draft_operation = None
+        self._queued_local_draft = None
+        self._queued_local_draft_write = None
         self._post_finalize_projection_pending = False
         self._unknown_draft_save_contexts = set()
         self._legacy_central_draft_detected = False

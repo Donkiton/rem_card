@@ -2192,6 +2192,11 @@ class MainWindow(QMainWindow):
             self._runtime_outage_close_requested = True
             event.ignore()
             return
+        from rem_card.ui.shared.clinical_write_dialog import defer_clinical_intake_exit
+
+        if defer_clinical_intake_exit(self, self.iter_runtime_containers(), self.close, lambda: None):
+            event.ignore()
+            return
         if not self._prepare_orders_draft_for_close(event):
             return
         self._is_closing = True

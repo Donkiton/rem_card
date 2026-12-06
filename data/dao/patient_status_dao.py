@@ -7,7 +7,7 @@ from ..dto.remcard_dto import PatientStatus, PatientStatusEventDTO
 from rem_card.app.db_availability import DatabaseUnavailableError
 from rem_card.app.logger import logger
 from rem_card.app.sqlite_shared import SQLiteBeginBusyError, SQLiteTransactionCleanupError
-from rem_card.services.concurrency import DataConflictError, DATA_CONFLICT_MESSAGE, assert_revision_matches
+from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError, DATA_CONFLICT_MESSAGE, assert_revision_matches
 from .sync_cursor import is_cursor_newer, make_sync_cursor, normalize_sync_cursor
 
 CVC_OUTCOME_STATUS_BY_PATIENT_STATUS = {
@@ -23,6 +23,34 @@ _INITIAL_STATUS_COVERAGE_SQL = """
       AND (end_time IS NULL OR DATETIME(end_time) >= DATETIME(?))
     LIMIT 1
 """
+
+
+def assert_status_event_matches(row, event_id, revision):
+    if event_id is not None:
+        actual_id = EXPECTED_ABSENT if row is None else int(row["id"])
+        if actual_id != int(event_id):
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
+    if row is not None:
+        assert_revision_matches(row["revision"], revision)
+
+
+def assert_closed_movement_precedes(cursor, admission_id: int, starts_at: datetime):
+    """Keep replayed primary movement from crossing a newer closed interval."""
+    cursor.execute(
+        """
+        SELECT end_time
+        FROM patient_status_events
+        WHERE admission_id = ?
+          AND status != ?
+          AND COALESCE(reason_type, '') != ?
+          AND DATETIME(end_time) >= DATETIME(?)
+        """,
+        (admission_id, PatientStatus.CPR.value, CPR_REASON_TYPE, starts_at.isoformat()),
+    )
+    for row in cursor.fetchall():
+        # SQLite's DATETIME is a prefilter at second precision.
+        if datetime.fromisoformat(row["end_time"]) > starts_at:
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
 
 
 class InitialStatusOutcome(str, Enum):
@@ -42,6 +70,10 @@ class InitialStatusOutcome(str, Enum):
 class PatientStatusDAO:
     def __init__(self, db_manager):
         self.db = db_manager
+
+    def _propagate_clinical_failure(self) -> bool:
+        metadata = getattr(self.db, "_current_thread_write_metadata", None)
+        return callable(metadata) and bool(metadata().get("clinical_transaction"))
 
     def get_event_by_id(self, event_id: int) -> Optional[PatientStatusEventDTO]:
         row = self.db.fetch_one_remcard(
@@ -788,13 +820,17 @@ class PatientStatusDAO:
                       reason_type: Optional[str] = None, reason_text: Optional[str] = None, 
                       user_id: Optional[str] = None,
                       expected_active_event_id: Optional[int] = None,
-                      expected_active_revision: Optional[int] = None) -> bool:
+                      expected_active_revision: Optional[int] = None,
+                      *,
+                      event_time: Optional[datetime] = None) -> bool:
         """
         Атомарно меняет статус пациента: закрывает текущий и открывает новый.
         Реализует концепцию полуоткрытых интервалов [start, end).
         """
-        # Если пришел только reason_text (после упрощения UI), используем его
-        now_str = datetime.now().isoformat()
+        written_at = datetime.now()
+        occurred_at = event_time if event_time is not None else written_at
+        occurred_text = occurred_at.isoformat()
+        now_str = written_at.isoformat()
         
         try:
             with self.db.remcard_transaction() as cursor:
@@ -810,20 +846,19 @@ class PatientStatusDAO:
                     (admission_id,)
                 )
                 current_active = cursor.fetchone()
+                assert_status_event_matches(current_active, expected_active_event_id, expected_active_revision)
+                if current_active and current_active["status"] == new_status.value:
+                    logger.debug(f"[StatusDAO] Status for admission {admission_id} is already {new_status.value}. No change needed.")
+                    return True
+                if event_time is not None:
+                    assert_closed_movement_precedes(cursor, admission_id, occurred_at)
                 
                 if current_active:
-                    if expected_active_event_id is not None and int(current_active["id"]) != int(expected_active_event_id):
-                        raise DataConflictError(DATA_CONFLICT_MESSAGE)
-                    assert_revision_matches(current_active["revision"], expected_active_revision)
                     old_status = current_active['status']
-                    if old_status == new_status.value:
-                        logger.debug(f"[StatusDAO] Status for admission {admission_id} is already {old_status}. No change needed.")
-                        return True # Статус уже такой, ничего не меняем
                     active_start = self._parse_sqlite_dt(str(current_active["start_time"] or ""))
-                    if active_start is not None and active_start > datetime.now():
+                    if active_start is not None and active_start > occurred_at:
                         raise DataConflictError(
-                            "Движение уже обновлено оперблоком и начнётся "
-                            f"{active_start.strftime('%d.%m.%Y в %H:%M')}. Обновите вкладку движения."
+                            "Время действия предшествует началу текущего статуса. Обновите вкладку движения."
                         )
                     
                     # Закрываем старое событие
@@ -836,14 +871,12 @@ class PatientStatusDAO:
                             revision = COALESCE(revision, 0) + 1
                         WHERE id = ?
                         """,
-                        (now_str, now_str, user_id, current_active['id'])
+                        (occurred_text, now_str, user_id, current_active['id'])
                     )
                     if cursor.rowcount != 1:
                         raise DataConflictError(DATA_CONFLICT_MESSAGE)
                     logger.info(f"[StatusDAO] Admission {admission_id}: status changed {old_status} -> {new_status.value} by {user_id}")
                 else:
-                    if expected_active_event_id is not None:
-                        raise DataConflictError(DATA_CONFLICT_MESSAGE)
                     logger.warning(f"[StatusDAO] Admission {admission_id} had no active status! Creating new {new_status.value}")
 
                 # 3. Создаем новое событие
@@ -853,7 +886,7 @@ class PatientStatusDAO:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     admission_id, new_status.value, reason_type, reason_text, 
-                    now_str, user_id, now_str, now_str
+                    occurred_text, user_id, now_str, now_str
                 ))
                 if new_status != PatientStatus.OR:
                     handoff_table = cursor.execute(
@@ -879,6 +912,8 @@ class PatientStatusDAO:
         except DataConflictError:
             raise
         except Exception as e:
+            if self._propagate_clinical_failure():
+                raise
             logger.error(f"[StatusDAO] Error changing status for admission {admission_id}: {e}", exc_info=True)
             return False
 
@@ -1020,9 +1055,8 @@ class PatientStatusDAO:
         expected_active_event_id: Optional[int],
         expected_active_revision: Optional[int],
     ) -> bool:
+        assert_status_event_matches(current_active, expected_active_event_id, expected_active_revision)
         if not current_active:
-            if expected_active_event_id is not None:
-                raise DataConflictError(DATA_CONFLICT_MESSAGE)
             logger.warning(
                 "[StatusDAO] Admission %s had no active status. Creating final %s at %s",
                 admission_id,
@@ -1031,12 +1065,6 @@ class PatientStatusDAO:
             )
             return True
 
-        if (
-            expected_active_event_id is not None
-            and int(current_active["id"]) != int(expected_active_event_id)
-        ):
-            raise DataConflictError(DATA_CONFLICT_MESSAGE)
-        assert_revision_matches(current_active["revision"], expected_active_revision)
         old_status = current_active["status"]
         if old_status == new_status.value:
             logger.debug(
@@ -1059,6 +1087,8 @@ class PatientStatusDAO:
             latest_activity
             and outcome["event_dt"] < latest_activity.replace(second=0, microsecond=0)
         ):
+            if self._propagate_clinical_failure():
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
             logger.warning(
                 "[StatusDAO] Outcome time %s is earlier than latest patient activity %s for admission %s",
                 outcome["event_dt"],
@@ -1249,6 +1279,7 @@ class PatientStatusDAO:
                 user_id,
                 expected_active_event_id=expected_active_event_id,
                 expected_active_revision=expected_active_revision,
+                event_time=event_time,
             )
 
         outcome = self._prepare_final_outcome(new_status, event_time, admission_details)
@@ -1278,6 +1309,8 @@ class PatientStatusDAO:
                     expected_active_revision=expected_active_revision,
                 ):
                     return False
+                if self._propagate_clinical_failure():
+                    assert_closed_movement_precedes(cursor, admission_id, outcome["event_dt"])
                 if self._outcome_conflicts_with_cpr(
                     cursor,
                     admission_id,
@@ -1314,7 +1347,7 @@ class PatientStatusDAO:
         except DataConflictError:
             raise
         except Exception as e:
-            if new_status == PatientStatus.TRANSFERRED and isinstance(
+            if self._propagate_clinical_failure() or new_status == PatientStatus.TRANSFERRED and isinstance(
                 e, (DatabaseUnavailableError, SQLiteBeginBusyError, SQLiteTransactionCleanupError, OSError)
             ):
                 raise
@@ -1544,15 +1577,11 @@ class PatientStatusDAO:
                     (admission_id,),
                 )
                 current_active = cursor.fetchone()
+                assert_status_event_matches(current_active, expected_active_event_id, expected_active_revision)
                 if current_active:
-                    if expected_active_event_id is not None and int(current_active["id"]) != int(expected_active_event_id):
-                        raise DataConflictError(DATA_CONFLICT_MESSAGE)
-                    assert_revision_matches(current_active["revision"], expected_active_revision)
                     if str(current_active["status"] or "") in (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value):
                         logger.warning("[StatusDAO] CPR recovery rejected: current status is final")
                         return False
-                elif expected_active_event_id is not None:
-                    raise DataConflictError(DATA_CONFLICT_MESSAGE)
 
                 if self._cpr_interval_conflicts(cursor, admission_id, clinical_dt, recovery_dt):
                     logger.warning(
@@ -1611,6 +1640,8 @@ class PatientStatusDAO:
         except DataConflictError:
             raise
         except Exception as e:
+            if self._propagate_clinical_failure():
+                raise
             logger.error("[StatusDAO] Error recording CPR recovery for admission %s: %s", admission_id, e, exc_info=True)
             return False
 
@@ -1712,6 +1743,9 @@ class PatientStatusDAO:
         admission_id: int,
         expected_active_event_id: Optional[int] = None,
         expected_active_revision: Optional[int] = None,
+        *,
+        expected_latest_event_id: Optional[int] = None,
+        expected_latest_revision: Optional[int] = None,
     ) -> bool:
         """
         Откатывает последнее изменение статуса:
@@ -1726,16 +1760,11 @@ class PatientStatusDAO:
                     (admission_id,)
                 )
                 current = cursor.fetchone()
-                if not current:
-                    return False
-                if expected_active_event_id is not None and int(current["id"]) != int(expected_active_event_id):
-                    raise DataConflictError(DATA_CONFLICT_MESSAGE)
-                assert_revision_matches(current["revision"], expected_active_revision)
-                current_status = current["status"]
+                assert_status_event_matches(current, expected_active_event_id, expected_active_revision)
 
                 cursor.execute(
                     """
-                    SELECT id, status, reason_type
+                    SELECT id, status, reason_type, COALESCE(revision, 0) AS revision
                     FROM patient_status_events
                     WHERE admission_id = ?
                     ORDER BY DATETIME(start_time) DESC, id DESC
@@ -1744,11 +1773,17 @@ class PatientStatusDAO:
                     (admission_id,),
                 )
                 latest = cursor.fetchone()
+                assert_status_event_matches(latest, expected_latest_event_id, expected_latest_revision)
+                if not current:
+                    return False
+                current_status = current["status"]
                 if latest and self._is_cpr_event_row(latest):
                     cursor.execute("DELETE FROM patient_status_events WHERE id = ?", (latest["id"],))
                     self._clear_cpr_recovery_admission(cursor, admission_id, now_str)
                     logger.info("[StatusDAO] Admission %s: rolled back CPR recovery event %s", admission_id, latest["id"])
                     return True
+                if expected_latest_event_id is not None and latest["id"] != current["id"]:
+                    raise DataConflictError(DATA_CONFLICT_MESSAGE)
 
                 # 2. Проверяем, сколько всего событий. Нельзя удалять единственное (начальное).
                 cursor.execute(
@@ -1898,6 +1933,8 @@ class PatientStatusDAO:
         except DataConflictError:
             raise
         except Exception as e:
+            if self._propagate_clinical_failure():
+                raise
             logger.error(f"[StatusDAO] Error rolling back status for admission {admission_id}: {e}")
             return False
 
@@ -2290,6 +2327,8 @@ class PatientStatusDAO:
         except DataConflictError:
             raise
         except Exception as e:
+            if self._propagate_clinical_failure():
+                raise
             logger.error(f"[StatusDAO] Error updating event bounds: {e}", exc_info=True)
             return False
 

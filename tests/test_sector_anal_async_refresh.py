@@ -51,7 +51,8 @@ class LabService:
     def mark_lab_order_completed(self, *_args, **_kwargs):
         self.revision += 1
 
-    def delete_lab_orders(self, admission_id, *, order_ids):
+    def delete_lab_orders(self, admission_id, *, order_ids, expected_revisions=None):
+        assert expected_revisions == {order_id: 0 for order_id in order_ids}
         self.deleted = (admission_id, order_ids)
         self.revision += 1
 
@@ -299,4 +300,41 @@ def test_write_job_captures_patient_before_context_changes(app, sector):
     assert service.deleted == (17, [17])
     write["on_success"](None)
     pump(app, lambda: widget._refresh_worker is None)
+    assert widget._orders[0]["id"] == 18
+
+
+def test_detached_lab_write_notifies_original_card_and_retries_only_original_command(app, sector, monkeypatch):
+    import sqlite3
+    from rem_card.ui.shared.custom_message_box import CustomMessageBox
+
+    widget, service = sector(), LabService()
+    widget.set_context(service, 17, DAY)
+    pump(app, lambda: widget._refresh_worker is None)
+    widget._checked_order_ids.add(17)
+    widget._delete_checked_lab_orders()
+    original, = service.writes
+
+    widget.set_context(service, 18, DAY)
+    pump(app, lambda: widget._refresh_worker is None)
+    widget._checked_order_ids.add(18)
+    widget._delete_checked_lab_orders()
+    other = service.writes[-1]
+    assert other["operation"].args == (18,)
+
+    messages = []
+    def choose_retry(parent, title, message, buttons):
+        messages.append(message)
+        assert ("Повторить запись", CustomMessageBox.Retry) in buttons
+        return CustomMessageBox.Retry
+
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", choose_retry)
+    retried = []
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    exc.retry_clinical_write = lambda: retried.append(original["operation"])
+    original["on_error"](exc)
+
+    assert messages and "Карта №17" in messages[0]
+    assert retried == [original["operation"]]
+    assert widget._delete_pending
     assert widget._orders[0]["id"] == 18

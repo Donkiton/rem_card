@@ -607,7 +607,7 @@ def test_failed_doctor_acknowledgement_rolls_back_mark_and_change_log(draft_cont
 
 @pytest.mark.parametrize("existing_draft", [False, True])
 @pytest.mark.parametrize("foreign_after_ack", [False, True])
-def test_widget_own_marks_then_save_use_real_transaction_tokens(draft_context, existing_draft, foreign_after_ack):
+def test_widget_own_marks_then_save_use_real_transaction_tokens(draft_context, existing_draft, foreign_after_ack, monkeypatch):
     from PySide6.QtWidgets import QApplication
     from rem_card.services.shift_service import ShiftService
     from rem_card.ui.doctor_view.orders_widget import OrdersWidget
@@ -637,6 +637,8 @@ def test_widget_own_marks_then_save_use_real_transaction_tokens(draft_context, e
     widget.model = OrdersModel(adapter, 1, shift)
     errors = []
     widget._show_write_error = lambda _description, exc: errors.append(exc)
+    monkeypatch.setattr("rem_card.ui.doctor_view.order_features.draft_management.show_clinical_write_failure",
+                        lambda _parent, exc, **_kwargs: errors.append(exc))
     widget._show_warning = lambda message: pytest.fail(message)
     widget._schedule_fast_sync = lambda: None
     widget._schedule_state_sync = lambda: None

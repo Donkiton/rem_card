@@ -2,7 +2,7 @@ from typing import Any, Callable, List, Optional, Tuple
 from datetime import datetime, timedelta
 from ..data.dto.remcard_dto import FluidDTO, PatientStatus
 from ..data.dao.fluids_dao import FluidsDAO
-from .concurrency import DataConflictError, DATA_CONFLICT_MESSAGE, assert_revision_matches
+from .concurrency import DataConflictError, DATA_CONFLICT_MESSAGE, assert_new_row_expected, assert_revision_matches
 from .vital_service import VitalService
 from rem_card.services.write_dispatch import enqueue_service_write
 
@@ -24,6 +24,11 @@ class FluidService:
 
     def get_fluids_in_bounds(self, admission_id: int, start: datetime, end: datetime) -> List[FluidDTO]:
         return self.fluids_dao.get_fluids(admission_id, start, end)
+
+    def prepare_clinical_conflict_refresh(self, _admission_id=None) -> None:
+        prefer_fresh = getattr(self.fluids_dao.db, "prefer_fresh_clinical_reads", None)
+        if callable(prefer_fresh):
+            prefer_fresh()
 
     def get_transfusion_diuresis_values(self, admission_id: int, started_at, finished_at) -> dict[str, str]:
         started = self._coerce_datetime(started_at) or datetime.now().replace(second=0, microsecond=0)
@@ -130,6 +135,8 @@ class FluidService:
         is_sum: bool = False,
         expected_revision: Optional[int] = None,
         allow_patient_period: bool = False,
+        quick_input_time: Optional[datetime] = None,
+        *, expected_fluid_id: int | None = None,
     ):
         """
         Сохраняет выведение по конкретному часу и показателю.
@@ -174,10 +181,14 @@ class FluidService:
             if admission_dt and target_dt.date() == admission_dt.date() and target_dt.hour == admission_dt.hour:
                 target_dt = admission_dt
             outcome_dt = self._coerce_datetime(row["outcome_datetime"])
+            status = row["status"]
+            if quick_input_time is not None and status in (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value):
+                actual_outcome = self._coerce_datetime(row["start_time"])
+                if actual_outcome and quick_input_time > actual_outcome + timedelta(hours=1):
+                    raise ValueError("Ввод выведенного позже часа после исхода невозможен.")
             if allow_patient_period:
                 self._validate_patient_period(target_dt, admission_dt, outcome_dt)
             else:
-                status = row["status"]
                 if status in (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value):
                     outcome_dt = self._coerce_datetime(row["start_time"])
                 elif status in _PATIENT_STATUS_VALUES:
@@ -189,6 +200,8 @@ class FluidService:
                         f"({start_dt.strftime('%d.%m %H:%M')} - {end_dt.strftime('%d.%m %H:%M')})"
                     )
             if row["id"] is not None:
+                if expected_fluid_id is not None and int(row["id"]) != expected_fluid_id:
+                    raise DataConflictError(DATA_CONFLICT_MESSAGE)
                 old_revision = int(row["revision"] or 0)
                 assert_revision_matches(old_revision, expected_revision)
                 old_value = float(row["current_value"] or 0.0)
@@ -215,6 +228,9 @@ class FluidService:
                     "new_revision": old_revision + 1,
                 }
 
+            if expected_fluid_id is not None:
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
+            assert_new_row_expected(expected_revision)
             dto = FluidDTO(
                 id=None,
                 admission_id=admission_id,
@@ -231,6 +247,20 @@ class FluidService:
                 "old_revision": None,
                 "new_revision": 0,
             }
+
+    def undo_hourly_output(self, action):
+        kind, fluid_id, *values = action
+        if kind == "add":
+            revision = values[0] if values else None
+            self.delete_fluid_by_id(fluid_id, expected_revision=revision)
+            return {"action": kind, "fluid_id": fluid_id}
+        if kind == "update":
+            row_key, old_value, *revisions = values
+            revision = revisions[0] if revisions else None
+            next_revision = self.restore_hourly_output(fluid_id, row_key, old_value, expected_revision=revision)
+            return {"action": kind, "fluid_id": fluid_id, "row_key": row_key, "old_value": old_value,
+                    "revision": next_revision}
+        raise ValueError(f"Unknown balance undo action: {kind}")
 
     def restore_hourly_output(
         self,

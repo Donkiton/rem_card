@@ -11,16 +11,22 @@ from rem_card.data.dto.remcard_dto import AdministrationDTO
 from rem_card.data.dto.remcard_dto import OrderDTO
 from rem_card.data.dto.remcard_dto import OrderStatus
 from rem_card.data.dto.remcard_dto import OrderType
+from rem_card.services.clinical_write import clinical_write, is_retryable_clinical_failure
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED
 from rem_card.services.order_domain_service import NURSE_MARK_NOT_EXECUTED
 from rem_card.services.order_service import OrderConflictError, OrderService
+from rem_card.services import order_draft_followup
 from rem_card.services.orders_sync_observability import record_orders_sync_event
 from rem_card.services.shift_service import ShiftService
 from rem_card.services.write_dispatch import service_write_failure_state
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 import time
 
 
 class DraftManagementMixin:
+    _conflict_refresh_submission = None
+    _conflict_refresh_retries = 0
+
     def _current_model_order_ids(self):
         if not self.model:
             return []
@@ -38,6 +44,10 @@ class DraftManagementMixin:
         self._last_applied_snapshot_signature = None
         self._legacy_central_draft_detected = False
         self._post_finalize_projection_pending = False
+        self._submitted_local_draft = None
+        self._submitted_local_draft_operation = None
+        self._queued_local_draft = None
+        self._queued_local_draft_write = None
         self._pending_admin_cell_write_keys.clear()
         self._recent_admin_cell_clicks.clear()
         # Replace the maps so callbacks from a previous visit cannot release
@@ -57,23 +67,33 @@ class DraftManagementMixin:
         self._next_local_order_id = -1
         self._next_local_admin_id = -1
         if clear_baseline:
+            self._conflict_refresh_submission = None
             self._draft_baseline_snapshot = None
             self._draft_baseline_admin_map = {}
 
     def _capture_local_draft_baseline(self, snapshot):
         if self._has_local_draft_changes() or self.model is None or self._legacy_central_draft_detected:
             return
-        baseline = dict(snapshot or {})
-        baseline["orders"] = deepcopy(list(snapshot.get("orders") or []))
-        baseline["admin_rows"] = [dict(row) for row in (snapshot.get("admin_rows") or [])]
-        baseline["has_any_draft"] = False
-        baseline["only_committed"] = True
-        self._draft_baseline_snapshot = baseline
+        self._draft_baseline_snapshot = self._copy_draft_baseline(snapshot)
         self._draft_baseline_admin_map = {
             key: deepcopy(value)
             for key, value in getattr(self.model, "admin_map", {}).items()
         }
         self._reset_local_draft_tracking(clear_baseline=False)
+
+    @staticmethod
+    def _copy_draft_baseline(snapshot):
+        return {
+            "admission_id": snapshot.get("admission_id"),
+            "shift_date": snapshot.get("shift_date"),
+            "orders": deepcopy(list(snapshot.get("orders") or ())),
+            "admin_rows": [dict(row) for row in snapshot.get("admin_rows") or ()],
+            "has_any_orders": bool(snapshot.get("has_any_orders", snapshot.get("orders"))),
+            "has_any_administrations": bool(snapshot.get("has_any_administrations", snapshot.get("admin_rows"))),
+            "has_any_draft": False,
+            "only_committed": True,
+            "change_id": snapshot.get("change_id"),
+        }
 
     def _has_local_draft_changes(self) -> bool:
         return bool(
@@ -136,12 +156,16 @@ class DraftManagementMixin:
             normalized_key = (int(key[0]), str(key[1]))
             current = self.model.admin_map.get(normalized_key) if self.model is not None else None
             baseline = self._draft_baseline_admin_map.get(normalized_key)
+            submitted_admin = (self._submitted_local_draft or {}).get("admin_map", {}).get(normalized_key)
 
             def shape(admin):
                 if admin is None:
                     return None
                 status = str(getattr(admin, "status", "") or "")
-                if status in {"deleted", "cancelled"} and baseline is None:
+                if baseline is None and (
+                    status == "deleted"
+                    or (status == "cancelled" and self._draft_cell_shape(submitted_admin) is None)
+                ):
                     return None
                 return (
                     status,
@@ -177,6 +201,7 @@ class DraftManagementMixin:
                 expected_revisions[order_id] = int(getattr(deleted_order, "revision", 0) or 0)
         return {
             "orders": deepcopy(list(self.model.orders)) + deleted_orders,
+            "deleted_order_ids": tuple(sorted(self._local_deleted_orders)),
             "admin_map": deepcopy(dict(self.model.admin_map)),
             "dirty_admin_keys": tuple(sorted(self._local_draft_dirty_admin_keys)),
             "baseline_admin_map": deepcopy(dict(self._draft_baseline_admin_map)),
@@ -192,12 +217,190 @@ class DraftManagementMixin:
             )),
         }
 
+    def _can_queue_followup_draft(self):
+        if self._submitted_local_draft is None or self._queued_local_draft is not None or not self.model:
+            return False
+        changed_orders, changed_cells = self._draft_changes_after_submission(
+            self._submitted_local_draft, self.model.orders, self.model.admin_map,
+        )
+        return bool(changed_orders or changed_cells)
+
+    def has_queued_draft_save(self):
+        return self._queued_local_draft is not None
+
+    def has_unjournaled_followup(self):
+        return self.has_queued_draft_save() and self._queued_local_draft_write is None
+
+    def _queue_followup_draft(self):
+        desired = self._build_local_draft_payload()
+        self._queued_local_draft = desired
+        data_service = getattr(self.service, "data_service", None)
+        if getattr(data_service, "_clinical_writes", None) is None:
+            self.check_drafts()
+            return
+
+        operation = clinical_write(
+            self.service, "commit_local_order_followup", self.admission_id, self.shift_date,
+            parent_operation_id=self._submitted_local_draft_operation.operation_id,
+            submitted=self._submitted_local_draft, desired=desired,
+        )
+        operation.local_predecessor = self._submitted_local_draft_operation
+        accepted = {"operation": operation}
+        self._queued_local_draft_write = accepted
+
+        def deliver(outcome, value):
+            if accepted.get("rejected"):
+                return
+            callback = accepted.get("callback")
+            if callback is None:
+                accepted["outcome"] = (outcome, value)
+                reconcile = accepted.pop("reconcile_parent", None)
+                if reconcile is not None:
+                    reconcile(outcome, value)
+            else:
+                callback(outcome, value)
+
+        enqueued = self._enqueue_write(
+            f"orders_finalize_followup:{self.admission_id}", operation=operation,
+            on_success=lambda result: deliver("success", result),
+            on_error=lambda error: deliver("error", error),
+            block_ui=False, show_error=False, pass_result_to_success=True,
+        )
+        if enqueued is False and not operation.is_journaled:
+            accepted["rejected"] = True
+            self._queued_local_draft_write = self._queued_local_draft = None
+            self.check_drafts()
+            self._show_warning(
+                "Повторное сохранение не принято в локальный журнал. Изменения остались в черновике."
+            )
+            return
+        self.check_drafts()
+
+    _visible_draft_orders = staticmethod(order_draft_followup.visible_draft_orders)
+    _draft_cell_shape = staticmethod(order_draft_followup.draft_cell_shape)
+    _draft_changes_after_submission = staticmethod(order_draft_followup.draft_changes_after_submission)
+    _rebase_followup_draft = staticmethod(order_draft_followup.rebase_followup_draft)
+
+    def _apply_rebased_draft(self, projection, payload, changed_orders):
+        orders = self._visible_draft_orders(payload)
+        self._draft_baseline_snapshot = self._copy_draft_baseline(projection)
+        self._draft_baseline_admin_map = payload["baseline_admin_map"]
+        deleted = set(payload["deleted_order_ids"])
+        self._local_deleted_orders = {
+            order.id: (row, deepcopy(order))
+            for row, order in enumerate(projection["orders"]) if order.id in deleted
+        }
+        self._local_draft_dirty_order_ids = {order.id for order in payload["orders"]} if changed_orders else set()
+        self._local_draft_dirty_admin_keys = set(payload["dirty_admin_keys"])
+        self._clear_pending_reorder()
+        self._cached_has_drafts = self._has_local_draft_changes()
+        self._local_cell_draft_guard = self._cached_has_drafts
+        scroll = self._capture_table_scroll()
+        self.model.beginResetModel()
+        try:
+            self.model.orders = orders
+            self.model.admin_map = payload["admin_map"]
+            self.model.has_any_draft = self._cached_has_drafts
+        finally:
+            self.model.endResetModel()
+        self._cached_has_orders = bool(orders)
+        self._cached_has_administrations = self._model_has_administrations()
+        self._restore_table_scroll(scroll)
+        self.check_drafts()
+        self.localBalanceChanged.emit()
+
+    def _refresh_after_draft_conflict(self, submitted):
+        self._conflict_refresh_submission = submitted
+        self._conflict_refresh_retries = 0
+        self._request_snapshot(force=True, source="write_conflict", priority="HIGH", invalidate_reason="write_conflict")
+
+    def _draft_over_conflict_snapshot(self, snapshot, submitted):
+        """Retain later edits only where their original clinical input is still current."""
+        current = self._build_local_draft_payload()
+        visible = self._visible_draft_orders(current)
+        _, later_cells = self._draft_changes_after_submission(submitted, visible, current["admin_map"])
+        before = {order.id: order for order in self._visible_draft_orders(submitted)}
+        after = {order.id: order for order in visible}
+        later_orders = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+        latest_orders = {order.id: deepcopy(order) for order in snapshot.get("orders") or ()}
+        baseline = self.model._build_admin_map(snapshot.get("admin_rows") or ())
+        deleted = {order_id for order_id in later_orders if order_id > 0 and order_id not in after}
+        if self._later_draft_conflicts(
+            submitted, before, after, later_orders, later_cells, latest_orders, baseline, deleted,
+        ):
+            return None
+
+        orders = self._merge_conflict_orders(latest_orders, before, after, later_orders, deleted)
+        visible_ids = {order.id for order in orders}
+        admins = {key: value for key, value in baseline.items() if key[0] in visible_ids}
+        dirty = set()
+        for key in later_cells:
+            if key[0] not in visible_ids:
+                continue
+            value = current["admin_map"].get(key)
+            if self._draft_cell_shape(value) is None:
+                admins.pop(key, None)
+            else:
+                admins[key] = value
+            if self._draft_cell_shape(value) != self._draft_cell_shape(baseline.get(key)):
+                dirty.add(key)
+        structure_changed = bool(deleted) or orders != list(snapshot.get("orders") or ())
+        return {
+            "orders": orders + [latest_orders[order_id] for order_id in sorted(deleted)],
+            "deleted_order_ids": tuple(sorted(deleted)),
+            "admin_map": admins,
+            "dirty_admin_keys": tuple(sorted(dirty)),
+            "baseline_admin_map": baseline,
+        }, structure_changed
+
+    @staticmethod
+    def _later_draft_conflicts(submitted, before, after, later_orders, later_cells, latest_orders, baseline, deleted):
+        original_revisions = submitted["expected_revisions"]
+        original_admins = submitted["baseline_admin_map"]
+        touched_orders = later_orders | {key[0] for key in later_cells}
+        for order_id in touched_orders:
+            if order_id < 0:
+                # Changes to an order created in the rejected save depend on that
+                # creation. Leave the entire draft available for manual review.
+                if order_id in before and order_id in after:
+                    return True
+                continue
+            latest = latest_orders.get(order_id)
+            if latest is None or latest.revision != original_revisions.get(order_id):
+                return True
+        checked_cells = later_cells | {key for key in original_admins.keys() | baseline.keys() if key[0] in deleted}
+        return any(
+            OrderService._draft_admin_token(original_admins.get(key)) != OrderService._draft_admin_token(baseline.get(key))
+            for key in checked_cells
+        )
+
+    @staticmethod
+    def _merge_conflict_orders(latest_orders, before, after, later_orders, deleted):
+        orders = []
+        editable_fields = (
+            "drug_key", "latin", "type", "status", "dose_value", "dose_unit", "is_per_kg", "frequency",
+            "specific_times", "rate_ml_h", "volume_total", "duration_min", "sort_order", "comment",
+        )
+        for order_id, latest in latest_orders.items():
+            if order_id in deleted:
+                continue
+            if order_id in later_orders and order_id in before:
+                for field in editable_fields:
+                    value = getattr(after[order_id], field)
+                    if value != getattr(before[order_id], field):
+                        setattr(latest, field, deepcopy(value))
+            orders.append(latest)
+        orders.extend(deepcopy(order) for order in after.values() if order.id < 0 and order.id not in before)
+        orders.sort(key=lambda order: order.sort_order)
+        return orders
+
     def is_draft_save_pending(self) -> bool:
         return bool(self._local_draft_save_pending)
 
     def _restore_local_draft_baseline(self) -> bool:
         if self.model is None or not self._draft_baseline_snapshot:
             return False
+        self._conflict_refresh_submission = None
         scroll_value = self._capture_table_scroll()
         self.model.apply_snapshot(deepcopy(self._draft_baseline_snapshot))
         self._clear_pending_reorder()
@@ -424,7 +627,11 @@ class DraftManagementMixin:
 
     def finalize_card(self):
         if not self.admission_id or self._forced_read_only: return
-        if self._local_draft_save_pending or self._post_finalize_projection_pending or self._draft_save_outcome_unknown():
+        if self._post_finalize_projection_pending or self._draft_save_outcome_unknown():
+            return
+        if self._local_draft_save_pending:
+            if self._can_queue_followup_draft():
+                self._queue_followup_draft()
             return
         save_context = self._draft_save_context()
         if getattr(self, "_pending_doctor_mark_writes", None):
@@ -452,37 +659,73 @@ class DraftManagementMixin:
                     self.check_drafts()
                     self.localDraftResolutionFinished.emit(False)
 
-                self._set_local_draft_save_pending(True)
-                try:
-                    self._enqueue_write(
-                        f"orders_finalize_legacy:{target_admission_id}",
-                        operation=lambda: self.service.finalize_order_card(
-                            target_admission_id,
-                            shift_date=target_shift_date,
-                            expected_revisions=self._visible_order_revision_map(),
-                        ),
-                        on_success=legacy_success,
-                        on_error=legacy_error,
-                    )
-                except Exception:
-                    self._set_local_draft_save_pending(False)
-                    raise
+                operation = clinical_write(
+                    self.service, "finalize_order_card", target_admission_id, shift_date=target_shift_date,
+                    expected_revisions=self._visible_order_revision_map(),
+                )
+                self._enqueue_legacy_draft_write(f"orders_finalize_legacy:{target_admission_id}", operation,
+                                                 legacy_success, legacy_error)
             return
-        target_admission_id = self.admission_id
-        target_shift_date = self.shift_date
         payload = self._build_local_draft_payload()
         if not payload:
             return
+        self._submit_local_draft(payload, save_context)
+
+    def _submit_local_draft(self, payload, save_context, accepted=None):
+        target_admission_id = self.admission_id
+        target_shift_date = self.shift_date
         service = self.service
-        commit_draft = getattr(service, "commit_local_order_draft_for_refresh", None)
-        if not callable(commit_draft):
-            commit_draft = service.commit_local_order_draft
+        method = "commit_local_order_draft_for_refresh" if callable(
+            getattr(service, "commit_local_order_draft_for_refresh", None)
+        ) else "commit_local_order_draft"
+        operation = accepted["operation"] if accepted is not None else clinical_write(
+            service, method, target_admission_id, target_shift_date,
+            orders=payload["orders"], deleted_order_ids=payload["deleted_order_ids"],
+            admin_map=payload["admin_map"], dirty_admin_keys=payload["dirty_admin_keys"],
+            baseline_admin_map=payload["baseline_admin_map"], expected_revisions=payload["expected_revisions"],
+            expected_active_order_ids=payload["expected_active_order_ids"],
+        )
 
         def after_success(result):
+            if service is not self.service or not self._is_current_context(target_admission_id, target_shift_date):
+                return
+            current = self._build_local_draft_payload()
+            queued = self._queued_local_draft
+            followup_write = self._queued_local_draft_write
+            self._queued_local_draft_write = None
+            self._submitted_local_draft_operation = None
+            self._queued_local_draft = self._submitted_local_draft = None
+            changed_orders, changed_cells = self._draft_changes_after_submission(
+                payload, self._visible_draft_orders(current), current["admin_map"],
+            )
+            if changed_orders or changed_cells or queued is not None:
+                projection = result.get("draft_projection") if isinstance(result, dict) else None
+                if projection is None:
+                    self._unknown_draft_save_contexts.add(save_context)
+                    self._set_local_draft_save_pending(False)
+                    self.check_drafts()
+                    self.localDraftResolutionFinished.emit(False)
+                    self._show_warning(
+                        "Предыдущее сохранение подтверждено без данных для обновления черновика. "
+                        "Проверьте лист перед повторным сохранением."
+                    )
+                    return
+                ids = result["order_id_map"]
+                revision = int(result["committed_change_id"])
+                self._last_polled_change_id = max(self._last_polled_change_id, revision)
+                self._last_polled_context_key = self._current_context_key()
+                rebased, structure_changed = self._rebase_followup_draft(payload, current, projection, ids)
+                self._apply_rebased_draft(projection, rebased, structure_changed)
+                if queued is not None:
+                    followup, _ = self._rebase_followup_draft(payload, queued, projection, ids)
+                    self._submit_local_draft(followup, save_context, accepted=followup_write)
+                else:
+                    self._set_local_draft_save_pending(False)
+                    self.check_drafts()
+                    self.localDraftResolutionFinished.emit(not self.has_drafts())
+                return
             self.draftStatusChanged.emit(False)
             self._set_local_draft_save_pending(False)
-            if not self._is_current_context(target_admission_id, target_shift_date):
-                return
             from rem_card.app.logger import logger
             logger.info(f"Карта назначений для ID {target_admission_id} успешно сохранена")
             self._reset_local_draft_tracking(clear_baseline=True)
@@ -552,8 +795,28 @@ class DraftManagementMixin:
                 self._refresh_model(source="post_finalize")
             self.localDraftResolutionFinished.emit(True)
 
-        def after_error(exc):
-            if service_write_failure_state(exc) == "unknown":
+        def after_error(exc, *, wait_for_followup=True):
+            if service is not self.service or not self._is_current_context(target_admission_id, target_shift_date):
+                return
+            followup = self._queued_local_draft_write
+            state = service_write_failure_state(exc)
+            if wait_for_followup and followup is not None and state == "unknown":
+                def reconcile_parent(outcome, value):
+                    preceding = value.get("preceding_projection") if outcome == "success" and isinstance(value, dict) else None
+                    if preceding is not None:
+                        after_success(preceding)
+                    else:
+                        after_error(exc, wait_for_followup=False)
+
+                if "outcome" in followup:
+                    reconcile_parent(*followup["outcome"])
+                else:
+                    followup["reconcile_parent"] = reconcile_parent
+                return
+            queued = self._queued_local_draft
+            self._queued_local_draft_write = self._submitted_local_draft_operation = None
+            self._queued_local_draft = self._submitted_local_draft = None
+            if state == "unknown":
                 self._unknown_draft_save_contexts.add(save_context)
             self._set_local_draft_save_pending(False)
             if isinstance(exc, OrderConflictError):
@@ -575,44 +838,86 @@ class DraftManagementMixin:
                     reason=str(getattr(exc, "reason", "unknown")),
                     immediate=True,
                 )
-                if coordinator is not None and self._is_current_context(target_admission_id, target_shift_date):
-                    self._reset_local_draft_tracking(clear_baseline=True)
-                    self._clear_pending_reorder()
-                    self._cached_has_drafts = False
-                    if self.model is not None:
-                        self.model._set_has_any_draft(False, emit_order_column=True)
-                    self._discard_deferred_forced_reload_after_guard(discard_reason="write_conflict")
-                    self._clear_local_cell_draft_guard()
-                    self._request_snapshot(
-                        force=True,
-                        source="write_conflict",
-                        priority="HIGH",
-                        invalidate_reason="write_conflict",
-                    )
             self.check_drafts()
             self.localDraftResolutionFinished.emit(False)
+            if service is self.service and self._is_current_context(target_admission_id, target_shift_date):
+                retry, discard = submit, operation.discard
+                message = "Не удалось сохранить лист назначений."
+                if followup is not None and state == "failed" and is_retryable_clinical_failure(exc):
+                    retry, discard = self._failed_draft_chain_actions(operation, queued, followup, submit)
+                if queued is not None:
+                    message = "Не удалось подтвердить первое сохранение. Проверьте результат перед новым вводом."
+                elif accepted is not None and not operation.is_journaled:
+                    message = "Повторное сохранение не принято в локальный журнал. Изменения остались в черновике."
+                show_clinical_write_failure(
+                    self, exc, message=message, retry=retry, discard=discard,
+                    refresh=lambda: refresh_clinical_write_context(
+                        service, lambda: self._refresh_after_draft_conflict(payload), target_admission_id,
+                    ),
+                )
 
-        self._set_local_draft_save_pending(True)
-        try:
-            self._enqueue_write(
-                f"orders_finalize:{target_admission_id}",
-                operation=lambda data=payload: commit_draft(
-                    target_admission_id,
-                    target_shift_date,
-                    orders=data["orders"],
-                    admin_map=data["admin_map"],
-                    dirty_admin_keys=data["dirty_admin_keys"],
-                    baseline_admin_map=data["baseline_admin_map"],
-                    expected_revisions=data["expected_revisions"],
-                    expected_active_order_ids=data["expected_active_order_ids"],
-                ),
-                on_success=after_success,
-                on_error=after_error,
-                pass_result_to_success=True,
-            )
-        except Exception:
-            self._set_local_draft_save_pending(False)
-            raise
+        def submit(*, restore_followup=None):
+            if self._is_closing or service is not self.service or not self._is_current_context(
+                target_admission_id, target_shift_date,
+            ):
+                return
+            if restore_followup is not None:
+                self._queued_local_draft, self._queued_local_draft_write = restore_followup
+                self._queued_local_draft_write["resume_after_parent"] = True
+            self._submitted_local_draft = payload
+            self._submitted_local_draft_operation = operation
+            self._set_local_draft_save_pending(True)
+            self.check_drafts()
+            try:
+                self._enqueue_write(
+                    f"orders_finalize:{target_admission_id}", operation=operation,
+                    on_success=after_success, on_error=after_error, block_ui=False,
+                    show_error=False, pass_result_to_success=True,
+                )
+            except Exception:
+                self._submitted_local_draft = None
+                self._submitted_local_draft_operation = None
+                self._set_local_draft_save_pending(False)
+                raise
+
+        if accepted is None:
+            submit()
+        else:
+            def finish_accepted(outcome, value):
+                resume = accepted.pop("resume_after_parent", False)
+                if outcome == "success":
+                    after_success(value)
+                elif resume and is_retryable_clinical_failure(value) and service_write_failure_state(value) == "failed":
+                    submit()
+                else:
+                    after_error(value)
+
+            self._submitted_local_draft = payload
+            self._submitted_local_draft_operation = operation
+            accepted["callback"] = finish_accepted
+            self.check_drafts()
+            if "outcome" in accepted:
+                finish_accepted(*accepted.pop("outcome"))
+
+    @staticmethod
+    def _failed_draft_chain_actions(operation, queued, followup, submit):
+        def retry():
+            submit(restore_followup=(queued, followup))
+
+        def discard():
+            if not operation.discard():
+                return
+
+            def discard_followup(outcome, _value):
+                if outcome == "error":
+                    followup["operation"].discard()
+
+            if "outcome" in followup:
+                discard_followup(*followup.pop("outcome"))
+            else:
+                followup["callback"] = discard_followup
+
+        return retry, discard
 
     def clear_drafts(self):
         if not self.admission_id or self._forced_read_only: return
@@ -637,24 +942,39 @@ class DraftManagementMixin:
                     self.check_drafts()
                     self.localDraftResolutionFinished.emit(False)
 
-                self._local_draft_save_pending = True
-                try:
-                    self._enqueue_write(
-                        f"orders_discard_legacy:{target_admission_id}",
-                        operation=lambda: self.service.clear_order_drafts(
-                            target_admission_id,
-                            target_shift_date,
-                            expected_revisions=self._visible_order_revision_map(),
-                        ),
-                        on_success=legacy_success,
-                        on_error=legacy_error,
-                    )
-                except Exception:
-                    self._local_draft_save_pending = False
-                    raise
+                operation = clinical_write(
+                    self.service, "clear_order_drafts", target_admission_id, target_shift_date,
+                    expected_revisions=self._visible_order_revision_map(),
+                )
+                self._enqueue_legacy_draft_write(f"orders_discard_legacy:{target_admission_id}", operation,
+                                                 legacy_success, legacy_error)
             return
         if not self._restore_local_draft_baseline():
             self.request_refresh(force=True, source="orders_discard_local_draft", priority="HIGH")
+
+    def _enqueue_legacy_draft_write(self, description, operation, on_success, on_error):
+        service, admission_id, shift_date = self.service, self.admission_id, self.shift_date
+
+        def is_current():
+            return self.service is service and self._is_current_context(admission_id, shift_date)
+
+        def failed(error):
+            on_error(error)
+            if is_current():
+                show_clinical_write_failure(
+                    self, error, message="Не удалось изменить лист назначений.", retry=submit, discard=operation.discard,
+                    refresh=lambda: refresh_clinical_write_context(service, lambda: self.request_refresh(
+                        force=True, source="write_conflict", priority="HIGH",
+                    ), admission_id),
+                )
+
+        def submit():
+            if not is_current():
+                return
+            self._set_local_draft_save_pending(True)
+            self._enqueue_write(description, operation, on_success=on_success, on_error=failed, show_error=False)
+
+        submit()
 
     def _insert_local_order_after_add(self, order: OrderDTO):
         if order is None or getattr(order, "id", None) is None:

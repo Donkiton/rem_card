@@ -908,6 +908,8 @@ def test_new_assignment_starts_with_blank_individual_diet_and_resets_template_va
 
 
 def test_existing_patient_assignment_uses_active_diet_as_clean_starting_copy(monkeypatch):
+    from rem_card.services.concurrency import EXPECTED_ABSENT
+
     app = _application()
     active = _diet_version()
     widget = OralNutritionWidget(role="doctor")
@@ -938,6 +940,12 @@ def test_existing_patient_assignment_uses_active_diet_as_clean_starting_copy(mon
     assert dialog.name_input.text() == active.diet_name
     assert dialog.change_note_input.toPlainText() == ""
     assert dialog.delete_button.isHidden() is True
+    assert dialog.data()["version_id"] is None
+    assert dialog.data()["expected_version"] == EXPECTED_ABSENT
+
+    editor = DietAssignmentDialog([_template()], version=active)
+    assert editor.data()["version_id"] == active.id
+    assert editor.data()["expected_version"] == active.version
 
 
 def test_patient_context_switch_clears_stale_diet_before_refresh(monkeypatch):
@@ -1262,6 +1270,99 @@ def test_undo_stops_before_intervening_change_to_same_fact(monkeypatch):
     assert len(widget._local_undo) == 1
     assert warnings
     assert "изменен другим пользователем" in warnings[-1][0][2]
+
+
+def test_undo_stops_when_peer_returns_fact_to_the_same_value(monkeypatch):
+    app = _application()
+    original = _fact_state_fixture(100, 1)
+    service = _VersionedFactService(original)
+    widget = OralNutritionWidget(service=service, role="nurse")
+    widget.admission_id = 1
+    widget.shift_date = original.shift_start
+    monkeypatch.setattr(widget, "refresh_data", lambda: None)
+    warnings = []
+    monkeypatch.setattr(CustomMessageBox, "warning", lambda *args: warnings.append(args))
+
+    def update(before, amount):
+        return service.update_oral_intake_fact(
+            before.id, before.event_time, amount, expected_version=before.version, meal_name="Обед",
+        )
+
+    own_first = update(original, 200)
+    _remember_update(widget, original, own_first)
+    foreign = update(update(own_first, 250), 200)
+    own_second = update(foreign, 300)
+    _remember_update(widget, foreign, own_second)
+
+    widget._undo_last()
+    app.processEvents()
+    assert service.current.amount_ml == 200 and service.current.version == 6
+    assert widget._local_undo[-1]["expected_version"] == 2
+    widget._undo_last()
+    app.processEvents()
+    assert service.current.amount_ml == 200 and service.current.version == 6
+    assert warnings
+
+
+def test_accepted_refresh_notifies_balance_without_waiting_for_a_local_write(monkeypatch):
+    _application()
+    widget = OralNutritionWidget(role="doctor")
+    monkeypatch.setattr(widget, "_render", lambda: None)
+    snapshots = []
+    widget.data_changed.connect(lambda: snapshots.append(widget._snapshot))
+    for version, amount in [(12, 80), (13, 130), (12, 80)]:
+        widget._apply_snapshot(
+            {"change_id": version, "events": [_fact_state_fixture(amount, version)], "planned_rows": []},
+            generation=widget._refresh_generation,
+        )
+    assert [item["events"][0].amount_ml for item in snapshots] == [80, 130]
+    assert widget._snapshot["change_id"] == 13
+
+
+def test_late_diet_failure_names_original_card_and_preserves_pending_write_after_reopen(monkeypatch):
+    app = _application()
+    requests, notices = [], []
+    service = SimpleNamespace(enqueue_write=lambda _description, _operation, **kwargs: requests.append(kwargs))
+    widget = OralNutritionWidget(service=service, role="nurse")
+    monkeypatch.setattr(widget, "refresh_data", lambda: None)
+    monkeypatch.setattr(
+        "rem_card.ui.shared.components.oral_nutrition_widget.show_detached_clinical_write_failure",
+        lambda _parent, error, **kwargs: notices.append((error, kwargs)),
+    )
+    shift_date = datetime(2026, 8, 30, 8)
+    widget.set_context(1, shift_date)
+    widget._enqueue_write("original", lambda: None)
+    widget.set_context(2, shift_date)
+    widget.set_context(1, shift_date)
+    widget._enqueue_write("new_visit", lambda: None)
+    error = RuntimeError("original attempt failed")
+    requests[0]["on_error"](error)
+    app.processEvents()
+    assert len(notices) == 1
+    assert notices[0][0] is error and notices[0][1]["admission_id"] == 1
+    assert widget._write_pending
+    requests[1]["on_success"](None)
+    app.processEvents()
+    assert not widget._write_pending
+
+
+def test_diet_refreshes_deferred_peer_change_after_a_failed_local_write(monkeypatch):
+    app = _application()
+    requests, refreshes = [], []
+    service = SimpleNamespace(enqueue_write=lambda _description, _operation, **kwargs: requests.append(kwargs))
+    widget = OralNutritionWidget(service=service, role="nurse")
+    widget.admission_id = 1
+    widget.shift_date = datetime(2026, 8, 30, 8)
+    monkeypatch.setattr(widget, "refresh_data", lambda: refreshes.append(True))
+    monkeypatch.setattr(CustomMessageBox, "warning", lambda *_: None)
+    widget._enqueue_write("original", lambda: None)
+    widget.handle_data_changes({"changed_entities": ["oral_intake_events"], "last_change_id": 12})
+    assert not refreshes and widget._refresh_change_id == 12
+
+    requests[0]["on_error"](RuntimeError("test save failure"))
+    app.processEvents()
+
+    assert refreshes == [True] and not widget._write_pending
 
 
 def test_empty_nurse_undo_does_not_fall_back_to_role_wide_database_action():
