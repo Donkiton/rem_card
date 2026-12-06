@@ -453,7 +453,7 @@ def test_direct_fallback_preserves_quick_check_corruption(source):
         """)
     ok, reason, corrupt = snapshots.check_direct_admission(str(source))
     assert not ok and corrupt
-    assert "is never used" in reason
+    assert "never used" in reason
 
 
 def test_rotation_busy_never_uses_direct_fallback(source, monkeypatch):
