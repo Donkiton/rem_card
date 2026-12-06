@@ -561,11 +561,14 @@ def _check_quick(db_path: str) -> tuple[bool, str, bool]:
         return runner(db_path) if runner else _check_quick_direct(db_path)
 
 
-def _check_quick_direct(db_path: str, *, capture_admission=False) -> tuple[bool, str, bool]:
+def _check_quick_direct(
+    db_path: str, *, capture_admission=False, writer_lock_path: str | None = None,
+) -> tuple[bool, str, bool]:
     from rem_card.app.startup_diagnostics import startup_span
     if not os.path.exists(db_path):
         return False, "database file does not exist", False
     conn = None
+    writer_detected = False
     try:
         uri = build_sqlite_file_uri(db_path, mode="ro")
         with startup_span("startup_database_open", target="central_medical"):
@@ -584,6 +587,19 @@ def _check_quick_direct(db_path: str, *, capture_admission=False) -> tuple[bool,
             except Exception:
                 # Unsupported identity/metadata disables reuse, not the full scan.
                 pass
+        if writer_lock_path is not None:
+            from rem_card.app.local_replica_worker import WRITER_LOCK_PROBE_INTERVAL_SEC
+
+            next_writer_probe = float("-inf")
+
+            def yield_to_writer() -> int:
+                nonlocal next_writer_probe, writer_detected
+                if time.monotonic() >= next_writer_probe:
+                    writer_detected = os.path.exists(writer_lock_path)
+                    next_writer_probe = time.monotonic() + WRITER_LOCK_PROBE_INTERVAL_SEC
+                return int(writer_detected)
+
+            conn.set_progress_handler(yield_to_writer, 1000)
         with startup_span("sqlite_quick_check", target="central_medical"):
             ok, result = run_quick_check(conn)
         if ok and admission_state:
@@ -594,6 +610,11 @@ def _check_quick_direct(db_path: str, *, capture_admission=False) -> tuple[bool,
                 pass
         return ok, result, not ok
     except Exception as exc:
+        if (writer_detected and isinstance(exc, sqlite3.Error)
+                and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT):
+            from rem_card.app.startup_snapshot import _WRITER_BUSY
+
+            return _WRITER_BUSY
         reason = str(exc)
         return False, reason, _is_confirmed_corruption(reason)
     finally:

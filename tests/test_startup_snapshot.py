@@ -4,6 +4,7 @@ import socket
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -375,6 +376,84 @@ def test_direct_fallback_does_not_scan_if_writer_still_active(source, monkeypatc
         assert snapshots._direct_without_seed(str(source), state, None) == snapshots._WRITER_BUSY
     finally:
         assert lock.release()
+
+
+def test_direct_fallback_yields_to_writer_that_starts_during_quick_check(source, monkeypatch):
+    from rem_card.app import startup_db_guard as guard, startup_diagnostics
+    from rem_card.app.sqlite_shared import SQLiteWriteController, configure_connection
+
+    lock_path = source.with_name("db.lock")
+    controller = SQLiteWriteController(str(source), str(lock_path), "synthetic-nurse")
+    scan_started = threading.Event()
+    insert_finished = threading.Event()
+    events = []
+    monkeypatch.setattr(startup_diagnostics, "startup_event",
+                        lambda stage, **fields: events.append((stage, fields)))
+
+    def trace(statement):
+        if statement == "PRAGMA quick_check":
+            scan_started.set()
+            insert_finished.wait(5)
+
+    quick_check = guard.run_quick_check
+
+    def observe_check(connection):
+        assert connection.in_transaction
+        connection.set_trace_callback(trace)
+        return quick_check(connection)
+
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        configure_connection(writer, profile="network")
+        writer.execute("""
+            WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM rows WHERE i < 600)
+            INSERT INTO example(value) SELECT 'padding' FROM rows
+        """)
+        with monkeypatch.context() as scan_patch, ThreadPoolExecutor(max_workers=1) as pool:
+            scan_patch.setattr(guard, "run_quick_check", observe_check)
+            admission_check = pool.submit(snapshots.check_direct_admission, str(source))
+            try:
+                assert scan_started.wait(5)
+                assert not lock_path.exists()
+                with controller.transaction(writer, source="synthetic_balance", write_options={"write_budget_ms": 5000}) as cursor:
+                    cursor.execute("INSERT INTO example(value) VALUES ('saved once')")
+                    assert lock_path.exists()
+                    insert_finished.set()
+            finally:
+                insert_finished.set()
+            assert admission_check.result(timeout=5) == snapshots._WRITER_BUSY
+        assert not lock_path.exists()
+        assert writer.execute("SELECT COUNT(*) FROM example WHERE value = 'saved once'").fetchone()[0] == 1
+        assert writer.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+    ok, payload, corrupt = snapshots.check_direct_admission(str(source))
+    assert ok and not corrupt and json.loads(payload)["snapshot"] is None
+    assert ("startup_direct_check_deferred", {"reason": "writer_busy"}) in events
+
+
+def test_direct_fallback_does_not_defer_an_unrelated_sqlite_interrupt(source, monkeypatch):
+    from rem_card.app import startup_db_guard as guard
+
+    quick_check = guard.run_quick_check
+
+    def interrupted_check(connection):
+        connection.set_progress_handler(lambda: 1, 1)
+        return quick_check(connection)
+
+    monkeypatch.setattr(guard, "run_quick_check", interrupted_check)
+    assert snapshots.check_direct_admission(str(source)) == (False, "interrupted", False)
+
+
+def test_direct_fallback_preserves_quick_check_corruption(source):
+    with closing(sqlite3.connect(source)) as conn, conn:
+        # Leave an allocated page that the schema no longer references.
+        conn.executescript("""
+            CREATE TABLE orphaned(value INTEGER);
+            PRAGMA writable_schema = ON;
+            DELETE FROM sqlite_schema WHERE name = 'orphaned';
+        """)
+    ok, reason, corrupt = snapshots.check_direct_admission(str(source))
+    assert not ok and corrupt
+    assert "is never used" in reason
 
 
 def test_rotation_busy_never_uses_direct_fallback(source, monkeypatch):

@@ -197,7 +197,10 @@ def _direct_without_seed(path: str, original: dict, progress, *,
     if progress:
         progress({"stage": "direct_check"})
     startup_event("startup_snapshot_fallback", reason=fallback_reason, check_mode="direct_without_seed")
-    outcome = _check_quick_direct(path, capture_admission=True)
+    outcome = _check_quick_direct(path, capture_admission=True, writer_lock_path=writer)
+    if outcome == _WRITER_BUSY:
+        startup_event("startup_direct_check_deferred", reason="writer_busy")
+        return outcome
     if file_identity(path) != original["identity"] or os.path.exists(rotation):
         return False, "database is locked: source changed during direct check", False
     if not outcome[0]:
