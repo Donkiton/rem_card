@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -101,17 +102,15 @@ def test_snapshot_recovers_only_a_proven_dead_writer(source, monkeypatch, owner,
     original_db = source.read_bytes()
     monkeypatch.setattr(sqlite_shared, "is_local_pid_alive", lambda pid: pid_alive)
 
-    def fallback(*args, **kwargs):
-        assert not expect_snapshot, "a dead writer must not trigger the direct database check"
-        assert kwargs["fallback_reason"] == "writer_busy"
-        return True, json.dumps({"snapshot": None}), False
-
-    monkeypatch.setattr(snapshots, "_direct_without_seed", fallback)
-    result = checked(source)
-    assert (result["snapshot"] is not None) is expect_snapshot
+    monkeypatch.setattr(snapshots, "_wait_for_writer", lambda _: False)
+    monkeypatch.setattr(snapshots, "_direct_without_seed", lambda *a, **k: pytest.fail("live check"))
+    ok, result, corrupt = snapshots.check_snapshot(str(source), snapshots.create_workspace())
+    assert ok is expect_snapshot and not corrupt
     if expect_snapshot:
+        assert json.loads(result)["snapshot"] is not None
         assert not writer_lock.exists()
     else:
+        assert "active clinical writer deferred" in result
         assert writer_lock.read_bytes() == original_lock
     assert source.read_bytes() == original_db
 
@@ -295,22 +294,87 @@ def test_old_startup_master_does_not_replace_a_newer_valid_role_replica(source, 
         assert replica.stop()
 
 
-@pytest.mark.parametrize("busy", [worker.LocalReplicaWriterBusy, worker.LocalReplicaSnapshotBusy])
-def test_busy_snapshot_can_use_full_direct_check_without_seed(source, monkeypatch, busy):
+def test_busy_snapshot_gate_can_use_full_direct_check_without_seed(source, monkeypatch):
     from rem_card.app import startup_diagnostics
     events = []
     monkeypatch.setattr(startup_diagnostics, "startup_event",
                         lambda stage, **fields: events.append((stage, fields)))
     def blocked(*args, **kwargs):
-        raise busy()
+        raise worker.LocalReplicaSnapshotBusy()
     monkeypatch.setattr(worker, "_sync_snapshot_with_network_lease", blocked)
     payload = checked(source)
     assert payload["snapshot"] is None
     ok, state, _ = admission.read_only_admission_probe(str(source))
     assert ok and payload["admission"] == json.loads(state)
-    reason = "writer_busy" if busy is worker.LocalReplicaWriterBusy else "snapshot_busy"
-    assert any(stage == "startup_snapshot_fallback" and fields["reason"] == reason
+    assert any(stage == "startup_snapshot_fallback" and fields["reason"] == "snapshot_busy"
                for stage, fields in events)
+
+
+def test_writer_busy_cold_start_retries_snapshot_after_write(source, monkeypatch):
+    from rem_card.app import startup_db_guard as guard
+    from rem_card.app.startup_check_worker import startup_check_runner
+    from rem_card.app.sqlite_shared import FileWriteLock
+
+    lock = FileWriteLock(str(source.with_name("db.lock")))
+    assert lock.acquire("synthetic-nurse", "nurse_order_mark")
+    monkeypatch.setattr(snapshots, "_wait_for_writer", lambda _: False)
+    monkeypatch.setattr(guard, "_check_quick_direct", lambda *a, **k: pytest.fail("live check"))
+    monkeypatch.setattr(guard, "write_audit_event", lambda *a, **k: None)
+    retries = []
+
+    def check(path):
+        return snapshots.check_snapshot(path, snapshots.create_workspace(), use_cache=False)
+
+    def release_during_retry(seconds):
+        retries.append(seconds)
+        assert lock.release()
+
+    check.wait_retry = release_during_retry
+    try:
+        with startup_check_runner(check):
+            ok, result, corrupt = guard._check_quick_with_retries(str(source), baza_dir=str(source.parent.parent), role="doctor")
+    finally:
+        lock.release()
+    assert ok and not corrupt
+    assert retries == [2.0]
+    assert json.loads(result)["snapshot"] is not None
+
+
+def test_writer_busy_cold_start_uses_writer_aware_copy_as_soon_as_lock_clears(source, monkeypatch):
+    from rem_card.app import startup_db_guard as guard
+    from rem_card.app.sqlite_shared import FileWriteLock
+
+    lock = FileWriteLock(str(source.with_name("db.lock")))
+    assert lock.acquire("synthetic-nurse", "nurse_order_mark")
+    monkeypatch.setattr(guard, "_check_quick_direct", lambda *a, **k: pytest.fail("live check"))
+
+    def release_during_wait(path):
+        assert path == str(source.with_name("db.lock"))
+        return lock.release()
+
+    monkeypatch.setattr(snapshots, "_wait_for_writer", release_during_wait)
+    try:
+        result = checked(source)
+    finally:
+        lock.release()
+    assert result["sync_mode"] == "full"
+    assert result["snapshot"] is not None
+
+
+def test_direct_fallback_does_not_scan_if_writer_still_active(source, monkeypatch):
+    from rem_card.app import startup_db_guard as guard
+    from rem_card.app.sqlite_shared import FileWriteLock
+
+    state, _ = snapshots._source_state(str(source))
+    lock = FileWriteLock(str(source.with_name("db.lock")))
+    assert lock.acquire("synthetic-nurse", "nurse_order_mark")
+    ticks = iter((1.0, 3.0))
+    monkeypatch.setattr(snapshots, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(guard, "_check_quick_direct", lambda *a, **k: pytest.fail("live check"))
+    try:
+        assert snapshots._direct_without_seed(str(source), state, None) == snapshots._WRITER_BUSY
+    finally:
+        assert lock.release()
 
 
 def test_rotation_busy_never_uses_direct_fallback(source, monkeypatch):

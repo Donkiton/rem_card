@@ -1,6 +1,6 @@
 from typing import Any, Callable, List, Optional, Tuple
 from datetime import datetime, timedelta
-from ..data.dto.remcard_dto import FluidDTO
+from ..data.dto.remcard_dto import FluidDTO, PatientStatus
 from ..data.dao.fluids_dao import FluidsDAO
 from .concurrency import DataConflictError, DATA_CONFLICT_MESSAGE, assert_new_row_expected, assert_revision_matches
 from .vital_service import VitalService
@@ -9,6 +9,7 @@ from rem_card.services.write_dispatch import enqueue_service_write
 
 BALANCE_OUTPUT_FIELDS = {"urine", "drain_output", "ng_output", "stool", "other_output"}
 BALANCE_OUTCOME_GRACE = timedelta(hours=1)
+_PATIENT_STATUS_VALUES = frozenset(status.value for status in PatientStatus)
 
 
 class FluidService:
@@ -101,24 +102,21 @@ class FluidService:
         на сетевой БД заметно дороже самой арифметики границ.
         """
         if shift_bounds is None:
-            shift_start, shift_end = self.vital_service.shift_service.get_day_period(date)
-        else:
-            shift_start, shift_end = shift_bounds
-        start = max(shift_start, patient.admission_datetime) if patient and patient.admission_datetime else shift_start
-        end = shift_end
+            shift_bounds = self.vital_service.shift_service.get_day_period(date)
+        terminal_dt = getattr(patient, "transfer_datetime", None)
+        if current_status:
+            status_value = getattr(current_status, "status", None)
+            terminal_dt = (
+                current_status.start_time if getattr(status_value, "is_outcome", lambda: False)() else None
+            )
+        return self._balance_bounds(shift_bounds, getattr(patient, "admission_datetime", None), terminal_dt)
 
-        terminal_dt = None
-        status_value = getattr(current_status, "status", None)
-        if current_status and getattr(status_value, "is_outcome", lambda: False)():
-            terminal_dt = current_status.start_time
-        elif current_status:
-            terminal_dt = None
-        elif patient:
-            terminal_dt = getattr(patient, "transfer_datetime", None)
-
-        if terminal_dt:
-            end = min(shift_end, terminal_dt + BALANCE_OUTCOME_GRACE)
-        return max(start, shift_start), min(end, shift_end)
+    @staticmethod
+    def _balance_bounds(shift_bounds, admission_dt, terminal_dt):
+        shift_start, shift_end = shift_bounds
+        start = max(shift_start, admission_dt) if admission_dt else shift_start
+        end = min(shift_end, terminal_dt + BALANCE_OUTCOME_GRACE) if terminal_dt else shift_end
+        return start, end
 
     def add_fluid(self, dto: FluidDTO, shift_date: Optional[datetime] = None):
         is_ok, msg = self.vital_service.validate_timestamp(dto.admission_id, dto.timestamp, shift_date)
@@ -147,38 +145,61 @@ class FluidService:
         if row_key not in BALANCE_OUTPUT_FIELDS:
             raise ValueError(f"Unsupported fluid output field: {row_key}")
 
-        target_dt = self._resolve_hour_datetime(admission_id, shift_date, hour)
-        if allow_patient_period:
-            self._validate_patient_period(admission_id, target_dt)
-        else:
-            start_dt, end_dt = self.get_balance_bounds(admission_id, shift_date)
-            if target_dt < start_dt or target_dt >= end_dt:
-                raise ValueError(
-                    "Время вне допустимого периода баланса "
-                    f"({start_dt.strftime('%d.%m %H:%M')} - {end_dt.strftime('%d.%m %H:%M')})"
-                )
+        shift_service = self.vital_service.shift_service
+        target_dt = shift_service.resolve_datetime(f"{hour:02d}:00", shift_date)
+        shift_bounds = None if allow_patient_period else shift_service.get_day_period(shift_date)
         hour_key = target_dt.strftime("%Y-%m-%d %H")
         value = float(value)
 
         with self.fluids_dao.db.remcard_transaction() as cursor:
-            if quick_input_time is not None:
-                status_service = getattr(self.vital_service, "status_service", None)
-                status = status_service.get_current_status(admission_id) if status_service else None
-                if status and status.status.is_outcome() and quick_input_time > status.start_time + timedelta(hours=1):
-                    raise ValueError("Ввод выведенного позже часа после исхода невозможен.")
+            # Check the admission, current status and cell together after BEGIN.
             cursor.execute(
                 f"""
-                SELECT id, {row_key} AS current_value, COALESCE(revision, 0) AS revision
-                FROM fluids
-                WHERE admission_id = ?
-                  AND STRFTIME('%Y-%m-%d %H', datetime) = ?
-                ORDER BY DATETIME(datetime) ASC, id ASC
-                LIMIT 1
+                SELECT a.admission_datetime, COALESCE(a.transfer_datetime, a.death_datetime) AS outcome_datetime,
+                       e.status, e.start_time, f.id, f.{row_key} AS current_value,
+                       COALESCE(f.revision, 0) AS revision
+                FROM admissions a
+                LEFT JOIN patient_status_events e ON e.id = (
+                    SELECT id FROM patient_status_events
+                    WHERE admission_id = a.id AND end_time IS NULL
+                    ORDER BY id LIMIT 1
+                )
+                LEFT JOIN fluids f ON f.id = (
+                    SELECT id FROM fluids
+                    WHERE admission_id = a.id AND STRFTIME('%Y-%m-%d %H', datetime) = ?
+                    ORDER BY DATETIME(datetime), id LIMIT 1
+                )
+                WHERE a.id = ?
                 """,
-                (admission_id, hour_key),
+                (hour_key, admission_id),
             )
             row = cursor.fetchone()
-            if row:
+            if row is None:
+                raise ValueError("Пациент не найден")
+            admission_dt = self._coerce_datetime(row["admission_datetime"])
+            # Preserve the exact admission timestamp for the first chart hour.
+            if admission_dt and target_dt.date() == admission_dt.date() and target_dt.hour == admission_dt.hour:
+                target_dt = admission_dt
+            outcome_dt = self._coerce_datetime(row["outcome_datetime"])
+            status = row["status"]
+            if quick_input_time is not None and status in (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value):
+                actual_outcome = self._coerce_datetime(row["start_time"])
+                if actual_outcome and quick_input_time > actual_outcome + timedelta(hours=1):
+                    raise ValueError("Ввод выведенного позже часа после исхода невозможен.")
+            if allow_patient_period:
+                self._validate_patient_period(target_dt, admission_dt, outcome_dt)
+            else:
+                if status in (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value):
+                    outcome_dt = self._coerce_datetime(row["start_time"])
+                elif status in _PATIENT_STATUS_VALUES:
+                    outcome_dt = None
+                start_dt, end_dt = self._balance_bounds(shift_bounds, admission_dt, outcome_dt)
+                if not start_dt <= target_dt < end_dt:
+                    raise ValueError(
+                        "Время вне допустимого периода баланса "
+                        f"({start_dt.strftime('%d.%m %H:%M')} - {end_dt.strftime('%d.%m %H:%M')})"
+                    )
+            if row["id"] is not None:
                 if expected_fluid_id is not None and int(row["id"]) != expected_fluid_id:
                     raise DataConflictError(DATA_CONFLICT_MESSAGE)
                 old_revision = int(row["revision"] or 0)
@@ -279,33 +300,14 @@ class FluidService:
     def get_fluid_row_by_id(self, fluid_id: int):
         return self.fluids_dao.db.fetch_one_remcard("SELECT * FROM fluids WHERE id = ?", (fluid_id,))
 
-    def _resolve_hour_datetime(self, admission_id: int, shift_date: datetime, hour: int) -> datetime:
-        dt = self.vital_service.shift_service.resolve_datetime(f"{hour:02d}:00", shift_date)
-
-        # Если это час поступления, используем точное время поступления.
-        # Важно: нельзя округлять секунды/микросекунды вниз, иначе запись
-        # попадет "раньше admission_datetime" и исчезнет из выборки get_fluids(),
-        # где effective_start = max(shift_start, admission_datetime).
-        patient = self.vital_service.patient_dao.get_patient_by_id(admission_id)
-        if patient and patient.admission_datetime:
-            adm = patient.admission_datetime
-            if dt.date() == adm.date() and dt.hour == adm.hour:
-                dt = adm
-        return dt
-
-    def _validate_patient_period(self, admission_id: int, target_dt: datetime):
-        patient = self.vital_service.patient_dao.get_patient_by_id(admission_id)
-        if not patient:
-            raise ValueError("Пациент не найден")
-
-        admission_dt = getattr(patient, "admission_datetime", None)
+    @staticmethod
+    def _validate_patient_period(target_dt: datetime, admission_dt, terminal_dt):
         if admission_dt and target_dt < admission_dt:
             raise ValueError(
                 "Время меньше времени поступления "
                 f"({admission_dt.strftime('%d.%m.%Y %H:%M')})"
             )
 
-        terminal_dt = getattr(patient, "transfer_datetime", None)
         if terminal_dt and target_dt > terminal_dt:
             raise ValueError(
                 "Время больше времени исхода "
@@ -319,7 +321,7 @@ class FluidService:
         if isinstance(value, datetime):
             return value
         try:
-            return datetime.fromisoformat(str(value).replace(" ", "T"))
+            return datetime.fromisoformat(str(value).strip().replace(" ", "T"))
         except ValueError:
             return None
 

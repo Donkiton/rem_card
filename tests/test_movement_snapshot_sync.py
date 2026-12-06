@@ -8,10 +8,12 @@ from PySide6.QtCore import QObject, Signal, QCoreApplication, QEvent, QTime, QTi
 from PySide6.QtWidgets import QApplication, QDateTimeEdit, QDialog, QLineEdit, QVBoxLayout
 
 from rem_card.data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
+from rem_card.app.sqlite_shared import SQLiteTransactionCleanupError
 from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.services.patient_status_service import PatientStatusService
 from rem_card.ui.rem_card_sectors import sector_events as module
 from rem_card.ui.rem_card_sectors.sector_events import SectorEvents
+from rem_card.ui.shared import recovery_bed_status_actions
 from rem_card.ui.shared.remcard_layout import RemCardLayoutManager
 
 
@@ -200,6 +202,41 @@ def test_transfer_reads_form_context_in_worker_and_prompts_after_committed_snaps
     assert when not in recorded
     start(sector).complete({**snapshot(status=PatientStatus.TRANSFERRED), "version": 2})
     assert recorded[-2:] == [PatientStatus.TRANSFERRED, when]
+
+
+def test_recovery_bed_transfer_submits_after_dialog_closes_and_keeps_unknown_outcome(app, monkeypatch):
+    recorded = []
+    queue = SimpleNamespace(enqueue_write=lambda **request: recorded.append(request))
+    status_service = PatientStatusService(SimpleNamespace(db=None), data_service=queue)
+    status_service.get_admission_outcome_context = lambda _admission: {"revision": 9}
+    status_service.get_current_status = lambda _admission: SimpleNamespace(id=1, revision=4)
+    service = SimpleNamespace(status_service=status_service)
+    patient = SimpleNamespace(id=7)
+    notices = []
+    refreshed = []
+
+    class Dialog:
+        result_data = {"event_time": datetime(2026, 12, 4, 10)}
+
+        def __init__(self, *_args):
+            recorded.append("opened")
+
+        def exec(self):
+            recorded.append("closed")
+            return QDialog.Accepted
+
+    monkeypatch.setattr(recovery_bed_status_actions, "TransferOutcomeDialog", Dialog)
+    monkeypatch.setattr(recovery_bed_status_actions.CustomMessageBox, "information", lambda *_args: None)
+    monkeypatch.setattr(recovery_bed_status_actions.CustomMessageBox, "warning", lambda *args: notices.append(args[-1]))
+    assert recovery_bed_status_actions.open_recovery_transfer_dialog(None, service, patient, lambda: refreshed.append(True))
+    assert recorded[:2] == ["opened", "closed"]
+    assert not recovery_bed_status_actions.open_recovery_transfer_dialog(None, service, patient)
+    assert len(recorded) == 3
+    error = SQLiteTransactionCleanupError("test unknown outcome")
+    recorded[2]["on_settled"]("unknown", error)
+    recorded[2]["on_error"](error)
+    assert "не подтверждён" in notices[0]
+    assert refreshed == [True]
 
 
 def test_movement_time_editors_keep_the_text_visible(sector, app):

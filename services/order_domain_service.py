@@ -8,6 +8,7 @@ from typing import List, Optional, Dict
 from ..data.dto.remcard_dto import OrderDTO, AdministrationDTO
 from ..data.dao.db_manager import DatabaseManager
 from rem_card.app.logger import logger
+from rem_card.app.write_operation_diagnostics import transaction_body_step
 from rem_card.services.shift_service import ShiftService
 from rem_card.app.local_metrics import record_metric
 from rem_card.services.orders_sync_observability import record_orders_sync_event
@@ -828,17 +829,20 @@ class OrderDomainService:
         )
 
     def _sync_transfusion_for_admin(self, cursor, admin_id: int):
-        row = self._fetch_admin_transfusion_row(cursor, admin_id)
+        with transaction_body_step("transfusion_admin_select"):
+            row = self._fetch_admin_transfusion_row(cursor, admin_id)
         if row and self._is_active_executed_transfusion_row(row) and self._transfusion_volume_ml(row) > 0:
-            self._insert_transfusion_from_admin_row(cursor, row)
+            with transaction_body_step("transfusion_upsert"):
+                self._insert_transfusion_from_admin_row(cursor, row)
             return
-        cursor.execute(
-            """
-            DELETE FROM transfusions
-            WHERE source = ? AND source_admin_id = ?
-            """,
-            (REMCARD_TRANSFUSION_SOURCE, admin_id),
-        )
+        with transaction_body_step("transfusion_delete"):
+            cursor.execute(
+                """
+                DELETE FROM transfusions
+                WHERE source = ? AND source_admin_id = ?
+                """,
+                (REMCARD_TRANSFUSION_SOURCE, admin_id),
+            )
 
     def sync_transfusions_for_admission(self, cursor, admission_id: int, *, order_ids=None):
         order_ids = sorted(set(int(value) for value in order_ids)) if order_ids is not None else None
@@ -911,7 +915,8 @@ class OrderDomainService:
         """Устанавливает отметку выполнения медсестрой в поле comment."""
         self._sanitize_legacy_statuses_once()
         with self.db.remcard_transaction() as cursor:
-            row = self._fetch_admin_for_nurse_update(cursor, admin_id)
+            with transaction_body_step("administration_select"):
+                row = self._fetch_admin_for_nurse_update(cursor, admin_id)
             current_version = self._assert_nurse_admin_current(row)
             if expected_version is not None and current_version != int(expected_version):
                 self._raise_nurse_optimistic_conflict(
@@ -941,7 +946,8 @@ class OrderDomainService:
                     updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
                 WHERE id = ? AND COALESCE(version, 0) = ?
             """
-            cursor.execute(query, (mark, now_str, performer_id, color, color_until, admin_id, expected_version))
+            with transaction_body_step("administration_update"):
+                cursor.execute(query, (mark, now_str, performer_id, color, color_until, admin_id, expected_version))
             if cursor.rowcount != 1:
                 self._raise_nurse_optimistic_conflict(
                     "version_update_mismatch",
@@ -952,12 +958,15 @@ class OrderDomainService:
             self._sync_transfusion_for_admin(cursor, admin_id)
             logger.info(f"[NurseAction] Admin ID {admin_id} mark set to {mark} at {now_str}.")
             if return_ack:
-                return {"before": row, "after": self._fetch_admin_for_nurse_update(cursor, admin_id, include_change_id=True)}
+                with transaction_body_step("administration_receipt_select"):
+                    after = self._fetch_admin_for_nurse_update(cursor, admin_id, include_change_id=True)
+                return {"before": row, "after": after}
 
     def cancel_nurse_action(self, admin_id: int, *, allow_late_cancel: bool = False, expected_version: Optional[int] = None, return_ack: bool = False):
         """Отменяет действие медсестры (очищает comment и actual_time)."""
         with self.db.remcard_transaction() as cursor:
-            row = self._fetch_admin_for_nurse_update(cursor, admin_id)
+            with transaction_body_step("administration_select"):
+                row = self._fetch_admin_for_nurse_update(cursor, admin_id)
             current_version = self._assert_nurse_admin_current(row)
             if expected_version is not None and current_version != int(expected_version):
                 self._raise_nurse_optimistic_conflict(
@@ -983,7 +992,8 @@ class OrderDomainService:
                     updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
                 WHERE id = ? AND COALESCE(version, 0) = ?
             """
-            cursor.execute(query, (admin_id, expected_version))
+            with transaction_body_step("administration_clear"):
+                cursor.execute(query, (admin_id, expected_version))
             if cursor.rowcount != 1:
                 self._raise_nurse_optimistic_conflict(
                     "version_cancel_mismatch",
@@ -994,7 +1004,9 @@ class OrderDomainService:
             self._sync_transfusion_for_admin(cursor, admin_id)
             logger.info(f"[NurseAction] Admin ID {admin_id} mark cleared.")
             if return_ack:
-                return {"before": row, "after": self._fetch_admin_for_nurse_update(cursor, admin_id, include_change_id=True)}
+                with transaction_body_step("administration_receipt_select"):
+                    after = self._fetch_admin_for_nurse_update(cursor, admin_id, include_change_id=True)
+                return {"before": row, "after": after}
 
     def set_doctor_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *,
                           expected_version: Optional[int] = None, marked_at: datetime | None = None):

@@ -1,5 +1,5 @@
 """Write evidence is correlated, private and unable to change persistence."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import sqlite3
 import threading
@@ -8,8 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from rem_card.app import sqlite_shared as shared
+from rem_card.app import db_wait_diagnostics as waits
 from rem_card.app import write_operation_diagnostics as diagnostics
+from rem_card.app.unified_db_schema import ensure_unified_schema
 from rem_card.services import data_service
+from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED, OrderDomainService
 
 
 @pytest.fixture
@@ -185,6 +188,209 @@ def test_fast_success_does_not_add_detailed_transaction_summary(database, events
     with controller.transaction(connection, source="mark") as cursor:
         cursor.execute("INSERT INTO marks VALUES ('saved')")
     assert not any(row["metric"] == "sqlite_write_transaction_diagnostic" for row in events)
+
+
+@pytest.fixture
+def nurse_mark_database(tmp_path):
+    class MarkCursor(sqlite3.Cursor):
+        def execute(self, statement, params=()):
+            if statement.lstrip().startswith("DELETE FROM transfusions"):
+                self.connection.before_transfusion_delete()
+            return super().execute(statement, params)
+
+    class MarkConnection(sqlite3.Connection):
+        def cursor(self):
+            return super().cursor(factory=MarkCursor)
+
+    path = tmp_path / "synthetic_mark.db"
+    with closing(sqlite3.connect(path, isolation_level=None, check_same_thread=False, factory=MarkConnection)) as conn:
+        conn.before_transfusion_delete = lambda: None
+        conn.row_factory = sqlite3.Row
+        ensure_unified_schema(conn)
+        conn.execute("INSERT INTO patients(id, full_name) VALUES (1, 'Private patient')")
+        conn.execute(
+            "INSERT INTO admissions(id, patient_id, bed_number, history_number, admission_datetime)"
+            " VALUES (1, 1, 1, 'test', '2026-01-02T08:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO orders(id, admission_id, datetime, text, latin, drug_key, type, status, is_committed)"
+            " VALUES (1, 1, '2026-01-02T08:00:00', 'Private medication', 'synthetic', 'nacl', 'medication', 'active', 1)"
+        )
+        conn.execute(
+            "INSERT INTO administrations(id, order_id, planned_time, cell_role, status, is_committed, version)"
+            " VALUES (1, 1, '2026-01-02T08:00:00', 'single', 'planned', 1, 0)"
+        )
+        controller = shared.SQLiteWriteController(str(path), str(tmp_path / "db.lock"), "synthetic-nurse")
+
+        class MarkDatabase:
+            @contextmanager
+            def remcard_transaction(self):
+                with controller.transaction(conn, source="nurse_order_mark") as cursor:
+                    yield cursor
+
+        service = OrderDomainService(MarkDatabase())
+        service._legacy_statuses_sanitized = True
+        yield conn, service
+
+
+def test_slow_nurse_step_is_named_before_sqlite_returns(nurse_mark_database, events, monkeypatch):
+    conn, service = nurse_mark_database
+    dispatched = threading.Event()
+    resume = threading.Event()
+    failures = []
+    snapshots = []
+    monkeypatch.setattr(waits, "_emit", lambda event, payload: snapshots.append((event, payload)))
+    monkeypatch.setattr(waits, "THRESHOLD_SEC", 0)
+    monkeypatch.setattr(waits, "_last_snapshot", float("-inf"))
+    monkeypatch.setattr(diagnostics, "SLOW_WRITE_MS", 0)
+
+    def before_delete():
+        dispatched.set()
+        if not resume.wait(3):
+            raise TimeoutError("synthetic write release handshake")
+
+    def mark():
+        try:
+            service.set_nurse_status(1, NURSE_MARK_EXECUTED, expected_version=0, return_ack=True)
+        except Exception as exc:
+            failures.append(exc)
+
+    conn.before_transfusion_delete = before_delete
+    writer = threading.Thread(target=mark)
+    writer.start()
+    try:
+        assert dispatched.wait(3)
+        waits._snapshot()
+        snapshot = next(payload for event, payload in snapshots if event == "DB_WAIT_SNAPSHOT")
+        observed = next(operation for operation in snapshot["operations"] if operation.get("source") == "nurse_order_mark")
+        assert observed["write_step"] == "transfusion_delete"
+        assert not any(row["metric"] == "sqlite_write_transaction_diagnostic" for row in events)
+    finally:
+        resume.set()
+        writer.join(3)
+
+    assert not writer.is_alive()
+    assert failures == []
+    transaction = _transaction_event(events)
+    body = transaction["phases"]["body"]
+    assert {
+        "administration_select", "administration_update", "transfusion_admin_select",
+        "transfusion_delete", "administration_receipt_select",
+    } == set(body["steps"])
+    assert 0 < body["steps"]["transfusion_delete"]["total_ms"] <= body["total_ms"]
+    assert transaction["diagnostic_operation_id"] == observed["operation_id"]
+    assert tuple(conn.execute("SELECT comment, version FROM administrations").fetchone()) == (NURSE_MARK_EXECUTED, 1)
+    for private_value in ("Private patient", "Private medication", "DELETE FROM"):
+        assert private_value not in json.dumps((events, snapshots))
+
+
+def test_fast_nurse_mark_and_cancel_do_not_add_detailed_events(nurse_mark_database, events, monkeypatch):
+    conn, service = nurse_mark_database
+    snapshots = []
+    monkeypatch.setattr(waits, "_emit", lambda event, payload: snapshots.append((event, payload)))
+    monkeypatch.setattr(waits, "THRESHOLD_SEC", 60)
+    monkeypatch.setattr(diagnostics, "SLOW_WRITE_MS", 10_000)
+    service.set_nurse_status(1, NURSE_MARK_EXECUTED, expected_version=0)
+    receipt = service.cancel_nurse_action(1, expected_version=1, return_ack=True)
+    assert receipt["after"]["version"] == 2
+    assert tuple(conn.execute("SELECT comment, version FROM administrations").fetchone()) == ("", 2)
+    assert not any(row["metric"] == "sqlite_write_transaction_diagnostic" for row in events)
+    assert snapshots == []
+
+
+@pytest.fixture
+def file_lock_observations(monkeypatch, events):
+    elapsed = [0.0]
+    monkeypatch.setattr(shared, "record_metric", lambda name, value=None, **fields:
+                        events.append({"metric": name, "value": value, **fields}))
+    monkeypatch.setattr(shared.time, "perf_counter", lambda: elapsed[0])
+
+    def advance(seconds):
+        elapsed[0] += seconds
+
+    return advance, events
+
+
+def test_slow_lock_publication_and_release_share_token(tmp_path, monkeypatch, file_lock_observations):
+    advance, events = file_lock_observations
+    lock = shared.FileWriteLock(str(tmp_path / "db.lock"))
+    publish = lock._publish_staged_payload_exclusive
+
+    def slow_publish(staged_path):
+        advance(1.25)
+        publish(staged_path)
+
+    monkeypatch.setattr(lock, "_publish_staged_payload_exclusive", slow_publish)
+    assert lock.acquire("private owner", "save_vital:123456")
+    assert lock.acquire("private owner", "save_vital:123456")
+    advance(0.25)
+    assert lock.release()
+    assert (tmp_path / "db.lock").is_file()
+    assert lock.release()
+    acquire, release = events
+    assert acquire["metric"] == "sqlite_db_lock_slow_acquire"
+    assert acquire["source"] == "save_vital"
+    assert acquire["acquired"] and not acquire["existing_lock_seen"]
+    assert acquire["value"] == acquire["phases_ms"]["publish"] == 1250
+    assert {"check_existing", "stage_file", "publish"} <= acquire["phases_ms"].keys()
+    assert release["metric"] == "sqlite_db_lock_slow_release"
+    assert acquire["lock_token"] == release["lock_token"]
+    assert release["held_ms"] == 250
+    assert release["released"]
+    assert not list(tmp_path.iterdir())
+    encoded = json.dumps(events)
+    for private in ("private owner", "123456", str(tmp_path)):
+        assert private not in encoded
+
+
+def test_slow_lock_conflict_reports_existing_owner(tmp_path, monkeypatch, file_lock_observations):
+    advance, events = file_lock_observations
+    path = tmp_path / "db.lock"
+    holder = shared.FileWriteLock(str(path))
+    contender = shared.FileWriteLock(str(path))
+    read_payload = contender._try_read_payload
+
+    def slow_read():
+        advance(1.5)
+        return read_payload()
+
+    monkeypatch.setattr(contender, "_try_read_payload", slow_read)
+    assert holder.acquire("private owner", "status_outcome_details:123456")
+    assert not contender.acquire("contender", "save_vital")
+    assert holder.release()
+    conflict = next(row for row in events if row["metric"] == "sqlite_db_lock_slow_acquire")
+    release = next(row for row in events if row["metric"] == "sqlite_db_lock_slow_release")
+    assert not conflict["acquired"] and conflict["existing_lock_seen"]
+    assert conflict["lock_holder_pid"] == shared.os.getpid()
+    assert conflict["lock_holder_host"] == shared.socket.gethostname()
+    assert conflict["lock_holder_source"] == "status_outcome_details"
+    assert conflict["lock_token"] is None
+    assert conflict["lock_holder_token"] == release["lock_token"]
+    assert conflict["phases_ms"]["inspect_existing"] == 1500
+    assert "stage_file" not in conflict["phases_ms"]
+    assert release["held_ms"] == 1500
+
+
+def test_fast_file_lock_has_no_new_events(tmp_path, file_lock_observations):
+    _, events = file_lock_observations
+    lock = shared.FileWriteLock(str(tmp_path / "db.lock"))
+    assert lock.acquire("owner", "save_vital")
+    assert lock.release()
+    assert events == []
+
+
+def test_file_lock_telemetry_failure_does_not_change_ownership(tmp_path, monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("metrics unavailable")
+
+    monkeypatch.setattr(shared, "_SLOW_DB_LOCK_MS", 0)
+    monkeypatch.setattr(shared, "record_metric", broken)
+    path = tmp_path / "db.lock"
+    lock = shared.FileWriteLock(str(path))
+    assert lock.acquire("owner", "save_vital")
+    assert path.is_file()
+    assert lock.release()
+    assert not path.exists()
 
 
 def test_nested_success_does_not_claim_outer_transaction_committed(database, events, monkeypatch):

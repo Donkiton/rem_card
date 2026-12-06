@@ -13,6 +13,7 @@ from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import PatientStatus
 from rem_card.services.concurrency import EXPECTED_ABSENT
+from rem_card.services.patient_status_service import transfer_error_message
 from rem_card.ui.rem_card_sectors.s_print.movement import movement_comment_text
 from rem_card.ui.rem_card_sectors.outcome_dialogs import (
     DEATH_OUTCOME_RECOVERY,
@@ -1053,6 +1054,8 @@ class SectorEvents(BaseSectorWidget):
                     return
                 self._set_status_write_pending(False)
                 outcome_dialog.set_submit_pending(False)
+                if status == PatientStatus.TRANSFERRED and not getattr(exc, "retry_clinical_write", None):
+                    message = transfer_error_message(exc)
                 self._show_status_write_failure(exc, message, dialog=outcome_dialog)
 
             self._set_status_write_pending(True)

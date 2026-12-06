@@ -29,6 +29,7 @@ _cleanup_timer = None
 _stopping = False
 _OWNER_FILE = ".remcard-startup-owner.json"
 _WORKSPACE_NAME = re.compile(r"([1-9]\d*)_[a-z0-9_]{8}\Z")
+_WRITER_BUSY = (False, "database is locked: active clinical writer deferred startup validation", False)
 
 
 def _safe_workspace(workspace: str, root: str) -> bool:
@@ -169,20 +170,30 @@ def _source_state(path: str) -> tuple[dict, dict]:
         return read_admission_state(conn, path), state
 
 
+def _wait_for_writer(lock_path: str) -> bool:
+    deadline = time.monotonic() + 2.0
+    while os.path.exists(lock_path):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def _direct_without_seed(path: str, original: dict, progress, *,
                          fallback_reason: str = "snapshot_busy") -> tuple[bool, str, bool]:
-    """Keep baseline availability when another copier/writer preempts backup."""
+    """Fall back to a live scan only when there is no active writer."""
     from rem_card.app.startup_db_guard import _check_quick_direct
     from rem_card.app.role_admission import file_identity
     from rem_card.app.startup_diagnostics import startup_event
     rotation = os.path.join(os.path.dirname(path), "db_rotation.lock")
     writer = os.path.join(os.path.dirname(path), "db.lock")
-    deadline = time.monotonic() + 2.0
-    while os.path.exists(writer) and time.monotonic() < deadline:
-        time.sleep(0.1)
+    if not _wait_for_writer(writer):
+        return _WRITER_BUSY
     current, _ = _source_state(path)
     if current != original or os.path.exists(rotation):
         return False, "database is locked: source changed before direct check", False
+    if os.path.exists(writer):
+        return _WRITER_BUSY
     if progress:
         progress({"stage": "direct_check"})
     startup_event("startup_snapshot_fallback", reason=fallback_reason, check_mode="direct_without_seed")
@@ -210,12 +221,56 @@ def check_direct_admission(path: str, progress=None) -> tuple[bool, str, bool]:
         return False, f"direct admission unavailable: {exc}", False
 
 
+def _admit_without_seed_on_writer_busy(path: str, cached: dict | None) -> tuple[bool, str, bool]:
+    from rem_card.app.role_admission import ADMISSION_TTL_SEC
+    from rem_card.app.startup_diagnostics import startup_event
+
+    # The guard's existing cancellable retry will start a new snapshot when
+    # there is no valid receipt. A full live scan here would block the writer
+    # the snapshot worker just yielded to.
+    if cached is None:
+        return _WRITER_BUSY
+    state, source = _source_state(path)
+    rotation = os.path.join(os.path.dirname(path), "db_rotation.lock")
+    if (state != cached["admission"] or source["schema_digest"] != cached["schema_digest"]
+            or source["db_cycle"] != cached["state"].get("db_cycle") or os.path.exists(rotation)):
+        return False, "database is locked: source changed after startup snapshot was deferred", False
+    checked_at = float(cached["full_checked_at_epoch"])
+    age = time.time() - checked_at
+    if not 0 <= age < ADMISSION_TTL_SEC:
+        return _WRITER_BUSY
+    startup_event("startup_snapshot_result", sync_mode="cache_admission", cache_hit=True,
+                  full_scan_age_sec=round(age, 3))
+    # No snapshot is passed to the reader. The normal async replica refresh
+    # will publish its own generation when the writer finishes.
+    return True, json.dumps({"admission": state, "snapshot": None,
+                             "full_checked_at_epoch": checked_at, "sync_mode": "cache_admission"}), False
+
+
+def _copy_snapshot_with_writer_wait(message: dict, *, has_cache: bool, stage, pages):
+    from rem_card.app.local_replica_worker import LocalReplicaWriterBusy, _sync_snapshot_with_network_lease
+    from rem_card.app.startup_diagnostics import startup_event
+
+    try:
+        return _sync_snapshot_with_network_lease(message, progress_callback=stage, backup_progress_callback=pages)
+    except LocalReplicaWriterBusy:
+        if has_cache:
+            raise
+        startup_event("startup_snapshot_copy_deferred", reason="writer_busy", error_class="LocalReplicaWriterBusy")
+        stage("writer_wait")
+        writer = os.path.join(os.path.dirname(message["central_db_path"]), "db.lock")
+        if not _wait_for_writer(writer):
+            return None
+        # A writer may arrive between the final probe and the first copy step.
+        return _sync_snapshot_with_network_lease(message, progress_callback=stage, backup_progress_callback=pages)
+
+
 def check_snapshot(path: str, workspace: str, *, lease_duration_sec: float = 183.0,
                    progress: Callable[[dict], None] | None = None,
                    use_cache: bool = True) -> tuple[bool, str, bool]:
     """Run in a killable child; never migrate, recover or write clinical data."""
     from rem_card.app.local_replica_worker import (
-        _sync_snapshot_with_network_lease, LocalReplicaWriterBusy,
+        LocalReplicaWriterBusy,
         LocalReplicaRotationBusy, LocalReplicaSnapshotBusy, LocalReplicaDestinationError,
         _local_destination,
     )
@@ -233,6 +288,7 @@ def check_snapshot(path: str, workspace: str, *, lease_duration_sec: float = 183
             progress({"stage": "backup", "remaining": remaining, "total": total})
 
     snapshot_path = os.path.join(workspace, "validated.db")
+    cached = None
     try:
         stage("source_probe")
         with startup_span("startup_source_probe", target="central_medical"):
@@ -266,10 +322,9 @@ def check_snapshot(path: str, workspace: str, *, lease_duration_sec: float = 183
                 "require_snapshot": True,
             })
         with startup_span("startup_snapshot_copy", target="central_medical"):
-            result = _sync_snapshot_with_network_lease(
-                sync_message,
-                progress_callback=stage, backup_progress_callback=pages,
-            )
+            result = _copy_snapshot_with_writer_wait(sync_message, has_cache=cached is not None, stage=stage, pages=pages)
+            if result is None:
+                return _WRITER_BUSY
         # Backup API already quick_checked, checkpointed, closed and fsynced the
         # local snapshot. Verify its schema/cycle against the live source too.
         stage("source_confirmation")
@@ -334,13 +389,18 @@ def check_snapshot(path: str, workspace: str, *, lease_duration_sec: float = 183
         return True, json.dumps({"admission": after, "snapshot": manifest,
                                  "full_checked_at_epoch": full_checked_at_epoch,
                                  "sync_mode": sync_mode}), False
-    except (LocalReplicaWriterBusy, LocalReplicaSnapshotBusy, LocalReplicaDestinationError) as exc:
-        # One bounded attempt at the original direct full check. It can hold a
-        # read lock like the old startup path, but avoids starving role entry
-        # behind the optional background copier. No stale seed is published.
+    except LocalReplicaWriterBusy:
+        startup_event("startup_snapshot_copy_deferred", reason="writer_busy",
+                      error_class="LocalReplicaWriterBusy")
         try:
-            reason = ("local_destination_unavailable" if isinstance(exc, LocalReplicaDestinationError)
-                      else "writer_busy" if isinstance(exc, LocalReplicaWriterBusy) else "snapshot_busy")
+            return _admit_without_seed_on_writer_busy(path, cached)
+        except Exception as exc:
+            return False, f"cached admission unavailable: {exc}", False
+    except (LocalReplicaSnapshotBusy, LocalReplicaDestinationError) as exc:
+        # If copying is unavailable for another reason, a direct check can
+        # preserve role entry when no current writer needs the shared file.
+        try:
+            reason = "local_destination_unavailable" if isinstance(exc, LocalReplicaDestinationError) else "snapshot_busy"
             startup_event("startup_snapshot_copy_deferred", reason=reason, error_class=type(exc).__name__)
             return _direct_without_seed(path, before, progress, fallback_reason=reason)
         except Exception as exc:

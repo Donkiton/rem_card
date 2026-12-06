@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QDialog
 
 from rem_card.data.dto.remcard_dto import PatientStatus
 from rem_card.services.concurrency import EXPECTED_ABSENT
+from rem_card.services.patient_status_service import transfer_error_message
 from rem_card.ui.rem_card_sectors.outcome_dialogs import TransferOutcomeDialog
 from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
@@ -17,6 +18,11 @@ def open_recovery_transfer_dialog(parent, remcard_service, patient, on_finished:
     admission_id = int(getattr(patient, "id", 0) or 0)
     if not status_service or not admission_id:
         CustomMessageBox.warning(parent, "Перевод", "Не удалось определить пациента или сервис статусов.")
+        return False
+
+    is_pending = getattr(status_service, "is_transfer_pending", None)
+    if callable(is_pending) and is_pending(admission_id):
+        CustomMessageBox.information(parent, "Перевод", "Перевод пациента уже сохраняется.")
         return False
 
     try:
@@ -57,6 +63,7 @@ def open_recovery_transfer_dialog(parent, remcard_service, patient, on_finished:
             parent, exc, message="Не удалось зафиксировать перевод.",
             refresh=lambda: refresh_clinical_write_context(remcard_service, finish, admission_id),
             retry=getattr(exc, "retry_clinical_write", None),
+            fallback=lambda error: CustomMessageBox.warning(parent, "Перевод", transfer_error_message(error)),
         )
 
     if hasattr(status_service, "enqueue_change_status_with_outcome_details"):

@@ -370,6 +370,9 @@ class ClinicalWriteCoordinator:
         options.setdefault("write_budget_ms", 10000)
         if clinical_transaction:
             options["clinical_transaction"] = True
+            begin_timeouts = options.get("begin_busy_timeouts_ms", {})
+            if row["description"].startswith("status_outcome:") and "status_outcome_details" in begin_timeouts:
+                options["begin_busy_timeouts_ms"] = {**begin_timeouts, row["description"]: begin_timeouts["status_outcome_details"]}
         return self.db.run_write_operation(guarded, source=row["description"], write_options=options)
 
     @staticmethod

@@ -4,7 +4,9 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
 from ..dto.remcard_dto import PatientStatus, PatientStatusEventDTO
+from rem_card.app.db_availability import DatabaseUnavailableError
 from rem_card.app.logger import logger
+from rem_card.app.sqlite_shared import SQLiteBeginBusyError, SQLiteTransactionCleanupError
 from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError, DATA_CONFLICT_MESSAGE, assert_revision_matches
 from .sync_cursor import is_cursor_newer, make_sync_cursor, normalize_sync_cursor
 
@@ -1345,7 +1347,9 @@ class PatientStatusDAO:
         except DataConflictError:
             raise
         except Exception as e:
-            if self._propagate_clinical_failure():
+            if self._propagate_clinical_failure() or new_status == PatientStatus.TRANSFERRED and isinstance(
+                e, (DatabaseUnavailableError, SQLiteBeginBusyError, SQLiteTransactionCleanupError, OSError)
+            ):
                 raise
             logger.error(
                 "[StatusDAO] Error changing final status for admission %s: %s",

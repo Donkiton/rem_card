@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,6 +87,54 @@ def test_next_startup_reuses_persisted_validated_master(source):
     assert second["snapshot"]["source_stamp"] == first["snapshot"]["source_stamp"]
     with closing(sqlite3.connect(second["snapshot"]["path"])) as conn:
         assert conn.execute("SELECT value FROM example").fetchone() == ("sample",)
+
+
+def test_writer_busy_uses_original_admission_without_publishing_a_replica(source, monkeypatch):
+    from rem_card.app import startup_db_guard as guard
+    from rem_card.app.sqlite_shared import FileWriteLock
+
+    first = checked(source)
+    lock = FileWriteLock(str(source.with_name("db.lock")))
+    assert lock.acquire("synthetic-nurse", "nurse_order_mark")
+    monkeypatch.setattr(guard, "_check_quick_direct", lambda *a, **k: pytest.fail("live check"))
+    try:
+        # A normal committed clinical change can leave the cached reader
+        # behind but still permits reusing the original health admission.
+        with closing(sqlite3.connect(source)) as conn, conn:
+            conn.execute("UPDATE example SET value='changed' WHERE id=1")
+        result = checked(source)
+    finally:
+        assert lock.release()
+    assert result["sync_mode"] == "cache_admission"
+    assert result["admission"] == first["admission"]
+    assert result["full_checked_at_epoch"] == first["full_checked_at_epoch"]
+    assert result["snapshot"] is None
+
+
+@pytest.mark.parametrize("change", ["schema", "cycle", "rotation", "expiry"])
+def test_writer_busy_never_admits_if_receipt_became_invalid(source, monkeypatch, change):
+    from rem_card.app import local_replica_worker as worker, startup_db_guard as guard
+
+    first = checked(source)
+
+    def writer_became_busy(*args, **kwargs):
+        with closing(sqlite3.connect(source)) as conn, conn:
+            if change == "schema":
+                conn.execute("CREATE TABLE replaced(value TEXT)")
+            if change == "cycle":
+                conn.execute("UPDATE meta SET value='cycle-b' WHERE key='db_cycle_started_at'")
+        if change == "rotation":
+            source.with_name("db_rotation.lock").touch()
+        if change == "expiry":
+            monkeypatch.setattr(snapshots, "time", SimpleNamespace(
+                time=lambda: first["full_checked_at_epoch"] + ADMISSION_TTL_SEC))
+        raise worker.LocalReplicaWriterBusy()
+
+    monkeypatch.setattr(worker, "_sync_snapshot_with_network_lease", writer_became_busy)
+    monkeypatch.setattr(guard, "_check_quick_direct", lambda *a, **k: pytest.fail("live check"))
+    ok, result, corrupt = snapshots.check_snapshot(str(source), snapshots.create_workspace())
+    assert not ok and not corrupt
+    assert "database is locked" in result
 
 
 def test_unchanged_warm_entry_preserves_the_authenticated_master(source):
