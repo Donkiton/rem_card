@@ -338,6 +338,8 @@ class SnapshotWorkerLifecycleMixin:
         )
 
     def _should_preserve_local_cell_draft(self, snapshot) -> bool:
+        if self._submitted_local_draft is not None:
+            return True
         if self._has_local_draft_changes():
             self._local_cell_draft_guard = True
             return True

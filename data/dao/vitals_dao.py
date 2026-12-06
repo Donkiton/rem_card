@@ -3,7 +3,9 @@ from datetime import datetime, timedelta
 
 from ..dto.remcard_dto import VitalDTO
 from rem_card.app.logger import logger
-from rem_card.services.concurrency import DataConflictError, DATA_CONFLICT_MESSAGE, assert_revision_matches
+from rem_card.services.concurrency import (
+    DataConflictError, DATA_CONFLICT_MESSAGE, assert_new_row_expected, assert_revision_matches,
+)
 from .sync_cursor import is_cursor_newer, make_sync_cursor, normalize_sync_cursor
 from rem_card.services.vital_undo import vital_change
 
@@ -12,7 +14,7 @@ class VitalsDAO:
     def __init__(self, db_manager):
         self.db = db_manager
 
-    def add_vital(self, dto: VitalDTO, expected_revision: Optional[int] = None):
+    def add_vital(self, dto: VitalDTO, expected_revision: Optional[int] = None, *, expected_vital_id: int | None = None):
         """Insert or update vitals row for the same minute (admission_id + minute)."""
         target_minute = dto.timestamp.strftime("%Y-%m-%d %H:%M")
         check_query = """
@@ -25,6 +27,8 @@ class VitalsDAO:
         last_modified_by = dto.last_modified_by if dto.last_modified_by else "doctor"
 
         if row:
+            if expected_vital_id is not None and int(row["id"]) != expected_vital_id:
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
             old_revision = int(row["revision"] or 0)
             assert_revision_matches(old_revision, expected_revision)
             logger.debug(
@@ -72,8 +76,9 @@ class VitalsDAO:
             dto.id = row["id"]
             dto.revision = old_revision + 1
         else:
-            if expected_revision is not None:
+            if expected_vital_id is not None:
                 raise DataConflictError(DATA_CONFLICT_MESSAGE)
+            assert_new_row_expected(expected_revision)
             logger.debug(
                 "Inserting new vitals for admission_id=%s at %s. Values: sys=%s, dia=%s, pulse=%s, temp=%s, spo2=%s, rr=%s, cvp=%s",
                 dto.admission_id,

@@ -95,25 +95,32 @@ class BalanceGridWidget(QTableWidget):
         # 2. Умное обновление данных без clearContents()
         for col in range(24):
             hour = (col + 8) % 24
-            data = hourly_data.get(hour, {})
-            for row, key in enumerate(self.rows_map):
-                val = data.get(key, 0)
-                new_text = f"{int(val)}" if val > 0 else ""
-                
-                existing_item = self.item(row, col)
-                if existing_item:
-                    if existing_item.text() != new_text:
-                        existing_item.setText(new_text)
-                else:
-                    item = QTableWidgetItem(new_text)
-                    item.setTextAlignment(Qt.AlignCenter)
-                    self.setItem(row, col, item)
+            self._apply_column(col, hourly_data.get(hour, {}))
 
         # 3. Восстанавливаем выделение
         if curr_row >= 0 and curr_col >= 0:
             self.setCurrentCell(curr_row, curr_col)
             
         self.blockSignals(False)
+
+    def update_hour(self, hour, values):
+        previously_blocked = self.blockSignals(True)
+        try:
+            self._apply_column((hour - 8) % 24, values)
+        finally:
+            self.blockSignals(previously_blocked)
+
+    def _apply_column(self, column, values):
+        for row, key in enumerate(self.rows_map):
+            value = values.get(key, 0)
+            text = str(int(value)) if value > 0 else ""
+            item = self.item(row, column)
+            if item is None:
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignCenter)
+                self.setItem(row, column, item)
+            elif item.text() != text:
+                item.setText(text)
                     
     def get_selected_info(self):
         """Возвращает (row_key, hour, current_value) для выделенной ячейки."""

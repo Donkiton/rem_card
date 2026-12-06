@@ -8,6 +8,8 @@ from PySide6.QtGui import QPainter, QBrush, QPixmap, QIcon
 
 from rem_card.ui.styles.theme import STYLE_CUSTOM_DIALOG
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
+from rem_card.services.clinical_write import clinical_write
 
 class ToggleSwitch(QCheckBox):
     """Кастомный переключатель-ползунок."""
@@ -342,12 +344,12 @@ class VitalSettingsDialog(QDialog):
             return
 
         new_settings["__dirty_fields"] = dirty_fields
+        new_settings["__expected_fields"] = {key: self._loaded_settings[key] for key in dirty_fields}
             
         from datetime import datetime
         dt = datetime.strptime(self.date_str, "%Y-%m-%d")
 
-        self.btn_ok.setEnabled(False)
-        self.btn_cancel.setEnabled(False)
+        operation = clinical_write(self.service, "save_vital_settings", self.admission_id, dt, new_settings)
 
         def on_success(_):
             self.settings_saved.emit()
@@ -356,11 +358,18 @@ class VitalSettingsDialog(QDialog):
         def on_error(exc):
             self.btn_ok.setEnabled(True)
             self.btn_cancel.setEnabled(True)
-            CustomMessageBox.critical(self, "Ошибка", f"Не удалось сохранить настройки: {exc}")
+            show_clinical_write_failure(
+                self, exc, message="Не удалось сохранить настройки витальных показателей.",
+                refresh=lambda: refresh_clinical_write_context(self.service, self.load_settings),
+                retry=submit, discard=operation.discard,
+            )
 
-        self.service.enqueue_write(
-            description=f"save_vital_settings:{self.admission_id}:{self.date_str}",
-            operation=lambda: self.service.save_vital_settings(self.admission_id, dt, new_settings),
-            on_success=on_success,
-            on_error=on_error,
-        )
+        def submit():
+            self.btn_ok.setEnabled(False)
+            self.btn_cancel.setEnabled(False)
+            self.service.enqueue_write(
+                description=f"save_vital_settings:{self.admission_id}:{self.date_str}",
+                operation=operation, on_success=on_success, on_error=on_error,
+            )
+
+        submit()

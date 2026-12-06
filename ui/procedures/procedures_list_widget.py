@@ -74,6 +74,9 @@ class ProceduresListWidget(QTableWidget):
         self._procedures = list(procedures or [])
         self._populate(self._sorted_procedures())
 
+    def displayed_revision(self, procedure_id):
+        return next((int(item.revision or 0) for item in self._procedures if item.id == procedure_id), None)
+
     def _populate(self, procedures):
         self.setRowCount(0)
         for row_idx, procedure in enumerate(procedures or []):

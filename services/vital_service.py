@@ -9,6 +9,7 @@ from .shift_service import ShiftService
 from .vital_validation import validate_vital_dto
 from .vital_undo import undo_vital_change
 from .vital_context import vital_context_bounds
+from .concurrency import DATA_CONFLICT_MESSAGE, DataConflictError
 
 
 class CardVitalStatusError(ValueError):
@@ -69,8 +70,11 @@ class VitalService:
         dirty_fields = [
             field for field in dirty_fields_raw if field in self.VITAL_SETTINGS_KEYS
         ] if isinstance(dirty_fields_raw, list) else None
+        expected_fields = settings.get("__expected_fields") or {}
+        db = self.vitals_dao.db
+        transaction_active = getattr(db, "_in_current_thread_remcard_transaction", lambda: False)()
 
-        with self.vitals_dao.db.remcard_transaction():
+        with db.remcard_transaction():
             current_settings = self.vitals_dao.get_vital_settings(admission_id, date_str) or {
                 "ad": 1,
                 "pulse": 1,
@@ -79,6 +83,9 @@ class VitalService:
                 "rr": 0,
                 "cvp": 0,
             }
+            if any(int(current_settings.get(field, 0)) != int(expected_fields[field])
+                   for field in (dirty_fields or ()) if field in expected_fields):
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
 
             if dirty_fields:
                 merged_settings = dict(current_settings)
@@ -91,7 +98,11 @@ class VitalService:
             self.vitals_dao.save_vital_settings(admission_id, date_str, merged_settings)
 
         with self._settings_cache_lock:
-            self._settings_cache[(admission_id, date_str)] = merged_settings.copy()
+            if transaction_active:
+                self._settings_cache.pop((admission_id, date_str), None)
+                self._settings_cache_generation += 1
+            else:
+                self._settings_cache[(admission_id, date_str)] = merged_settings.copy()
 
     def get_vitals(self, admission_id: int, date: datetime) -> List[VitalDTO]:
         start, end = self.get_effective_bounds(admission_id, date)
@@ -116,13 +127,15 @@ class VitalService:
         shift_date: Optional[datetime] = None,
         force: bool = False,
         expected_revision: Optional[int] = None,
+        *, expected_vital_id: int | None = None,
     ):
         validate_vital_dto(dto)
         is_ok, msg = self.validate_timestamp(dto.admission_id, dto.timestamp, shift_date, force)
         if not is_ok:
             raise ValueError(msg)
         with self.vitals_dao.db.remcard_transaction():
-            return self.vitals_dao.add_vital(dto, expected_revision=expected_revision)
+            identity = {"expected_vital_id": expected_vital_id} if expected_vital_id is not None else {}
+            return self.vitals_dao.add_vital(dto, expected_revision=expected_revision, **identity)
 
     def add_vital_from_card(
         self,
@@ -132,6 +145,7 @@ class VitalService:
         force: bool,
         allow_inactive: bool,
         expected_revision: Optional[int] = None,
+        expected_vital_id: int | None = None,
     ):
         validate_vital_dto(dto)
         is_ok, message = self.validate_timestamp(dto.admission_id, dto.timestamp, shift_date, force=True)
@@ -155,7 +169,8 @@ class VitalService:
                         "Пациент в операционной или вне отделения. Ввод витальных функций невозможен.",
                         next_active_at,
                     )
-            return self.vitals_dao.add_vital(dto, expected_revision=expected_revision)
+            identity = {"expected_vital_id": expected_vital_id} if expected_vital_id is not None else {}
+            return self.vitals_dao.add_vital(dto, expected_revision=expected_revision, **identity)
 
     def undo_vital_change(self, change):
         with self.vitals_dao.db.remcard_transaction() as cursor:

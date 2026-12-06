@@ -2,6 +2,7 @@ from rem_card.ui.styles.theme_runtime import set_widget_style
 import inspect
 from collections import OrderedDict
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import show_clinical_write_failure, show_detached_clinical_write_failure
 from datetime import datetime, timedelta
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                              QPushButton, QScrollArea, QFrame, QLineEdit, QDateTimeEdit, QApplication, QDialog)
@@ -11,6 +12,7 @@ from rem_card.ui.shared.base_sector import BaseSectorWidget
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import PatientStatus
+from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.ui.rem_card_sectors.s_print.movement import movement_comment_text
 from rem_card.ui.rem_card_sectors.outcome_dialogs import (
     DEATH_OUTCOME_RECOVERY,
@@ -53,6 +55,7 @@ class SectorEvents(BaseSectorWidget):
         self._outcome_context_request = None
         self._current_status = None
         self._status_write_pending = False
+        self._write_context_generation = 0
         self._snapshot_cache = OrderedDict()
         self._refresh_generation = 0
         self._refresh_worker = None
@@ -247,6 +250,7 @@ class SectorEvents(BaseSectorWidget):
     def set_patient(self, admission_id, status_service):
         context_changed = admission_id != self.admission_id or status_service is not self.status_service
         if context_changed:
+            self._reset_status_write_context()
             self._invalidate_refresh_context()
             self._displayed_snapshot = None
             self._committed_snapshot_version = 0
@@ -263,6 +267,7 @@ class SectorEvents(BaseSectorWidget):
         """Устанавливает временные границы для фильтрации событий."""
         context_changed = shift_start != self.shift_start or shift_end != self.shift_end
         if context_changed:
+            self._reset_status_write_context()
             self._invalidate_refresh_context()
             self._displayed_snapshot = None
             self._committed_snapshot_version = 0
@@ -316,11 +321,27 @@ class SectorEvents(BaseSectorWidget):
         return (int(self.admission_id), shift_start, shift_end, str(self.role or ""))
 
     def _movement_context(self):
-        return self.status_service, self._cache_key()
+        return self.status_service, self._cache_key(), self._write_context_generation
+
+    def _reset_status_write_context(self):
+        self._write_context_generation += 1
+        self._set_status_write_pending(False)
+        self._is_editing_time = False
 
     def _displayed_current_event(self):
         snapshot = self._displayed_snapshot or {}
         return snapshot.get("current_status")
+
+    @staticmethod
+    def _status_event_expectation(event):
+        if event is None:
+            return EXPECTED_ABSENT, None
+        return int(getattr(event, "id", 0) or 0), int(getattr(event, "revision", 0) or 0)
+
+    @staticmethod
+    def _visible_rollback_event(snapshot, events):
+        latest = snapshot.get("latest_event", events[-1] if events else None)
+        return latest if latest in events else None
 
     def card_snapshot_is_current(self, admission_id, snapshot):
         version = int(snapshot.get("version") or snapshot.get("change_id") or 0)
@@ -641,6 +662,7 @@ class SectorEvents(BaseSectorWidget):
         total_events = len(events) if is_archive else snapshot.get("total_events", len(events))
         self.btn_rollback.setEnabled(
             total_events > 1 and not self._status_write_pending
+            and self._visible_rollback_event(snapshot, events) is not None
             and (not is_archive or can_rollback_late_outcome)
         )
 
@@ -748,6 +770,7 @@ class SectorEvents(BaseSectorWidget):
 
     def closeEvent(self, event):
         self._refresh_closed = True
+        self._reset_status_write_context()
         self._invalidate_refresh_context()
         super().closeEvent(event)
 
@@ -832,6 +855,9 @@ class SectorEvents(BaseSectorWidget):
             self._restore_status_button_state()
             return
         self._restore_status_button_state()
+        if self._displayed_snapshot is None:
+            self.refresh(force=True)
+            return
         
         r_text = self.edit_reason_text.text()
 
@@ -839,21 +865,21 @@ class SectorEvents(BaseSectorWidget):
             self._handle_structured_outcome(status, r_text)
             return
 
+        current_event = self._displayed_current_event()
+        expected_active_event_id, expected_active_revision = self._status_event_expectation(current_event)
+        if current_event is not None and current_event.status == status:
+            self._handle_already_current_status(status)
+            return
+
         if hasattr(self.status_service, "enqueue_change_status"):
-            current_event = self._displayed_current_event()
-            expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
-            expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
-            if current_event is not None and getattr(current_event, "status", None) == status:
-                self._handle_already_current_status(status)
-                return
             context = self._movement_context()
+            admission_id = self.admission_id
             self._set_status_write_pending(True)
 
             def on_success(result):
-                self._set_status_write_pending(False)
                 if context != self._movement_context():
-                    self.refresh(force=True)
                     return
+                self._set_status_write_pending(False)
                 if result:
                     self.edit_reason_text.clear()
                     self._schedule_post_status_refresh()
@@ -862,11 +888,11 @@ class SectorEvents(BaseSectorWidget):
                     CustomMessageBox.warning(self, "Ошибка", "Не удалось изменить статус пациента.")
 
             def on_error(exc):
-                self._set_status_write_pending(False)
-                self.refresh(force=True)
                 if context != self._movement_context():
+                    self._show_detached_status_write_failure(exc, "Не удалось изменить статус пациента.", admission_id)
                     return
-                CustomMessageBox.warning(self, "Ошибка", f"Ошибка смены статуса: {exc}")
+                self._set_status_write_pending(False)
+                self._show_status_write_failure(exc, "Не удалось изменить статус пациента.")
 
             self.status_service.enqueue_change_status(
                 self.admission_id,
@@ -886,12 +912,6 @@ class SectorEvents(BaseSectorWidget):
             )
             return
 
-        current_event = self._displayed_current_event()
-        expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
-        expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
-        if current_event is not None and getattr(current_event, "status", None) == status:
-            self._handle_already_current_status(status)
-            return
         if self.status_service.change_status(
             self.admission_id,
             status,
@@ -984,6 +1004,7 @@ class SectorEvents(BaseSectorWidget):
             if movement_context != self._movement_context():
                 outcome_dialog.reject()
                 return None
+            admission_id = self.admission_id
             payload = dict(payload or {})
             event_time = payload.get("event_time")
             reason_text = payload.get("reason_text")
@@ -993,17 +1014,15 @@ class SectorEvents(BaseSectorWidget):
             is_cpr_recovery = payload.get("record_kind") == DEATH_OUTCOME_RECOVERY
             clinical_time = payload.get("clinical_time")
             recovery_time = payload.get("recovery_time") or event_time
-            expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
-            expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
+            expected_active_event_id, expected_active_revision = self._status_event_expectation(current_event)
             expected_admission_revision = int(context.get("revision") or 0) if context else None
 
             def on_success(result):
-                self._set_status_write_pending(False)
-                outcome_dialog.set_submit_pending(False)
                 if movement_context != self._movement_context():
                     outcome_dialog.reject()
-                    self.refresh(force=True)
                     return
+                self._set_status_write_pending(False)
+                outcome_dialog.set_submit_pending(False)
                 if result:
                     self.edit_reason_text.clear()
                     outcome_dialog.accept()
@@ -1026,14 +1045,15 @@ class SectorEvents(BaseSectorWidget):
                 CustomMessageBox.warning(outcome_dialog, "Ошибка", message)
 
             def on_error(exc):
-                self._set_status_write_pending(False)
-                outcome_dialog.set_submit_pending(False)
-                self.refresh(force=True)
+                action_name = "СЛР" if is_cpr_recovery else "исхода"
+                message = f"Не удалось сохранить данные {action_name}."
                 if movement_context != self._movement_context():
                     outcome_dialog.reject()
+                    self._show_detached_status_write_failure(exc, message, admission_id)
                     return
-                action_name = "СЛР" if is_cpr_recovery else "исхода"
-                CustomMessageBox.warning(outcome_dialog, "Ошибка", f"Ошибка фиксации {action_name}: {exc}")
+                self._set_status_write_pending(False)
+                outcome_dialog.set_submit_pending(False)
+                self._show_status_write_failure(exc, message, dialog=outcome_dialog)
 
             self._set_status_write_pending(True)
             outcome_dialog.set_submit_pending(True)
@@ -1245,25 +1265,29 @@ class SectorEvents(BaseSectorWidget):
 
         if hasattr(self.status_service, "enqueue_update_event_bounds"):
             context = self._movement_context()
+            admission_id = self.admission_id
             self._set_status_write_pending(True)
             expected_revision = int(getattr(event_dto, "revision", 0) or 0)
 
             def on_success(result):
+                if context != self._movement_context():
+                    return
                 self._set_status_write_pending(False)
                 self._is_editing_time = False
-                if result and context == self._movement_context():
+                if result:
                     self._schedule_post_status_refresh()
                     return
                 self.refresh(force=True)
-                if context == self._movement_context():
-                    CustomMessageBox.warning(self, "Ошибка линейности времени", "Невозможно изменить время: это приведет к наложению событий.\n\nПроверьте линейность движения и пересечения с другими случаями СЛР или исходом смерти.")
+                CustomMessageBox.warning(self, "Ошибка линейности времени", "Невозможно изменить время: это приведет к наложению событий.\n\nПроверьте линейность движения и пересечения с другими случаями СЛР или исходом смерти.")
 
             def on_error(exc):
+                message = "Не удалось сохранить изменения события."
+                if context != self._movement_context():
+                    self._show_detached_status_write_failure(exc, message, admission_id)
+                    return
                 self._set_status_write_pending(False)
                 self._is_editing_time = False
-                self.refresh(force=True)
-                if context == self._movement_context():
-                    CustomMessageBox.warning(self, "Ошибка", f"Не удалось сохранить изменения события: {exc}")
+                self._show_status_write_failure(exc, message)
 
             self.status_service.enqueue_update_event_bounds(
                 event_dto.id,
@@ -1299,26 +1323,35 @@ class SectorEvents(BaseSectorWidget):
             CustomMessageBox.warning(self, "Ошибка линейности времени", "Невозможно изменить время: это приведет к наложению событий.\n\nПроверьте линейность движения и пересечения с другими случаями СЛР или исходом смерти.")
 
     def on_rollback_clicked(self):
-        if not self.admission_id or not self.status_service:
+        if not self.admission_id or not self.status_service or self._displayed_snapshot is None:
             return
-        
+        context = self._movement_context()
+        current_event = self._displayed_current_event()
+        events = self._displayed_snapshot.get("events") or []
+        latest_event = self._visible_rollback_event(self._displayed_snapshot, events)
+        if latest_event is None:
+            return
+        expected_active_event_id, expected_active_revision = self._status_event_expectation(current_event)
+        expected_latest_event_id, expected_latest_revision = self._status_event_expectation(latest_event)
+        expected = {
+            "expected_active_event_id": expected_active_event_id,
+            "expected_active_revision": expected_active_revision,
+            "expected_latest_event_id": expected_latest_event_id,
+            "expected_latest_revision": expected_latest_revision,
+        }
         reply = self._show_question(
             "Вы уверены, что хотите отменить последнее изменение статуса и вернуться к предыдущему?"
         )
-        
-        if reply == CustomMessageBox.Yes:
+
+        if reply == CustomMessageBox.Yes and context == self._movement_context() and not self._status_write_pending:
             if hasattr(self.status_service, "enqueue_rollback_last_status"):
-                current_event = self._displayed_current_event()
-                context = self._movement_context()
+                admission_id = self.admission_id
                 self._set_status_write_pending(True)
-                expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
-                expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
 
                 def on_success(result):
-                    self._set_status_write_pending(False)
                     if context != self._movement_context():
-                        self.refresh(force=True)
                         return
+                    self._set_status_write_pending(False)
                     if result:
                         self._schedule_post_status_refresh()
                     else:
@@ -1326,19 +1359,20 @@ class SectorEvents(BaseSectorWidget):
                         CustomMessageBox.warning(self, "Ошибка", "Не удалось отменить перемещение (возможно, это начальный статус).")
 
                 def on_error(exc):
-                    self._set_status_write_pending(False)
-                    self.refresh(force=True)
                     if context != self._movement_context():
+                        self._show_detached_status_write_failure(
+                            exc, "Не удалось отменить изменение статуса.", admission_id,
+                        )
                         return
-                    CustomMessageBox.warning(self, "Ошибка", f"Ошибка отката статуса: {exc}")
+                    self._set_status_write_pending(False)
+                    self._show_status_write_failure(exc, "Не удалось отменить изменение статуса.")
 
                 self.status_service.enqueue_rollback_last_status(
                     self.admission_id,
                     **self._supported_kwargs(
                         self.status_service.enqueue_rollback_last_status,
                         {
-                            "expected_active_event_id": expected_active_event_id,
-                            "expected_active_revision": expected_active_revision,
+                            **expected,
                             "on_success": on_success,
                             "on_error": on_error,
                         },
@@ -1346,13 +1380,12 @@ class SectorEvents(BaseSectorWidget):
                 )
                 return
 
-            current_event = self._displayed_current_event()
-            expected_active_event_id = int(getattr(current_event, "id", 0) or 0) if current_event else None
-            expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
             if self.status_service.rollback_last_status(
                 self.admission_id,
-                expected_active_event_id=expected_active_event_id,
-                expected_active_revision=expected_active_revision,
+                **self._supported_kwargs(
+                    self.status_service.rollback_last_status,
+                    expected,
+                ),
             ):
                 self.refresh(force=True)
                 self.status_changed.emit()
@@ -1376,3 +1409,32 @@ class SectorEvents(BaseSectorWidget):
     def set_content(self, widget):
         """Установка виджета в BaseSectorWidget"""
         super().set_content(widget)
+
+    def _show_status_write_failure(self, error, message, *, dialog=None):
+        def refresh():
+            db = getattr(getattr(self.status_service, "status_dao", None), "db", None)
+            prefer_fresh = getattr(db, "prefer_fresh_clinical_reads", None)
+            if callable(prefer_fresh):
+                prefer_fresh()
+            self.refresh(force=True)
+
+        submit_again = getattr(error, "retry_clinical_write", None)
+
+        def retry():
+            self._set_status_write_pending(True)
+            if dialog is not None:
+                dialog.set_submit_pending(True)
+            if not submit_again():
+                self._set_status_write_pending(False)
+                if dialog is not None:
+                    dialog.set_submit_pending(False)
+
+        show_clinical_write_failure(
+            dialog or self, error, message=message, refresh=refresh,
+            retry=retry if callable(submit_again) else None,
+            discard=getattr(error, "discard_clinical_write", None),
+        )
+
+    def _show_detached_status_write_failure(self, error, message, admission_id):
+        if not self._refresh_closed:
+            show_detached_clinical_write_failure(self, error, message=message, admission_id=admission_id)

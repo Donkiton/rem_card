@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from rem_card.ui.shared.balance_snapshot_sync import BalanceSnapshotSync
+from rem_card.ui.shared.orders_balance_adapter import read_local_oral_balance_state
 from copy import deepcopy
 from rem_card.app.logger import logger
 from .constants import CARD_CACHE_CHANGE_ENTITIES, EMERGENCY_NOTICE_FORCE_PREFIX, LAB_ORDER_CHANGE_ENTITIES, LOCAL_ORDER_FORCE_PREFIXES, ORDER_CHANGE_ENTITIES, VITALS_CACHE_CHANGE_ENTITIES
@@ -629,15 +630,4 @@ class DoctorLiveSyncMixin:
             return None
         if getattr(widget, "shift_date", None) != self._current_date:
             return None
-        snapshot = getattr(widget, "_snapshot", None)
-        if isinstance(snapshot, dict) and "events" in snapshot and "planned_rows" in snapshot:
-            return (
-                list(snapshot.get("events") or []),
-                list(snapshot.get("planned_rows") or []),
-            )
-        if not hasattr(widget, "_events") and not hasattr(widget, "_plan"):
-            return None
-        return (
-            list(getattr(widget, "_events", []) or []),
-            getattr(widget, "_plan", None),
-        )
+        return read_local_oral_balance_state(widget, getattr(self, "_balance_runtime_cache", None))

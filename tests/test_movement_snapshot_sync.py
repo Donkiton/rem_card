@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, Signal, QCoreApplication, QEvent, QTime, QTi
 from PySide6.QtWidgets import QApplication, QDateTimeEdit, QDialog, QLineEdit, QVBoxLayout
 
 from rem_card.data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
+from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.services.patient_status_service import PatientStatusService
 from rem_card.ui.rem_card_sectors import sector_events as module
 from rem_card.ui.rem_card_sectors.sector_events import SectorEvents
@@ -97,6 +98,62 @@ def test_dispatch_and_undo_use_displayed_revision_and_publish_confirmed_snapshot
     start(sector).complete(restored)
     assert published[-1] == restored
     assert sector._current_status == PatientStatus.ACTIVE
+
+
+def test_empty_movement_snapshot_records_expected_absence(sector):
+    observed = {**snapshot(), "events": [], "current_status": None, "latest_event": None, "total_events": 0}
+    start(sector).complete(observed)
+    submitted = []
+    sector.status_service.enqueue_change_status = lambda *_args, **kwargs: submitted.append(kwargs)
+
+    sector.on_status_btn_clicked(PatientStatus.OUT)
+
+    assert submitted[-1]["expected_active_event_id"] == EXPECTED_ABSENT
+    assert submitted[-1].get("expected_active_revision") is None
+
+
+def test_late_movement_error_keeps_new_visit_pending_and_names_original_card(sector, monkeypatch):
+    service = sector.status_service
+    start(sector).complete(snapshot())
+    submitted, failures = [], []
+    service.enqueue_change_status = lambda *_args, **kwargs: submitted.append(kwargs)
+    monkeypatch.setattr(module, "show_detached_clinical_write_failure",
+                        lambda _widget, error, **kwargs: failures.append((error, kwargs)))
+
+    sector.on_status_btn_clicked(PatientStatus.OR)
+    old_write, = submitted
+    sector.set_patient(2, service)
+    start(sector).complete(snapshot(admission_id=2))
+    sector.on_status_btn_clicked(PatientStatus.OUT)
+    assert len(submitted) == 2 and sector._status_write_pending
+    error = RuntimeError("Отказ записи")
+    old_write["on_error"](error)
+
+    assert failures == [(error, {"message": "Не удалось изменить статус пациента.", "admission_id": 1})]
+    assert sector._status_write_pending
+    assert sector._displayed_snapshot["admission_id"] == 2
+
+
+def test_undo_keeps_visible_event_when_confirmation_receives_live_update(sector, monkeypatch):
+    observed = snapshot(status=PatientStatus.OUT)
+    movement_event = observed["current_status"]
+    movement_event.revision = 4
+    observed["latest_event"] = movement_event
+    start(sector).complete(observed)
+    submitted = []
+    sector.status_service.enqueue_rollback_last_status = lambda *_args, **kwargs: submitted.append(kwargs)
+
+    def update_during_confirmation(*_args):
+        cpr = PatientStatusEventDTO(id=2, admission_id=1, status=PatientStatus.CPR,
+                                    start_time=movement_event.start_time, end_time=movement_event.start_time)
+        sector._apply_snapshot({**observed, "events": [movement_event, cpr], "latest_event": cpr, "version": 2})
+        return module.CustomMessageBox.Yes
+
+    monkeypatch.setattr(sector, "_show_question", update_during_confirmation)
+    sector.on_rollback_clicked()
+
+    assert submitted[-1]["expected_latest_event_id"] == movement_event.id
+    assert submitted[-1]["expected_latest_revision"] == 4
 
 
 def test_transfer_reads_form_context_in_worker_and_prompts_after_committed_snapshot(sector, monkeypatch):

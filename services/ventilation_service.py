@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Optional
 
 from rem_card.app.logger import logger
+from rem_card.services.concurrency import DATA_CONFLICT_MESSAGE, DataConflictError, assert_revision_matches
 from ..data.dao.ventilation_dao import VentilationDAO
 from ..data.dto.remcard_dto import (
     PatientStatus,
@@ -190,8 +191,11 @@ class VentilationService:
         expected_case_revision: Optional[int] = None,
     ) -> VentilationEventDTO:
         case = self.dao.get_case_by_id(case_id)
+        if expected_case_revision is not None and (case is None or not case.is_active):
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
         if not case:
             raise ValueError("Случай ИВЛ не найден.")
+        assert_revision_matches(case.revision, expected_case_revision)
 
         event_type_enum = self._to_event_type(event_type)
         mode_enum = self._to_mode(mode) if mode else None
@@ -266,7 +270,7 @@ class VentilationService:
                     device_type=tube_device_type or "ENDOTRACHEAL_TUBE",
                     location=tube_location,
                 )
-            else:
+            if event_type_enum != VentilationEventType.EXTUBATION:
                 self.dao.bump_case_revision(cursor, case_id)
 
             return event_id

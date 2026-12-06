@@ -172,6 +172,8 @@ class OrdersDAO:
         start_dt: datetime,
         end_dt: datetime,
         only_committed: bool = False,
+        *,
+        cursor=None,
     ) -> List[OrderDTO]:
         if only_committed:
             query = """
@@ -192,10 +194,9 @@ class OrdersDAO:
                   AND COALESCE(status, '') NOT IN ('deleted', 'cancelled')
                 ORDER BY COALESCE(draft_sort_order, sort_order, 0) ASC, DATETIME(created_at) ASC, id ASC
             """
-        rows = self.db.fetch_all_remcard(
-            query,
-            (admission_id, start_dt.isoformat(), end_dt.isoformat()),
-        )
+        params = (admission_id, start_dt.isoformat(), end_dt.isoformat())
+        rows = (self.db.fetch_all_remcard(query, params) if cursor is None
+                else cursor.execute(query, params).fetchall())
         return [self._map_order_row(row) for row in rows]
 
     @staticmethod

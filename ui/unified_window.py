@@ -65,8 +65,6 @@ class UnifiedWindow(QMainWindow):
         # windows do not own the lifetime of the hosting Python process.
         self._exit_guard = None
         self._exit_started = None
-        self._exit_generation = 0
-        self._force_exit_prompt_open = False
         self._lease_release_pending = False
         self._exclusive_release_pending = False
         self._drain_in_flight = False
@@ -99,6 +97,7 @@ class UnifiedWindow(QMainWindow):
         self._requires_fresh_runtime = False
         self._local_runtime_roles = frozenset()
         self._role_exit_dialog = None
+        self._orders_exit_waiting = False
         self._leave_notice = ""
         self._maintenance_deadline = None
         self._maintenance_operation = ""
@@ -873,9 +872,46 @@ class UnifiedWindow(QMainWindow):
         self.refresh_access()
         if self._pending_exit and not self._leaving:
             self.request_role_exit()
+        elif self.role in {"doctor", "nurse"} and getattr(self.container, "runtime_mode", "network") == "network":
+            self._recover_interrupted_writes()
+
+    def _recover_interrupted_writes(self):
+        container = self.container
+        data_service = getattr(container, "data_service", None)
+        recover = getattr(data_service, "recover_clinical_writes", None)
+        if recover is None:
+            return
+        from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+        session_id = self.session_id
+
+        def current():
+            return (self.container is container and self.session_id == session_id
+                    and not self._is_closing and not self._leaving)
+
+        def refresh(admission_id=None):
+            if self.role_window is None:
+                return
+            service = getattr(container, "remcard_service", None)
+            prepare = getattr(service, "prepare_clinical_conflict_refresh", None)
+            if prepare is not None:
+                prepare(admission_id)
+            workplace = self.role_window.doctor_main if self.role == "doctor" else self.role_window.nurse_main
+            if workplace is not None:
+                workplace.auto_refresh(force=True)
+
+        def show(records):
+            if current():
+                show_recovered_writes(self, data_service, records, current, refresh)
+
+        def show_error(_exc):
+            show([{"state": "unreadable"}])
+
+        recover(on_success=show, on_error=show_error)
 
     def request_role_exit(self, force=False):
         if self._pending_exit:
+            if self._defer_clinical_intake_exit(lambda: self.request_role_exit(force=force)):
+                return
             self._begin_application_exit()
         if self._entry_setup_active:
             if self._entry_cancel is not None:
@@ -934,6 +970,10 @@ class UnifiedWindow(QMainWindow):
         defer_outage_exit = getattr(self.role_window, "defer_role_exit_for_runtime_outage", None)
         if callable(defer_outage_exit) and defer_outage_exit(self._finish_runtime_outage):
             return
+        if self._defer_clinical_intake_exit(lambda: self.request_role_exit(force=True)):
+            return
+        if self._defer_role_exit_for_order_save():
+            return
         self._leaving = True
         self._busy = True
         if self._local_operblock:
@@ -972,6 +1012,59 @@ class UnifiedWindow(QMainWindow):
             self._animate_page(self.welcome, "shell", False, lambda: None)
         self._shutdown = SessionShutdown(containers, session_id=self.session_id, role=self.role)
         self._wait_before_drain()
+
+    def _defer_clinical_intake_exit(self, resume):
+        from rem_card.ui.shared.clinical_write_dialog import defer_clinical_intake_exit
+
+        session = self.session_id
+
+        def resume_current():
+            if self.session_id == session and not self._leaving:
+                resume()
+
+        def stay():
+            if self.session_id != session or self._leaving:
+                return
+            self._pending_exit = self._restart = self._update_requested = False
+            if self._exit_started is not None:
+                self._cancel_exit_deadline()
+                self.stack.setEnabled(True)
+                self._status_timer.start()
+                self.show()
+
+        containers = list(self._owned_containers)
+        containers.append(self.container)
+        role_containers = getattr(self.role_window, "iter_runtime_containers", None)
+        if callable(role_containers):
+            containers.extend(role_containers())
+        return defer_clinical_intake_exit(self, containers, resume_current, stay)
+
+    def _defer_role_exit_for_order_save(self):
+        if self._orders_exit_waiting:
+            return True
+        lookup = getattr(self.role_window, "_doctor_orders_widget_for_close", None)
+        orders = lookup() if callable(lookup) else None
+        if not getattr(orders, "has_unjournaled_followup", lambda: False)():
+            return False
+        self._orders_exit_waiting = True
+        session = self.session_id
+
+        def finish(success):
+            orders.localDraftResolutionFinished.disconnect(finish)
+            self._orders_exit_waiting = False
+            if self.session_id != session:
+                return
+            if success:
+                QTimer.singleShot(0, self, lambda: self.request_role_exit(force=True))
+            elif self._pending_exit:
+                self._pending_exit = self._restart = self._update_requested = False
+                self._cancel_exit_deadline()
+                self.stack.setEnabled(True)
+                self._status_timer.start()
+                self.show()
+
+        orders.localDraftResolutionFinished.connect(finish)
+        return True
 
     def _capture_role_threads(self):
         # Capture parentless workers too, before widget.shutdown clears its attributes.
@@ -1540,8 +1633,9 @@ class UnifiedWindow(QMainWindow):
             lifecycle_event("unified_update_launch_failed", error_class=type(exc).__name__)
             completed(False)
 
-        self._async(lambda: launch_unified_update(candidate, wait_for_parent=True, wait_for_window=True),
-                    completed, failed)
+        launch_options = {"breakaway": True} if getattr(self._exit_guard, "handoff_breakaway", False) else {}
+        self._async(lambda: launch_unified_update(candidate, wait_for_parent=True, wait_for_window=True,
+                                                 **launch_options), completed, failed)
 
     def _hide_update_launch_dialog(self):
         if self._update_launch_dialog is not None:
@@ -1641,18 +1735,22 @@ class UnifiedWindow(QMainWindow):
         if self._exit_guard is not None:
             self._exit_guard.set_stage(stage)
 
+    @property
+    def _is_closing(self):
+        # The single-instance server addresses this shell, not the embedded role.
+        return self._pending_exit or self._closing
+
     def _begin_application_exit(self):
         self._pending_exit = True
         if self._exit_started is not None:
             return
         self._exit_started = time.monotonic()
-        self._exit_generation += 1
         if self._exit_guard is not None:
             self._exit_guard.arm("shutdown")
         self._status_timer.stop()
         # Hide immediately, but keep the event loop and runtime alive until
-        # accepted writes, leases and background workers finish. The process
-        # watchdog still bounds shutdown without requiring a visible window.
+        # accepted writes, leases and background workers finish. The next launch
+        # can observe the shutdown independently of this event loop.
         self._transition.cancel()
         self.hide()
         self.stack.setEnabled(False)
@@ -1665,32 +1763,8 @@ class UnifiedWindow(QMainWindow):
         self.statusBar().clearMessage()
         self.statusBar().hide()
 
-    def _offer_force_exit(self):
-        exit_started, guard = self._exit_started, self._exit_guard
-        exit_generation = self._exit_generation
-        if self._force_exit_prompt_open or guard is None or exit_started is None:
-            return
-        self._force_exit_prompt_open = True
-        try:
-            answer = QMessageBox.question(
-                self, "Принудительное закрытие",
-                "Завершение программы ещё выполняется. Закрыть принудительно?\n\n"
-                "Несохранённые изменения и записи без подтверждения могут быть потеряны. "
-                "Обычное завершение ограничено 30 секундами с момента запроса выхода.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            # The modal loop can finish/cancel this exit or start a new one
-            # (for example after a failed updater launch). A stale answer must
-            # never arm another forced exit against the reopened application.
-            if (answer == QMessageBox.Yes and self._pending_exit
-                    and self._exit_started is not None and self._exit_generation == exit_generation
-                    and self._exit_guard is guard and guard.armed):
-                guard.force()
-        finally:
-            self._force_exit_prompt_open = False
-
     def request_application_exit(self, confirmed=False):
         if self._exit_started is not None and not confirmed:
-            self._offer_force_exit()
             return
         if self._leaving:
             self._begin_application_exit()
@@ -1701,17 +1775,18 @@ class UnifiedWindow(QMainWindow):
                                          "Вы действительно хотите выйти из программы?") != QMessageBox.Yes:
                 self._pending_exit = False
                 return
-        self._begin_application_exit()
         if self.container is not None:
+            if self._defer_clinical_intake_exit(lambda: self.request_application_exit(confirmed=True)):
+                return
+            self._begin_application_exit()
             self.request_role_exit(force=True)
         else:
+            self._begin_application_exit()
             self.close()
 
     def closeEvent(self, event):
-        # Native Windows close events share the same escape hatch as our title bar.
         if self._exit_started is not None and getattr(event, "spontaneous", lambda: False)():
             event.ignore()
-            self._offer_force_exit()
             return
         if self._entry_cancel is not None and self.container is None:
             event.ignore()
@@ -1765,10 +1840,10 @@ class UnifiedWindow(QMainWindow):
             return
         if self._restart:
             from rem_card.app.main import _launch_requested_restart
+            launch_options = {"breakaway": True} if getattr(self._exit_guard, "handoff_breakaway", False) else {}
             if self._restart_resume_role:
-                launched = _launch_requested_restart(resume_role=self._restart_resume_role)
-            else:
-                launched = _launch_requested_restart()
+                launch_options["resume_role"] = self._restart_resume_role
+            launched = _launch_requested_restart(**launch_options)
         elif self._candidate and self._update_requested:
             if not self._update_launch_ready:
                 event.ignore()

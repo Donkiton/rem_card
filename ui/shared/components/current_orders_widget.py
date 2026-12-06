@@ -7,7 +7,9 @@ from shiboken6 import isValid
 from .nurse_order_card import NurseOrderCard
 from .order_mark_state import OrderMarkState
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.app.logger import logger
+from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED
 from rem_card.services import persistent_snapshot_cache
 from rem_card.ui.shared.async_call import AsyncCallThread
@@ -650,18 +652,37 @@ class CurrentNurseOrdersWidget(QWidget):
         self.localBalanceChanged.emit()
         self.balanceRefreshRequested.emit()
 
-    def _on_mark_write_error(self, admin_id: int, exc: Exception, *, pending_mark=None):
-        if self._is_shutting_down or (
-            pending_mark is not None and self._pending_marks.get(int(admin_id)) is not pending_mark
-        ):
+    def _on_mark_write_error(self, admin_id: int, exc: Exception, *, pending_mark=None, operation=None, retry=None,
+                             origin=None):
+        if self._is_shutting_down:
             return
-        self._pending_marks.pop(int(admin_id), None)
-        self._render_from_cache()
-        self._schedule_pending_mark_timeout()
-        self.refresh_data(force=True)
-        self.localBalanceChanged.emit()
-        self.balanceRefreshRequested.emit()
-        CustomMessageBox.warning(self, "Предупреждение", f"Ошибка сохранения: {exc}")
+        current = pending_mark is None or self._pending_marks.get(int(admin_id)) is pending_mark
+        service, admission_id = origin or (self.service, self.admission_id)
+        if current:
+            self._pending_marks.pop(int(admin_id), None)
+            self._render_from_cache()
+            self._schedule_pending_mark_timeout()
+            self.localBalanceChanged.emit()
+
+        def refresh_visible():
+            if current:
+                self.refresh_data(force=True)
+                self.balanceRefreshRequested.emit()
+
+        parent = self if current else self.window()
+
+        def fallback(error):
+            refresh_visible()
+            CustomMessageBox.warning(parent, "Предупреждение", f"{message} {error}")
+
+        message = ("Не удалось сохранить отметку." if current else
+                   f"Не удалось сохранить отметку в карте №{admission_id}.")
+        show_clinical_write_failure(
+            parent, exc, message=message,
+            refresh=lambda: refresh_clinical_write_context(service, refresh_visible, admission_id),
+            retry=retry if current else getattr(exc, "retry_clinical_write", None),
+            discard=getattr(operation, "discard", None), fallback=fallback,
+        )
 
     def _enqueue_write(self, description: str, operation, *, on_success=None, on_error=None):
         if not hasattr(self.service, "enqueue_write"):
@@ -689,28 +710,42 @@ class CurrentNurseOrdersWidget(QWidget):
     def handle_status_change(self, admin_id, mark):
         if getattr(self, "_is_shutting_down", False):
             return
+        row = next((item for item in self._all_data if int(item.get("id") or 0) == int(admin_id)), None)
+        if row is None or self._get_pending_mark(admin_id):
+            return
+        service = self.service
+        origin = (service, row.get("admission_id") or getattr(self, "admission_id", None))
+        context = self._cache_key()
+        version = int(row.get("expected_revision", row.get("version", 0)) or 0)
         if self._is_lab_order_card_id(admin_id):
             if mark != NURSE_MARK_EXECUTED:
                 return
             lab_order_id = self._lab_order_id_from_card_id(admin_id)
-            operation = lambda oid=lab_order_id: self.service.mark_lab_order_completed(oid)
+            operation = clinical_write(
+                service, "mark_lab_order_completed", lab_order_id,
+                expected_revision=version, completed_at=datetime.now().replace(microsecond=0),
+            )
             description = f"lab_order_complete_panel:{lab_order_id}"
         else:
-            row = next((item for item in self._all_data if int(item.get("id") or 0) == int(admin_id)), None)
-            if row is None or self._get_pending_mark(admin_id):
-                return
-            version = int(row.get("version") or 0)
-            service = self.service
-            operation = lambda aid=admin_id, m=mark: service.set_nurse_order_mark(aid, m, expected_version=version)
+            operation = clinical_write(service, "set_nurse_order_mark", admin_id, mark, expected_version=version, marked_at=datetime.now())
             description = f"nurse_order_panel_mark:{admin_id}"
 
-        self._set_pending_mark(admin_id, mark)
-        pending_mark = self._pending_marks.get(int(admin_id))
-        self._render_from_cache()
-        self.localBalanceChanged.emit()
-        self._enqueue_write(
-            description,
-            operation,
-            on_success=lambda result=None, aid=admin_id: self._on_mark_write_success(aid, result, pending_mark=pending_mark),
-            on_error=lambda exc, aid=admin_id: self._on_mark_write_error(aid, exc, pending_mark=pending_mark),
-        )
+        def submit():
+            if self._is_shutting_down or service is not self.service or context != self._cache_key():
+                return
+            self._set_pending_mark(admin_id, mark)
+            pending_mark = self._pending_marks.get(int(admin_id))
+            if pending_mark is not None:
+                # Retry still sends the version captured by the original click.
+                pending_mark["base_version"] = version
+            self._render_from_cache()
+            self.localBalanceChanged.emit()
+            self._enqueue_write(
+                description, operation,
+                on_success=lambda result=None: self._on_mark_write_success(admin_id, result, pending_mark=pending_mark),
+                on_error=lambda exc: self._on_mark_write_error(
+                    admin_id, exc, pending_mark=pending_mark, operation=operation, retry=submit, origin=origin,
+                ),
+            )
+
+        submit()

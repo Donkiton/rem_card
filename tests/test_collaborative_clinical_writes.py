@@ -11,7 +11,7 @@ from rem_card.app.unified_db_schema import ensure_unified_schema
 from rem_card.data.dao.vitals_dao import VitalsDAO
 from rem_card.data.dto.remcard_dto import VitalDTO
 from rem_card.services.balance_errors import IncompleteBalanceError
-from rem_card.services.concurrency import DataConflictError
+from rem_card.services.concurrency import DataConflictError, EXPECTED_ABSENT
 from rem_card.services.data_update_monitor import DataUpdateMonitor
 from rem_card.services.order_domain_service import OrderDomainService
 from rem_card.services.remcard_facade import RemCardService
@@ -124,6 +124,41 @@ def test_empty_minute_write_policy_is_unchanged(db):
     assert tuple(db.conn.execute("SELECT pulse, revision FROM vitals").fetchone()) == (90, 1)
 
 
+def test_vital_replacement_with_same_revision_is_a_conflict(db):
+    original, _ = save_vital(db, pulse=70)
+    with db.conn:
+        db.conn.execute("DELETE FROM vitals WHERE id=?", (original.id,))
+        db.conn.execute("INSERT INTO vitals(id, admission_id, datetime, pulse, revision) VALUES (?, 1, ?, 85, 0)",
+                        (original.id + 100, SHIFT.isoformat()))
+    request = VitalDTO(id=None, admission_id=1, timestamp=SHIFT, pulse=91)
+    with pytest.raises(DataConflictError), db.remcard_transaction():
+        VitalsDAO(db).add_vital(request, expected_revision=0, expected_vital_id=original.id)
+    assert db.conn.execute("SELECT pulse FROM vitals").fetchone()[0] == 85
+
+
+def test_bulk_clear_preserves_facts_added_after_confirmation(db):
+    from rem_card.data.dao.diet_dao import OralIntakeDAO
+
+    dao = OralIntakeDAO(db)
+    with db.conn:
+        db.conn.execute("INSERT INTO oral_intake_events(admission_id, shift_start, event_time, amount_ml) VALUES (1, ?, ?, 70)",
+                        (SHIFT.isoformat(), SHIFT.isoformat()))
+    displayed = dao.fact_revisions(1)
+    with db.conn:
+        db.conn.execute("INSERT INTO oral_intake_events(admission_id, shift_start, event_time, amount_ml) VALUES (1, ?, ?, 90)",
+                        (SHIFT.isoformat(), (SHIFT + timedelta(hours=1)).isoformat()))
+    with pytest.raises(DataConflictError):
+        dao.clear_events(1, expected_facts=displayed)
+    assert [row[0] for row in db.conn.execute("SELECT amount_ml FROM oral_intake_events ORDER BY id")] == [70, 90]
+
+
+def test_vitals_reject_a_minute_filled_after_the_snapshot(db):
+    save_vital(db, pulse=70, expected=EXPECTED_ABSENT)
+    with pytest.raises(DataConflictError):
+        save_vital(db, pulse=90, expected=EXPECTED_ABSENT)
+    assert tuple(db.conn.execute("SELECT pulse, revision FROM vitals").fetchone()) == (70, 0)
+
+
 def test_empty_balance_cell_write_policy_is_unchanged(db):
     from rem_card.data.dao.fluids_dao import FluidsDAO
     from rem_card.services.fluid_service import FluidService
@@ -133,6 +168,61 @@ def test_empty_balance_cell_write_policy_is_unchanged(db):
     service.upsert_hourly_output(1, SHIFT, 8, "urine", 100, expected_revision=None)
     result = service.upsert_hourly_output(1, SHIFT, 8, "urine", 200, expected_revision=None)
     assert result["new_value"] == 200
+
+
+def test_balance_rejects_an_hour_filled_after_the_snapshot(db):
+    from rem_card.data.dao.fluids_dao import FluidsDAO
+    from rem_card.services.fluid_service import FluidService
+
+    service = FluidService(FluidsDAO(db), None)
+    service._resolve_hour_datetime = lambda *_: SHIFT
+    service.get_balance_bounds = lambda *_: (SHIFT, SHIFT + timedelta(days=1))
+    service.upsert_hourly_output(1, SHIFT, 8, "urine", 100, expected_revision=EXPECTED_ABSENT)
+    with pytest.raises(DataConflictError):
+        service.upsert_hourly_output(1, SHIFT, 8, "urine", 200, is_sum=True, expected_revision=EXPECTED_ABSENT)
+    assert tuple(db.conn.execute("SELECT urine, revision FROM fluids").fetchone()) == (100, 0)
+
+
+def test_order_mark_preserves_time_of_the_input(db):
+    _, admin_id = seed_order(db)
+    marked_at = SHIFT + timedelta(minutes=10)
+    domain(db).set_nurse_status(admin_id, "nurse_executed", expected_version=0, marked_at=marked_at)
+    assert db.conn.execute("SELECT actual_time FROM administrations WHERE id=?", (admin_id,)).fetchone()[0] == marked_at.isoformat()
+
+
+def test_lab_mark_and_bulk_delete_detect_changed_revision(db):
+    from rem_card.data.dao.lab_orders_dao import LabOrdersDAO
+    from rem_card.data.dto.lab_orders_dto import LabOrderDTO
+
+    dao = LabOrdersDAO(db)
+    with db.remcard_transaction() as cursor:
+        order_id = dao.save_lab_order(cursor, LabOrderDTO(
+            patient_id=1, admission_id=1, analysis_name="Тест", created_at=SHIFT, scheduled_at=SHIFT,
+        ))
+        dao.mark_completed(cursor, order_id, completed_at=SHIFT, expected_revision=0)
+    with pytest.raises(DataConflictError), db.remcard_transaction() as cursor:
+        dao.mark_completed(cursor, order_id, completed_at=SHIFT + timedelta(hours=1), expected_revision=0)
+    with pytest.raises(DataConflictError), db.remcard_transaction() as cursor:
+        dao.delete_lab_orders(cursor, 1, [order_id], expected_revisions={order_id: 0})
+    row = db.conn.execute("SELECT status, revision FROM lab_orders WHERE id=?", (order_id,)).fetchone()
+    assert tuple(row) == ("completed", 1)
+
+
+def test_procedure_stale_edit_and_cancellation_keep_fresh_record(db):
+    from rem_card.data.dao.procedures_dao import ProceduresDAO
+    from rem_card.data.dto.procedures_dto import ProcedureDTO
+
+    dao = ProceduresDAO(db)
+    with db.remcard_transaction() as cursor:
+        procedure_id = dao.save_procedure(cursor, ProcedureDTO(patient_id=1, admission_id=1))
+        latest = ProcedureDTO(id=procedure_id, admission_id=1, notes="Свежая версия")
+        dao.save_procedure(cursor, latest)
+    with pytest.raises(DataConflictError), db.remcard_transaction() as cursor:
+        dao.save_procedure(cursor, ProcedureDTO(id=procedure_id, admission_id=1, revision=0, notes="Старая версия"))
+    with pytest.raises(DataConflictError), db.remcard_transaction() as cursor:
+        dao.cancel_procedure(cursor, procedure_id, expected_revision=0)
+    row = db.conn.execute("SELECT notes, revision FROM procedures WHERE id=?", (procedure_id,)).fetchone()
+    assert tuple(row) == ("Свежая версия", 1)
 
 
 def test_operblock_undo_receipt_survives_worker_serialization(db, monkeypatch):

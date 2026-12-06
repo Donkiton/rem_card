@@ -1,4 +1,8 @@
 from __future__ import annotations
+from rem_card.services.clinical_write import clinical_write
+from rem_card.ui.shared.clinical_write_dialog import (
+    refresh_clinical_write_context, show_clinical_write_failure, submit_clinical_write,
+)
 from rem_card.ui.styles.theme_runtime import set_widget_style, style_tokens
 
 import os
@@ -1702,29 +1706,26 @@ class AddLabAnalysisDialog(SavedFramelessDialogMixin, BaseStyledDialog):
         payload = self._build_orders_payload()
         if payload is None:
             return
-        self._set_pending(True)
+        service, admission_id = self.remcard_service, int(self.admission_id)
+        operation = clinical_write(
+            service, "create_lab_orders", admission_id,
+            shift_date=self._effective_card_datetime(), orders=payload, created_by_role="doctor",
+        )
 
-        def operation():
-            return self.remcard_service.create_lab_orders(
-                int(self.admission_id),
-                shift_date=self._effective_card_datetime(),
-                orders=payload,
-                created_by_role="doctor",
+        def on_failed(error):
+            self._set_pending(False)
+            show_clinical_write_failure(
+                self, error, message="Не удалось назначить анализы.", retry=submit,
+                refresh=lambda: refresh_clinical_write_context(service, self.reject, admission_id),
+                discard=operation.discard, fallback=self._on_save_error,
             )
 
-        if hasattr(self.remcard_service, "enqueue_write"):
-            self.remcard_service.enqueue_write(
-                description=f"lab_orders_create_ui:{int(self.admission_id)}",
-                operation=operation,
-                on_success=self._on_save_success,
-                on_error=self._on_save_error,
-            )
-            return
+        def submit():
+            self._set_pending(True)
+            submit_clinical_write(service, f"lab_orders_create_ui:{admission_id}", operation,
+                                  self._on_save_success, on_failed)
 
-        try:
-            self._on_save_success(operation())
-        except Exception as exc:
-            self._on_save_error(exc)
+        submit()
 
     def _build_orders_payload(self) -> list[dict[str, Any]] | None:
         orders: list[dict[str, Any]] = []

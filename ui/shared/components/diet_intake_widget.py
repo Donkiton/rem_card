@@ -1,4 +1,6 @@
 from __future__ import annotations
+from rem_card.services.clinical_write import clinical_write
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.ui.styles.theme_runtime import set_widget_style
 
 import os
@@ -884,7 +886,7 @@ class DietIntakeWidget(QWidget):
             self._show_error(exc)
             return
 
-        expected_version = getattr(self._plan, "version", None)
+        expected_version = getattr(self._plan, "version", 0)
         diet_text = self._draft_diet_text
         if diet_text is None:
             diet_text = getattr(self._plan, "diet_text", "") if self._plan else ""
@@ -894,17 +896,11 @@ class DietIntakeWidget(QWidget):
         template_id = self._current_template_id()
         items = [dict(item) for item in items]
 
-        def op():
-            return service.upsert_diet_plan(
-                admission_id,
-                shift_date,
-                diet_text,
-                items,
-                template_id=template_id,
-                expected_version=expected_version,
-            )
-
-        self._enqueue_write("diet_plan_save", op)
+        operation = clinical_write(
+            service, "upsert_diet_plan", admission_id, shift_date, diet_text, items,
+            template_id=template_id, expected_version=expected_version,
+        )
+        self._enqueue_write("diet_plan_save", operation)
 
     def _save_facts(self):
         if not self.service or not self.admission_id or not self.shift_date or self.read_only:
@@ -944,9 +940,7 @@ class DietIntakeWidget(QWidget):
         admission_id = self.admission_id
         service = self.service
 
-        def op():
-            if hasattr(service, "apply_oral_intake_changes"):
-                return service.apply_oral_intake_changes(admission_id, changes)
+        def compatibility_operation():
             result = None
             for change in changes:
                 result = service.upsert_oral_intake_event(
@@ -957,7 +951,9 @@ class DietIntakeWidget(QWidget):
                 )
             return result
 
-        self._enqueue_write("oral_intake_save", op, on_success=lambda _result: self._push_fact_undo(changes))
+        operation = clinical_write(service, "apply_oral_intake_changes", admission_id, changes) \
+            if callable(getattr(service, "apply_oral_intake_changes", None)) else compatibility_operation
+        self._enqueue_write("oral_intake_save", operation, on_success=lambda _result: self._push_fact_undo(changes))
 
     def _secondary_action(self):
         if self._write_pending:
@@ -981,9 +977,7 @@ class DietIntakeWidget(QWidget):
         shift_date = self.shift_date
         service = self.service
 
-        def op():
-            if hasattr(service, "undo_oral_intake_changes"):
-                return service.undo_oral_intake_changes(admission_id, shift_date, undo_batch)
+        def compatibility_operation():
             current_events = service.get_oral_intake_events(admission_id, shift_date)
             result = None
             for change in reversed(undo_batch):
@@ -1010,7 +1004,9 @@ class DietIntakeWidget(QWidget):
             if self._fact_undo_stack and self._fact_undo_stack[-1] == undo_batch:
                 self._fact_undo_stack.pop()
 
-        self._enqueue_write("oral_intake_undo_last", op, on_success=on_success)
+        operation = clinical_write(service, "undo_oral_intake_changes", admission_id, shift_date, undo_batch) \
+            if callable(getattr(service, "undo_oral_intake_changes", None)) else compatibility_operation
+        self._enqueue_write("oral_intake_undo_last", operation, on_success=on_success)
 
     def _add_fact_change(self, changes_by_key: dict, event_dt: datetime, amount: Optional[float], event):
         key = self._event_key(event_dt)
@@ -1052,9 +1048,11 @@ class DietIntakeWidget(QWidget):
     def _enqueue_write(self, description: str, operation, *, on_success=None):
         if not self.service:
             return
-        admission_id = self.admission_id
-        shift_date = self.shift_date
+        service, admission_id, shift_date = self.service, self.admission_id, self.shift_date
         self._begin_write_pending()
+
+        def is_current():
+            return self.service is service and self._is_current_context(admission_id, shift_date)
 
         def handle_success(result):
             if not self._is_current_context(admission_id, shift_date):
@@ -1073,9 +1071,14 @@ class DietIntakeWidget(QWidget):
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
             self._finish_write_pending()
-            if self._is_current_context(admission_id, shift_date):
-                self.refresh_data(force=True)
-            self._show_error(exc, refresh=False)
+            if not is_current():
+                return
+            show_clinical_write_failure(
+                self, exc, message="Не удалось сохранить данные питания.",
+                refresh=lambda: refresh_clinical_write_context(service, lambda: self.refresh_data(force=True), admission_id),
+                retry=lambda: self._enqueue_write(description, operation, on_success=on_success) if is_current() else None,
+                discard=getattr(operation, "discard", None), fallback=lambda error: self._show_error(error, refresh=False),
+            )
 
         if hasattr(self.service, "enqueue_write"):
             try:

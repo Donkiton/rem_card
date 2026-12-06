@@ -172,8 +172,8 @@ class Sector2d(BaseSectorWidget):
         self.btn_save.setEnabled(True)
         self.btn_delete.setEnabled(current_val is not None and current_val > 0)
         
-        # Если поле в фокусе и там что-то есть, не затираем при фоновом обновлении
-        if self.edit_input.hasFocus() and self.edit_input.text():
+        # A background snapshot must preserve user input, including a cleared field.
+        if not keep_focus and self.edit_input.isModified():
             return
 
         if current_val is not None:

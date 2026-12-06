@@ -1,4 +1,4 @@
-"""Keep Qt responsive while a read-only child owns a startup scan."""
+"""Keep Qt responsive while startup checks and recovery run."""
 from __future__ import annotations
 
 import json
@@ -26,39 +26,32 @@ def responsive_startup_wait(cancel, seconds):
         raise StartupCheckAborted()
 
 
-def responsive_startup_probe(path, cancel, *, probe=None, progress_state=None, preparing=None):
+def _run_responsive_startup_work(operation, *, update_progress=None):
     # The surrounding shell retains its admission lease and busy flag for the
     # entire nested event loop. No runtime is constructed until this returns.
     outcome = []
     finished = threading.Event()
+
     def run():
         try:
-            outcome.append((True, (probe or run_startup_probe)(path, cancel)))
-        except Exception as exc:
+            outcome.append((True, operation()))
+        except BaseException as exc:
             outcome.append((False, exc))
         finally:
             finished.set()
+
     context = copy_context()
-    thread = threading.Thread(target=lambda: context.run(run), name="RemCardStartupProbeOwner", daemon=True)
+    thread = threading.Thread(target=lambda: context.run(run), name="RemCardStartupWorker", daemon=True)
     loop = QEventLoop()
     timer = QTimer()
     timer.setInterval(20)
-    last_progress = [None]
+
     def tick():
-        value = progress_state[0] if progress_state else None
-        if preparing and value and value != last_progress[0]:
-            last_progress[0] = value
-            stage = value.get("stage")
-            total = value.get("total", 0)
-            if stage == "backup" and total:
-                percent = max(0, min(100, int(100 * (total - value["remaining"]) / total)))
-                preparing(f"Создание копии базы: {percent}%…")
-            elif stage in {"quick_check", "source_corruption_confirmation", "direct_check"}:
-                preparing("Проверка целостности базы…")
-            elif stage == "source_confirmation":
-                preparing("Подтверждение состояния базы…")
+        if update_progress is not None:
+            update_progress()
         if finished.is_set():
             loop.quit()
+
     timer.timeout.connect(tick)
     thread.start()
     timer.start()
@@ -71,6 +64,28 @@ def responsive_startup_probe(path, cancel, *, probe=None, progress_state=None, p
     ok, result = outcome[0]
     if not ok:
         raise result
+    return result
+
+
+def responsive_startup_probe(path, cancel, *, probe=None, progress_state=None, preparing=None):
+    last_progress = [None]
+
+    def update_progress():
+        value = progress_state[0] if progress_state else None
+        if preparing and value and value != last_progress[0]:
+            last_progress[0] = value
+            stage = value.get("stage")
+            total = value.get("total", 0)
+            if stage == "backup" and total:
+                percent = max(0, min(100, int(100 * (total - value["remaining"]) / total)))
+                preparing(f"Создание копии базы: {percent}%…")
+            elif stage in {"quick_check", "source_corruption_confirmation", "direct_check"}:
+                preparing("Проверка целостности базы…")
+            elif stage == "source_confirmation":
+                preparing("Подтверждение состояния базы…")
+
+    result = _run_responsive_startup_work(lambda: (probe or run_startup_probe)(path, cancel),
+                                          update_progress=update_progress)
     if cancel.is_set():
         # The child may have finished between the last cancellation probe and
         # the GUI consuming its result. Do not orphan its validated candidate.
@@ -115,7 +130,19 @@ def role_startup_check_runner(cancel, preparing):
         if cancel.is_set():
             raise StartupCheckAborted()
 
+    def recover_rollback_journal(operation):
+        preparing("Восстановление незавершённой транзакции базы…")
+        result = _run_responsive_startup_work(operation)
+        check_cancelled()
+        return result
+
+    def wait_recovery_lock(seconds):
+        if cancel.wait(seconds):
+            raise StartupCheckAborted()
+
     check.check_cancelled = check_cancelled
+    check.recover_rollback_journal = recover_rollback_journal
+    check.wait_recovery_lock = wait_recovery_lock
     check.startup_snapshot = None
     check.full_checked_at_epoch = None
     check.requires_confirmation = False

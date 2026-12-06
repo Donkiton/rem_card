@@ -1,0 +1,96 @@
+"""Resolve unfinished clinical writes when the matching workplace opens."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QPushButton
+from rem_card.ui.shared.custom_message_box import CustomMessageBox
+
+
+_MESSAGES = {
+    "failed": "Запись не прошла. Проверьте данные в карте или отмените это действие.",
+    "conflict": "Данные изменились на другом рабочем месте. Обновите карту или вкладку.",
+    "unknown": "Пока не удалось подтвердить, прошла ли запись. RemCard повторит сверку при следующем входе.",
+    "wrong_database": "Эта запись относится к другой базе. Проверьте выбранную базу и карту пациента.",
+    "unreadable": "Не удалось прочитать ожидающие записи. Проверьте последние внесённые данные в карте.",
+    "dependency_abandoned": "Предыдущее сохранение не было завершено и удалено из очереди. "
+                            "Проверьте лист назначений перед новым сохранением.",
+}
+
+
+def show_recovered_writes(parent, service, records, is_current, refresh):
+    remaining = iter(records)
+
+    def show_next():
+        if not is_current():
+            return
+        record = next(remaining, None)
+        if record is None:
+            return
+        state = record.get("state", "unknown")
+        operation_id = record.get("operation_id")
+        admission_id = record.get("admission_id")
+        subtitle = str(record.get("label") or "Запись в карте пациента")
+        patient = record.get("patient_label") or (f"Карта №{admission_id}" if admission_id else None)
+        details = [str(value) for value in (patient, record.get("detail")) if value]
+        if record.get("accepted_at"):
+            try:
+                saved_at = record["accepted_at"]
+                if isinstance(saved_at, (int, float)):
+                    accepted = datetime.fromtimestamp(saved_at)
+                else:
+                    accepted = datetime.fromisoformat(str(saved_at)).astimezone()
+                details.append(f"Действие принято {accepted:%d.%m.%Y в %H:%M:%S}")
+            except (OSError, OverflowError, ValueError):
+                pass
+        if details:
+            subtitle = "\n".join([subtitle, *details])
+        buttons = [("Понятно", CustomMessageBox.Ok)]
+        if state == "conflict":
+            buttons = [("Обновить", CustomMessageBox.Ok)]
+        elif state == "failed" and record.get("retryable") and operation_id:
+            buttons = [("Повторить запись", CustomMessageBox.Retry), ("Отменить действие", CustomMessageBox.Cancel)]
+        elif state in {"failed", "dependency_abandoned"} and operation_id:
+            buttons.append(("Отменить действие", CustomMessageBox.Cancel))
+        message = _MESSAGES.get(state, _MESSAGES["unknown"])
+        if state == "failed" and record.get("retryable"):
+            message = "Запись не прошла. Можно повторить запись или отменить это действие."
+        dialog = CustomMessageBox("Запись после закрытия RemCard", f"{subtitle}\n\n{message}",
+                                  "warning", parent=parent, action_buttons=buttons)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        for button in dialog.findChildren(QPushButton, "DialogOkBtn"):
+            button.setAutoDefault(False)
+
+        def finished(choice):
+            if not is_current():
+                return
+            if state == "conflict" and choice == CustomMessageBox.Ok:
+                refresh(admission_id)
+                if operation_id:
+                    service.discard_recovered_clinical_write(operation_id)
+            elif state in {"failed", "dependency_abandoned"} and choice == CustomMessageBox.Cancel and operation_id:
+                service.discard_recovered_clinical_write(operation_id)
+            elif state == "failed" and choice == CustomMessageBox.Retry and operation_id:
+                def retry_failed(_exc):
+                    if is_current():
+                        service.recover_clinical_writes(
+                            on_success=lambda pending: show_recovered_writes(parent, service, pending, is_current, refresh),
+                            on_error=lambda _error: show_recovered_writes(
+                                parent, service, [{"state": "unreadable"}], is_current, refresh),
+                        )
+
+                def retried(_result):
+                    if is_current():
+                        refresh(admission_id)
+                    QTimer.singleShot(0, parent, show_next)
+
+                service.retry_recovered_clinical_write(operation_id, on_success=retried, on_error=retry_failed)
+                return
+            QTimer.singleShot(0, parent, show_next)
+
+        dialog.finished.connect(finished)
+        dialog.open()
+
+    show_next()

@@ -26,6 +26,11 @@ from PySide6.QtWidgets import (
 )
 
 from rem_card.app.paths import get_icon_dir
+from rem_card.services.clinical_write import clinical_write
+from rem_card.services.concurrency import DataConflictError
+from rem_card.ui.shared.clinical_write_dialog import (
+    refresh_clinical_write_context, show_clinical_write_failure, show_detached_clinical_write_failure,
+)
 from rem_card.ui.shared.click_section_wheel_datetime_edit import ClickSectionWheelDateTimeEdit
 from rem_card.ui.shared.base_sector import BaseSectorWidget
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
@@ -229,6 +234,7 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         self._latest_event_revision_by_case: dict[int, int] = {}
         self._snapshot_cache = OrderedDict()
         self._input_context = (None, None)
+        self._write_context_generation = 0
         self._ivl_write_pending = False
         self._ivl_write_focused = False
         self._editing_event = None
@@ -1118,6 +1124,9 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         context_changed = input_context != self._input_context
         self._refresh_context_changed = context_changed
         if context_changed:
+            self._write_context_generation += 1
+            self._ivl_write_pending = self._ivl_write_focused = False
+            self._hide_ivl_write_loading()
             self.cancel_event_edit()
             self._invalidate_refresh_context()
             if input_context[0] is not self._input_context[0]:
@@ -1565,7 +1574,7 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         finally:
             self.refresh()
 
-    def _finish_ivl_write_error(self, exc: Exception, error_title: str):
+    def _finish_ivl_write_error(self, exc: Exception, error_title: str, *, notify=None):
         self._ivl_write_pending = False
         self._hide_ivl_write_loading()
         if not self._ivl_write_focused:
@@ -1573,33 +1582,76 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         self._ivl_write_focused = False
         if self._editing_event is not None:
             self._configure_event_editor()
-        self.refresh()
-        CustomMessageBox.warning(self, error_title, str(exc))
+        if notify is not None:
+            notify(exc)
+        else:
+            self.refresh()
+            CustomMessageBox.warning(self, error_title, str(exc))
 
     def _enqueue_ivl_write(self, description: str, operation, *, pending_text: str, error_title: str, on_success=None, focused: bool = False):
         if self._ivl_write_pending:
             return
+        service, admission_id = self.remcard_service, self.admission_id
+        generation = self._write_context_generation
+
+        def is_current():
+            return (self.remcard_service is service and self.admission_id == admission_id
+                    and self._write_context_generation == generation and not self._shutdown_requested)
+
+        def retry():
+            if is_current():
+                self._enqueue_ivl_write(
+                    description, operation, pending_text=pending_text, error_title=error_title,
+                    on_success=on_success, focused=focused,
+                )
+
+        def on_error(exc):
+            if self._shutdown_requested:
+                return
+            if not is_current():
+                show_detached_clinical_write_failure(
+                    self, exc, message=error_title, admission_id=admission_id,
+                    discard=getattr(operation, "discard", None),
+                )
+                return
+
+            def notify(error):
+                self._set_ivl_write_controls_enabled(True)
+                show_clinical_write_failure(
+                    self, error, message=error_title,
+                    refresh=lambda: refresh_clinical_write_context(service, lambda: self.refresh(force=True), admission_id),
+                    retry=retry, discard=getattr(operation, "discard", None),
+                    fallback=lambda exc: CustomMessageBox.warning(self, error_title, str(exc)),
+                )
+
+            self._finish_ivl_write_error(exc, error_title, notify=notify)
+
+        def on_written(result):
+            if is_current():
+                self._finish_ivl_write_success(result, on_success)
+
         self._begin_ivl_write_pending(pending_text, focused=focused)
-        if hasattr(self.remcard_service, "enqueue_write"):
-            self.remcard_service.enqueue_write(
+        if hasattr(service, "enqueue_write"):
+            service.enqueue_write(
                 description=description,
                 operation=operation,
-                on_success=lambda result: self._finish_ivl_write_success(result, on_success),
-                on_error=lambda exc: self._finish_ivl_write_error(exc, error_title),
+                on_success=on_written,
+                on_error=on_error,
                 write_metadata={
                     "interactive": True,
                     "role": "doctor",
                     "timeout_ms": 5000,
-                    "admission_id": self.admission_id,
+                    "admission_id": admission_id,
                     "queue_retryable": False,
                 },
             )
             return
         try:
             result = operation()
-            self._finish_ivl_write_success(result, on_success)
         except Exception as exc:
-            self._finish_ivl_write_error(exc, error_title)
+            on_error(exc)
+        else:
+            on_written(result)
 
     def _resolve_runtime_context(self):
         runtime_service = self.remcard_service
@@ -1930,17 +1982,17 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
             CustomMessageBox.warning(self, "Ошибка открытия случая ИВЛ", str(exc))
             return
 
-        def operation():
-            return service.create_case(
-                admission_id,
-                start_time=start_time,
-                start_type=start_type,
-                delivery_type=delivery_type,
-                initial_mode=initial_mode,
-                initial_parameters=initial_parameters,
-                initial_indications=start_indications,
-                author="Доктор",
-            )
+        operation = clinical_write(
+            service, "create_case",
+            admission_id,
+            start_time=start_time,
+            start_type=start_type,
+            delivery_type=delivery_type,
+            initial_mode=initial_mode,
+            initial_parameters=initial_parameters,
+            initial_indications=start_indications,
+            author="Доктор",
+        )
 
         def on_success(case):
             self.active_case_id = case.id
@@ -1976,18 +2028,18 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
             CustomMessageBox.warning(self, "Ошибка добавления события ИВЛ", str(exc))
             return
 
-        def operation():
-            return service.add_event(
-                active_case_id,
-                event_time=event_time,
-                event_type=event_type,
-                mode=mode,
-                parameters=parameters,
-                extubation_reason=indications if event_type in ("MODE_CHANGE", "TRACHEOSTOMY") else None,
-                o2_flow=None,
-                author="Доктор",
-                expected_case_revision=expected_case_revision,
-            )
+        operation = clinical_write(
+            service, "add_event",
+            active_case_id,
+            event_time=event_time,
+            event_type=event_type,
+            mode=mode,
+            parameters=parameters,
+            extubation_reason=indications if event_type in ("MODE_CHANGE", "TRACHEOSTOMY") else None,
+            o2_flow=None,
+            author="Доктор",
+            expected_case_revision=expected_case_revision,
+        )
 
         self._enqueue_ivl_write(
             f"ivl_add_event:{active_case_id}:{event_type}",
@@ -2007,13 +2059,13 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         active_case_id = int(self.active_case_id)
         expected_case_revision = self._active_case_revision
 
-        def operation():
-            return service.replace_tube(
-                active_case_id,
-                replacement_time=replacement_time,
-                author="Доктор",
-                expected_case_revision=expected_case_revision,
-            )
+        operation = clinical_write(
+            service, "replace_tube",
+            active_case_id,
+            replacement_time=replacement_time,
+            author="Доктор",
+            expected_case_revision=expected_case_revision,
+        )
 
         self._enqueue_ivl_write(
             f"ivl_replace_tube:{active_case_id}",
@@ -2023,12 +2075,24 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         )
 
     def _on_close_case_clicked(self):
-        if not self.remcard_service or not self.active_case_id:
+        if self._ivl_write_pending or self._refresh_closed or self._shutdown_requested:
+            return
+        service, admission_id = self.remcard_service, self.admission_id
+        if not service or not self.active_case_id:
             CustomMessageBox.warning(self, "ИВЛ", "Нет активного случая ИВЛ.")
             return
 
+        active_case_id = int(self.active_case_id)
+        expected_case_revision = self._active_case_revision
+        end_time = self.extubation_dt_edit.dateTime().toPython()
         extubation_reason = self.extubation_reason_edit.currentText().strip() or None
         o2_flow = self._read_extubation_o2_flow()
+
+        def is_current():
+            self._resolve_runtime_context()
+            return (self.remcard_service is service and self.admission_id == admission_id
+                    and not self._refresh_closed and not self._shutdown_requested)
+
         if not extubation_reason and o2_flow is None:
             answer = CustomMessageBox.question(
                 self,
@@ -2038,10 +2102,19 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
             if answer != CustomMessageBox.Yes:
                 return
 
-        service = self.remcard_service
-        active_case_id = int(self.active_case_id)
-        expected_case_revision = self._active_case_revision
-        end_time = self.extubation_dt_edit.dateTime().toPython()
+        if not is_current() or self._ivl_write_pending:
+            return
+        if (self.active_case_id, self._active_case_revision) != (active_case_id, expected_case_revision):
+            def refresh():
+                if is_current():
+                    refresh_clinical_write_context(service, lambda: self.refresh(force=True), admission_id)
+
+            show_clinical_write_failure(
+                self, DataConflictError("Случай ИВЛ изменился."),
+                message="Не удалось закрыть случай ИВЛ.", refresh=refresh,
+            )
+            return
+
         if self._extubation_min_datetime and end_time < self._extubation_min_datetime:
             CustomMessageBox.warning(
                 self,
@@ -2050,15 +2123,15 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
             )
             return
 
-        def operation():
-            return service.close_case(
-                active_case_id,
-                end_time=end_time,
-                extubation_reason=extubation_reason,
-                o2_flow=o2_flow,
-                author="Доктор",
-                expected_case_revision=expected_case_revision,
-            )
+        operation = clinical_write(
+            service, "close_case",
+            active_case_id,
+            end_time=end_time,
+            extubation_reason=extubation_reason,
+            o2_flow=o2_flow,
+            author="Доктор",
+            expected_case_revision=expected_case_revision,
+        )
 
         def on_success(_event):
             self._clear_extubation_reason()
@@ -2098,12 +2171,12 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
             if events:
                 expected_last_event_revision = int(getattr(events[-1], "revision", 0) or 0)
 
-        def operation():
-            return service.rollback_last_ventilation_action(
-                case_id,
-                expected_case_revision=expected_case_revision,
-                expected_last_event_revision=expected_last_event_revision,
-            )
+        operation = clinical_write(
+            service, "rollback_last_ventilation_action",
+            case_id,
+            expected_case_revision=expected_case_revision,
+            expected_last_event_revision=expected_last_event_revision,
+        )
 
         def on_success(event):
             event_code = getattr(event.event_type, "value", str(event.event_type))

@@ -52,6 +52,18 @@ class OrderDomainService:
             self._legacy_statuses_sanitized = True
             return
 
+        nested_write = getattr(self.db, "_in_current_thread_remcard_transaction", None)
+        if callable(nested_write) and nested_write():
+            if allow_write:
+                # The outer clinical action already owns the database write lock.
+                # Its rollback can undo the marker, so keep process flags unchanged.
+                with self.db.remcard_transaction(source="sanitize_legacy_admin_statuses_once") as cursor:
+                    cursor.execute("SELECT value FROM meta WHERE key = ?", (LEGACY_STATUS_SANITIZE_META_KEY,))
+                    row = cursor.fetchone()
+                    if row is None or str(row[0]) != "1":
+                        self._sanitize_legacy_admin_rows(cursor)
+            return
+
         now_mono = time.monotonic()
         if now_mono < cls._legacy_statuses_retry_not_before:
             return
@@ -94,14 +106,7 @@ class OrderDomainService:
             try:
                 changed_rows = 0
                 with self.db.remcard_transaction(source="sanitize_legacy_admin_statuses_once") as cursor:
-                    cursor.execute(
-                        "UPDATE administrations SET status = 'planned' WHERE status IN ('executed', 'not_executed', 'overdue_not_executed')"
-                    )
-                    changed_rows = int(cursor.rowcount or 0)
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                        (LEGACY_STATUS_SANITIZE_META_KEY, "1"),
-                    )
+                    changed_rows = self._sanitize_legacy_admin_rows(cursor)
                 self._legacy_statuses_sanitized = True
                 cls._legacy_statuses_sanitized_global = True
                 cls._legacy_statuses_retry_not_before = 0.0
@@ -117,6 +122,17 @@ class OrderDomainService:
             except Exception as exc:
                 logger.warning("Legacy statuses sanitize failed: %s", exc)
                 cls._legacy_statuses_retry_not_before = time.monotonic() + LEGACY_STATUS_SANITIZE_RETRY_SEC
+
+    @staticmethod
+    def _sanitize_legacy_admin_rows(cursor) -> int:
+        cursor.execute(
+            "UPDATE administrations SET status='planned' "
+            "WHERE status IN ('executed', 'not_executed', 'overdue_not_executed')"
+        )
+        updated_count = int(cursor.rowcount or 0)
+        cursor.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                       (LEGACY_STATUS_SANITIZE_META_KEY, "1"))
+        return updated_count
 
     def _get_last_admin(self, order_id: int, planned_time: datetime) -> Optional[dict]:
         """Возвращает последнюю (Source of Truth) запись для ячейки."""
@@ -889,7 +905,9 @@ class OrderDomainService:
         if obsolete:
             cursor.executemany("DELETE FROM transfusions WHERE id = ?", obsolete)
 
-    def set_nurse_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *, expected_version: Optional[int] = None, return_ack: bool = False):
+    def set_nurse_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *,
+                         expected_version: Optional[int] = None, return_ack: bool = False,
+                         marked_at: datetime | None = None):
         """Устанавливает отметку выполнения медсестрой в поле comment."""
         self._sanitize_legacy_statuses_once()
         with self.db.remcard_transaction() as cursor:
@@ -902,7 +920,7 @@ class OrderDomainService:
                     row=row,
                 )
             expected_version = current_version
-            now_str = datetime.now().isoformat()
+            now_str = (marked_at or datetime.now()).isoformat()
 
             color = None
             if mark == NURSE_MARK_EXECUTED:
@@ -978,8 +996,12 @@ class OrderDomainService:
             if return_ack:
                 return {"before": row, "after": self._fetch_admin_for_nurse_update(cursor, admin_id, include_change_id=True)}
 
-    def set_doctor_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *, expected_version: Optional[int] = None):
-        return self.set_nurse_status(admin_id, mark, performer_id=performer_id, expected_version=expected_version, return_ack=True)
+    def set_doctor_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *,
+                          expected_version: Optional[int] = None, marked_at: datetime | None = None):
+        return self.set_nurse_status(
+            admin_id, mark, performer_id=performer_id, expected_version=expected_version,
+            return_ack=True, marked_at=marked_at,
+        )
 
     def cancel_doctor_action(self, admin_id: int, *, expected_version: Optional[int] = None):
         return self.cancel_nurse_action(admin_id, allow_late_cancel=True, expected_version=expected_version, return_ack=True)

@@ -4,11 +4,12 @@ from copy import deepcopy
 import time
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QStackedWidget, QWidget
 
 from rem_card.data.dto.remcard_dto import VentilationEventType, VentilationMode
 from rem_card.ui.rem_card_sectors.sector_ivl import SectorIvl
+from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
 
 START = datetime(2026, 10, 3, 8)
@@ -140,6 +141,29 @@ def test_delayed_success_does_not_clear_another_patients_inputs(widget):
     assert widget.event_indications_edit.text() == "Другой пациент"
 
 
+def test_late_ivl_error_notifies_original_card_without_resetting_reopened_editor(widget, monkeypatch):
+    from rem_card.ui.rem_card_sectors import sector_ivl as module
+
+    writes, failures = [], []
+    widget.remcard_service.enqueue_write = lambda **kwargs: writes.append(kwargs)
+    monkeypatch.setattr(module, "show_detached_clinical_write_failure",
+                        lambda _widget, error, **kwargs: failures.append((error, kwargs)))
+    select(widget, 2)
+    widget._on_add_event_clicked()
+    old_write, = writes
+
+    widget.set_runtime_context(admission_id=2)
+    assert not widget._ivl_write_pending
+    widget._enqueue_ivl_write("ivl_test", lambda: None, pending_text="Сохранение", error_title="Ошибка", focused=True)
+    widget.event_indications_edit.setText("Другой пациент")
+    error = RuntimeError("Отказ записи")
+    old_write["on_error"](error)
+
+    assert len(failures) == 1 and failures[0][0] is error and failures[0][1]["admission_id"] == 1
+    assert widget._ivl_write_pending
+    assert widget.event_indications_edit.text() == "Другой пациент"
+
+
 def test_parent_patient_change_and_clear_cancel_editor_without_explicit_setter(widget):
     parent = QWidget()
     parent.remcard_service = widget.remcard_service
@@ -249,6 +273,102 @@ def cached_snapshot(widget, *, closed=False):
     widget._store_snapshot(snapshot)
     widget._apply_snapshot(snapshot)
     return snapshot
+
+
+def confirm_extubation_after(monkeypatch, during_confirmation):
+    question = CustomMessageBox.question
+
+    def ask(*args):
+        def finish():
+            dialog = QApplication.activeModalWidget()
+            try:
+                during_confirmation()
+            finally:
+                dialog.done(CustomMessageBox.Yes)
+
+        QTimer.singleShot(0, finish)
+        return question(*args)
+
+    monkeypatch.setattr(CustomMessageBox, "question", ask)
+
+
+@pytest.mark.parametrize("peer_change", ["replacement", "revision", "closed"])
+def test_extubation_confirmation_rejects_case_updated_during_modal(widget, monkeypatch, peer_change):
+    original = cached_snapshot(widget)
+    widget.extubation_dt_edit.setDateTime(START + timedelta(minutes=35))
+    updated = deepcopy(original)
+    if peer_change == "replacement":
+        updated["active_case"].id = 8
+        updated["active_case"].episode_number = 2
+    elif peer_change == "revision":
+        updated["active_case"].revision += 1
+    else:
+        updated["active_case"].end_time = START + timedelta(minutes=30)
+        updated["active_case"] = None
+
+    confirm_extubation_after(monkeypatch, lambda: widget._apply_snapshot(updated, preserve_inputs=True))
+    refreshes = []
+    scopes = []
+    updates = []
+    widget.remcard_service.prepare_clinical_conflict_refresh = scopes.append
+    widget.refresh = lambda **kwargs: refreshes.append(kwargs)
+    widget.remcard_service.enqueue_write = lambda **_kwargs: pytest.fail("Enqueued an obsolete extubation")
+
+    def accept_refresh(_parent, _title, _message, actions):
+        updates.extend(actions)
+        return CustomMessageBox.Ok
+
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", accept_refresh)
+    widget._on_close_case_clicked()
+
+    assert updates == [("Обновить", CustomMessageBox.Ok)]
+    assert scopes == [1]
+    assert refreshes == [{"force": True}]
+    assert not widget._ivl_write_pending
+
+
+def test_extubation_confirmation_uses_captured_time_and_fields_for_same_case(widget, monkeypatch):
+    cached_snapshot(widget)
+    selected_time = START + timedelta(minutes=35)
+    widget.extubation_dt_edit.setDateTime(selected_time)
+
+    def change_displayed_fields():
+        widget.extubation_dt_edit.setDateTime(START + timedelta(minutes=50))
+        widget.extubation_reason_edit.setEditText("Данные из обновления")
+        widget.extubation_o2_flow_edit.setText("3")
+
+    confirm_extubation_after(monkeypatch, change_displayed_fields)
+    writes = []
+    widget.remcard_service.enqueue_write = lambda **kwargs: writes.append(kwargs)
+    widget._on_close_case_clicked()
+
+    write, = writes
+    assert write["description"] == "ivl_close_case:7"
+    assert write["operation"].args == (7,)
+    assert write["operation"].kwargs == {
+        "end_time": selected_time, "extubation_reason": None, "o2_flow": None,
+        "author": "Доктор", "expected_case_revision": 5,
+    }
+
+
+def test_extubation_confirmation_does_not_follow_parent_to_another_patient(widget, monkeypatch):
+    parent = QWidget()
+    parent.remcard_service = widget.remcard_service
+    parent.current_admission_id = 1
+    widget.setParent(parent)
+    try:
+        cached_snapshot(widget)
+        widget.extubation_dt_edit.setDateTime(START + timedelta(minutes=35))
+        confirm_extubation_after(monkeypatch, lambda: setattr(parent, "current_admission_id", 2))
+        widget.remcard_service.enqueue_write = lambda **_kwargs: pytest.fail("Enqueued after navigation")
+        monkeypatch.setattr(CustomMessageBox, "warning_with_actions", lambda *_: pytest.fail("Opened stale warning"))
+
+        widget._on_close_case_clicked()
+        assert widget.admission_id == 2
+        assert not widget._ivl_write_pending
+    finally:
+        widget.setParent(None)
+        parent.deleteLater()
 
 
 def test_parameter_refresh_changes_one_cell_without_recreating_rows(widget):

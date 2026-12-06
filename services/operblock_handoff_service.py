@@ -6,11 +6,11 @@ import re
 import sqlite3
 from typing import Any
 
+from rem_card.data.dao.patient_status_dao import assert_closed_movement_precedes, assert_status_event_matches
 from rem_card.data.dto.remcard_dto import PatientStatus
 from rem_card.services.concurrency import (
     DATA_CONFLICT_MESSAGE,
     DataConflictError,
-    assert_revision_matches,
 )
 
 
@@ -405,13 +405,17 @@ class OperBlockHandoffService:
         user_id: str | None = None,
         expected_active_event_id: int | None = None,
         expected_active_revision: int | None = None,
+        event_time: datetime | None = None,
     ) -> dict[str, Any]:
         """Atomically records OR movement and a waiting handoff for an occupied RAO bed."""
 
-        dispatched_at = datetime.now().replace(second=0, microsecond=0)
+        written_at = datetime.now()
+        occurred_at = event_time if event_time is not None else written_at
+        dispatched_at = occurred_at.replace(second=0, microsecond=0)
         dispatched_text = dispatched_at.isoformat(timespec="seconds")
         expected_arrival = dispatched_at + timedelta(minutes=5)
         expected_arrival_text = expected_arrival.isoformat(timespec="seconds")
+        written_text = written_at.isoformat(timespec="seconds")
         actor = str(user_id or "USER")
 
         def operation(cursor: sqlite3.Cursor):
@@ -462,10 +466,17 @@ class OperBlockHandoffService:
                 """,
                 (int(admission_id),),
             ).fetchone()
-            if expected_active_event_id is not None and (current is None or int(current["id"]) != int(expected_active_event_id)):
-                raise DataConflictError(DATA_CONFLICT_MESSAGE)
+            assert_status_event_matches(current, expected_active_event_id, expected_active_revision)
+            movement_at = dispatched_at
             if current:
-                assert_revision_matches(current["revision"], expected_active_revision)
+                active_start = _handoff_datetime(current["start_time"])
+                if active_start is not None:
+                    if active_start > occurred_at:
+                        raise DataConflictError(DATA_CONFLICT_MESSAGE)
+                    if active_start > dispatched_at:
+                        # The handoff queue uses minute precision. The movement
+                        # may have started within that minute.
+                        movement_at = occurred_at
                 if str(current["status"] or "") in {
                     PatientStatus.TRANSFERRED.value,
                     PatientStatus.DEAD.value,
@@ -488,7 +499,11 @@ class OperBlockHandoffService:
                 data["already_exists"] = True
                 return data
 
-            if current and str(current["status"] or "") != PatientStatus.OR.value:
+            changes_movement = current is None or str(current["status"] or "") != PatientStatus.OR.value
+            if event_time is not None and changes_movement:
+                assert_closed_movement_precedes(cursor, int(admission_id), movement_at)
+            movement_text = movement_at.isoformat()
+            if current and changes_movement:
                 cursor.execute(
                     """
                     UPDATE patient_status_events
@@ -498,11 +513,11 @@ class OperBlockHandoffService:
                         revision = COALESCE(revision, 0) + 1
                     WHERE id = ? AND end_time IS NULL
                     """,
-                    (dispatched_text, dispatched_text, actor, int(current["id"])),
+                    (movement_text, written_text, actor, int(current["id"])),
                 )
                 if cursor.rowcount != 1:
                     raise DataConflictError(DATA_CONFLICT_MESSAGE)
-            if not current or str(current["status"] or "") != PatientStatus.OR.value:
+            if changes_movement:
                 cursor.execute(
                     """
                     INSERT INTO patient_status_events (
@@ -513,10 +528,10 @@ class OperBlockHandoffService:
                     (
                         int(admission_id),
                         str(reason_text or "").strip() or "Отправлен в операционную",
-                        dispatched_text,
+                        movement_text,
                         actor,
-                        dispatched_text,
-                        dispatched_text,
+                        written_text,
+                        written_text,
                         actor,
                     ),
                 )

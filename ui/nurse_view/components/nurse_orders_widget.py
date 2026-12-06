@@ -16,8 +16,10 @@ from ...styles.theme import (BG_MAIN, BG_CARD, BG_ALT_ROW, TEXT_PRIMARY,
                             BORDER_COLOR, BG_LIGHT, STYLE_ORDERS_VERTICAL_SCROLLBAR)
 from PySide6.QtGui import QColor
 from ...shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.app.local_metrics import record_metric
 from rem_card.services.read_coordinator import OrdersRefreshCancelled
+from rem_card.services.clinical_write import clinical_write
 from rem_card.services.shift_service import ShiftService
 from rem_card.services.orders_sync_observability import record_orders_sync_event
 from rem_card.ui.shared.orders_display_diagnostics import finish_orders_display, observe_visible_orders_snapshot
@@ -112,6 +114,8 @@ class NurseOrdersWidget(QWidget):
         self._orders_click_seq = 0
         self._pending_admin_write_count = 0
         self._pending_admin_ids: set[int] = set()
+        self._confirmed_nurse_admins = {}
+        self._mark_context_epoch = 0
         self._balance_mark_overrides = {}
         self._balance_mark_override_seq = 0
         self._deferred_change_reload = False
@@ -411,6 +415,7 @@ class NurseOrdersWidget(QWidget):
         self.shift_date = shift_date
         current_context_key = self._current_context_key()
         if previous_context_key != current_context_key or previous_service is not self.service:
+            self._mark_context_epoch += 1
             orders_snapshot_recovery(self, role="nurse").context_changed()
             self._snapshot_seq += 1
             finish_orders_display(self, "cancelled")
@@ -430,6 +435,7 @@ class NurseOrdersWidget(QWidget):
             self._deferred_change_reload = False
             self._pending_admin_write_count = 0
             self._pending_admin_ids.clear()
+            self._confirmed_nurse_admins.clear()
             self._reset_change_batch(stop_timer=True)
             self._clear_soft_update_state()
             self._set_orders_load_state("idle")
@@ -1252,15 +1258,7 @@ class NurseOrdersWidget(QWidget):
             len(snapshot.get("admin_rows") or []),
             scroll_value,
         )
-        pending_admins = {
-            key: copy(admin)
-            for key, admin in getattr(self.model, "admin_map", {}).items()
-            if admin is not None
-            and int(getattr(admin, "id", 0) or 0) in self._pending_admin_ids
-        }
-        self._apply_full_snapshot_to_model(snapshot)
-        if pending_admins:
-            self.model.admin_map.update(pending_admins)
+        self._apply_full_snapshot_with_mark_guards(snapshot)
         self._restore_table_scroll(scroll_value)
         self._cached_has_administrations = bool(snapshot.get("has_any_administrations", False))
         self._cached_has_orders = bool(snapshot.get("has_any_orders", False))
@@ -1318,9 +1316,19 @@ class NurseOrdersWidget(QWidget):
             self.model is None
             or time.monotonic() >= self._admin_only_snapshot_until
             or not hasattr(self.model, "apply_admin_rows_snapshot")
-            or not self.model.apply_admin_rows_snapshot(snapshot)
         ):
             return False
+
+        if self._confirmed_nurse_admins:
+            versions = {admin.id: int(admin.version or 0) for admin in self._confirmed_nurse_admins.values()}
+            if any(
+                row["id"] in versions and int(row.get("version") or 0) < versions[row["id"]]
+                for row in snapshot.get("admin_rows") or ()
+            ):
+                return False
+        if not self.model.apply_admin_rows_snapshot(snapshot):
+            return False
+        self._confirmed_nurse_admins.clear()
 
         self._cached_has_administrations = bool(snapshot.get("has_any_administrations", False))
         self._cached_has_orders = bool(snapshot.get("has_any_orders", False))
@@ -1359,6 +1367,29 @@ class NurseOrdersWidget(QWidget):
             )
         except Exception:
             return None
+
+    def _apply_full_snapshot_with_mark_guards(self, snapshot):
+        pending_admins = {
+            key: copy(admin)
+            for key, admin in getattr(self.model, "admin_map", {}).items()
+            if admin is not None and int(getattr(admin, "id", 0) or 0) in self._pending_admin_ids
+        }
+        self._apply_full_snapshot_to_model(snapshot)
+        for key, confirmed in list(self._confirmed_nurse_admins.items()):
+            observed = self.model.admin_map.get(key)
+            if self._same_admin_not_newer(observed, confirmed) and observed.version != confirmed.version:
+                self.model.admin_map[key] = confirmed
+            else:
+                self._confirmed_nurse_admins.pop(key)
+        active_orders = {order.id for order in self.model.orders} if pending_admins else set()
+        for key, pending_admin in pending_admins.items():
+            observed = self.model.admin_map.get(key)
+            if key[0] in active_orders and (
+                observed is None or self._same_admin_not_newer(observed, pending_admin)
+            ):
+                self.model.admin_map[key] = pending_admin
+            else:
+                self._discard_balance_mark_override(pending_admin.id)
 
     def _apply_full_snapshot_to_model(self, snapshot):
         table = getattr(self, "table_view", None)
@@ -1616,11 +1647,12 @@ class NurseOrdersWidget(QWidget):
                 round((time.perf_counter() - queued_at) * 1000.0, 1),
                 exc,
             )
+            handled = False
             try:
-                if on_error:
-                    on_error(exc)
+                handled = bool(on_error and on_error(exc))
             finally:
-                self._show_warning(f"Ошибка сохранения: {exc}")
+                if not handled:
+                    self._show_warning(f"Ошибка сохранения: {exc}")
 
         self.service.enqueue_write(
             description=description,
@@ -1847,8 +1879,8 @@ class NurseOrdersWidget(QWidget):
         self._pending_admin_ids.add(int(admin_id))
 
     def _finish_admin_write(self, admin_id: int):
-        self._pending_admin_write_count = max(0, self._pending_admin_write_count - 1)
         self._pending_admin_ids.discard(int(admin_id))
+        self._pending_admin_write_count = len(self._pending_admin_ids)
 
     def _schedule_silent_sync(self):
         self._silent_sync_timer.start(self._silent_sync_delay_ms)
@@ -1886,15 +1918,29 @@ class NurseOrdersWidget(QWidget):
             return None
         return (order_id, planned_time.isoformat())
 
-    def _restore_admin_cell(self, index, key, previous_admin):
-        if self.model is None or key is None or not index.isValid():
+    @staticmethod
+    def _same_admin_not_newer(observed, original):
+        return (
+            observed is not None
+            and observed.id == original.id
+            and int(observed.version or 0) <= int(original.version or 0)
+        )
+
+    def _emit_mark_cell_changed(self, key):
+        row = next((i for i, order in enumerate(self.model.orders) if order.id == key[0]), None)
+        col = next((i for i, dt in enumerate(self.model.time_slots, 1) if dt.isoformat() == key[1]), None)
+        if row is not None and col is not None:
+            index = self.model.index(row, col)
+            self.model.dataChanged.emit(index, index, [Qt.UserRole])
+
+    def _restore_admin_cell(self, key, previous_admin):
+        if self.model is None or key is None or not self._same_admin_not_newer(
+            self.model.admin_map.get(key), previous_admin,
+        ):
             return
-        if previous_admin is not None:
-            self.model.admin_map[key] = copy(previous_admin)
-        else:
-            self.model.admin_map.pop(key, None)
+        self.model.admin_map[key] = copy(previous_admin)
         self._cached_has_administrations = self._model_has_administrations()
-        self.model.dataChanged.emit(index, index, [Qt.UserRole])
+        self._emit_mark_cell_changed(key)
         self.check_drafts()
         self.localBalanceChanged.emit()
 
@@ -1918,24 +1964,25 @@ class NurseOrdersWidget(QWidget):
         self.model.admin_map[key] = optimistic_admin
         self.model.dataChanged.emit(index, index, [Qt.UserRole])
 
-    def _apply_pending_nurse_mark(self, index, admin, mark: str):
+    def _apply_pending_nurse_mark(self, index, admin, mark: str, *, marked_at=None):
         if not self.model or not index.isValid() or admin is None:
             return
         key = self._admin_key_from_admin(admin)
-        if key is None:
+        if key is None or not self._same_admin_not_newer(self.model.admin_map.get(key), admin):
             return
         pending_admin = copy(admin)
-        actual_time = datetime.now() if mark else None
+        actual_time = (marked_at or datetime.now()) if mark else None
         setattr(pending_admin, "_pending_mark", mark or "")
         self.model.admin_map[key] = pending_admin
         self._balance_mark_override_seq += 1
         self._balance_mark_overrides[int(getattr(admin, "id", 0) or 0)] = {
             "mark": mark or "",
             "actual_time": actual_time,
+            "base_version": int(getattr(admin, "version", 0) or 0),
             "sequence": self._balance_mark_override_seq,
             "pending": True,
         }
-        self.model.dataChanged.emit(index, index, [Qt.UserRole])
+        self._emit_mark_cell_changed(key)
         self.localBalanceChanged.emit()
 
     def balance_mark_overrides(self) -> dict:
@@ -1963,25 +2010,81 @@ class NurseOrdersWidget(QWidget):
         except (TypeError, ValueError):
             pass
 
-    def _apply_committed_nurse_mark(self, index, admin, mark: str):
+    def _apply_committed_nurse_mark(self, admin, mark: str, *, marked_at=None):
+        key = self._admin_key_from_admin(admin)
+        observed = self.model.admin_map.get(key) if self.model is not None and key is not None else None
+        if not self._same_admin_not_newer(observed, admin):
+            self._discard_balance_mark_override(admin.id)
+            self.balanceSnapshotRequired.emit()
+            return
         override = self._balance_mark_overrides.get(int(admin.id)) if admin is not None else None
         if override is not None:
             override["pending"] = False
         self.balanceSnapshotRequired.emit()
-        if not self.model or not index.isValid() or admin is None:
-            return
-        key = self._admin_key_from_admin(admin)
-        if key is None:
-            return
-        committed_admin = copy(admin)
+        committed_admin = copy(observed)
         committed_admin.version = int(getattr(admin, "version", 0) or 0) + 1
         committed_admin.comment = mark or ""
-        committed_admin.actual_time = datetime.now() if mark else None
+        committed_admin.actual_time = (marked_at or datetime.now()) if mark else None
         if hasattr(committed_admin, "_pending_mark"):
             delattr(committed_admin, "_pending_mark")
         self.model.admin_map[key] = committed_admin
-        self.model.dataChanged.emit(index, index, [Qt.UserRole])
+        self._confirmed_nurse_admins[key] = committed_admin
+        self._emit_mark_cell_changed(key)
         self.localBalanceChanged.emit()
+
+    def _submit_table_mark(self, index, admin, mark, operation, click_seq):
+        context_epoch = self._mark_context_epoch
+        admission_id = self.admission_id
+        service = self.service
+        admin_id = int(admin.id)
+        key = self._admin_key_from_admin(admin)
+        marked_at = operation.kwargs.get("marked_at")
+        previous_admin = copy(admin)
+
+        def is_current():
+            return context_epoch == self._mark_context_epoch
+
+        def refresh():
+            if is_current():
+                self.request_refresh(force=True)
+
+        def on_success():
+            if self._is_closing or not is_current():
+                return
+            self._finish_admin_write(admin_id)
+            self._apply_committed_nurse_mark(admin, mark, marked_at=marked_at)
+            self._on_mark_updated()
+
+        def on_error(exc):
+            if self._is_closing:
+                return True
+            current = is_current()
+            if current:
+                self._finish_admin_write(admin_id)
+                self._discard_balance_mark_override(admin_id)
+                self.balanceSnapshotRequired.emit()
+                self._restore_admin_cell(key, previous_admin)
+            show_clinical_write_failure(
+                self if current else self.window(), exc,
+                message=("Не удалось сохранить отметку назначения." if current else
+                         f"Не удалось сохранить отметку назначения в карте №{admission_id}."),
+                refresh=lambda: refresh_clinical_write_context(service, refresh, admission_id),
+                retry=submit if current else getattr(exc, "retry_clinical_write", None),
+                discard=operation.discard,
+            )
+            return True
+
+        def submit():
+            if self._is_closing or not is_current() or admin_id in self._pending_admin_ids:
+                return
+            self._apply_pending_nurse_mark(index, admin, mark, marked_at=marked_at)
+            self._begin_admin_write(admin_id)
+            self._enqueue_write(
+                f"nurse_order_mark:{admin_id}:seq={click_seq}", operation=operation,
+                on_success=on_success, on_error=on_error, block_ui=False,
+            )
+
+        submit()
 
     def eventFilter(self, obj, event):
         from PySide6.QtCore import QEvent
@@ -2030,16 +2133,16 @@ class NurseOrdersWidget(QWidget):
                                 )
                                 return True
                             if mark in (NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED):
-                                operation = lambda aid=admin_id: service.cancel_nurse_order_mark(aid, expected_version=expected_version)
+                                operation = clinical_write(service, "cancel_nurse_order_mark", admin_id, expected_version=expected_version)
                             else:
                                 next_mark = NURSE_MARK_EXECUTED
-                                operation = lambda aid=admin_id: service.set_nurse_order_mark(aid, NURSE_MARK_EXECUTED, expected_version=expected_version)
+                                operation = clinical_write(service, "set_nurse_order_mark", admin_id, next_mark, expected_version=expected_version, marked_at=datetime.now())
                         elif event.button() == Qt.RightButton:
                             if mark in (NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED):
-                                operation = lambda aid=admin_id: service.cancel_nurse_order_mark(aid, expected_version=expected_version)
+                                operation = clinical_write(service, "cancel_nurse_order_mark", admin_id, expected_version=expected_version)
                             else:
                                 next_mark = NURSE_MARK_NOT_EXECUTED
-                                operation = lambda aid=admin_id: service.set_nurse_order_mark(aid, NURSE_MARK_NOT_EXECUTED, expected_version=expected_version)
+                                operation = clinical_write(service, "set_nurse_order_mark", admin_id, next_mark, expected_version=expected_version, marked_at=datetime.now())
 
                         if operation:
                             if int(admin_id) in self._pending_admin_ids:
@@ -2062,32 +2165,7 @@ class NurseOrdersWidget(QWidget):
                                 str(event.button()),
                             )
                             self._admin_only_snapshot_until = time.monotonic() + self._admin_only_snapshot_window_sec
-                            key = self._admin_key_from_admin(admin)
-                            previous_admin = copy(admin) if key is not None else None
-                            write_context_key = self._current_context_key()
-                            self._apply_pending_nurse_mark(index, admin, next_mark)
-                            self._begin_admin_write(admin_id)
-
-                            def on_success():
-                                self._finish_admin_write(admin_id)
-                                if write_context_key == self._current_context_key():
-                                    self._apply_committed_nurse_mark(index, admin, next_mark)
-                                    self._on_mark_updated()
-
-                            def on_error(exc):
-                                self._finish_admin_write(admin_id)
-                                if write_context_key == self._current_context_key():
-                                    self._discard_balance_mark_override(admin_id)
-                                    self.balanceSnapshotRequired.emit()
-                                    self._restore_admin_cell(index, key, previous_admin)
-
-                            self._enqueue_write(
-                                f"nurse_order_mark:{admin_id}:seq={click_seq}",
-                                operation=operation,
-                                on_success=on_success,
-                                on_error=on_error,
-                                block_ui=False,
-                            )
+                            self._submit_table_mark(index, admin, next_mark, operation, click_seq)
                             return True
         return super().eventFilter(obj, event)
 

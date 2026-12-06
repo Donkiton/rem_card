@@ -62,6 +62,7 @@ class SnapshotApplicationMixin:
                 admission_id=payload.get("admission_id"),
                 shift_date=payload.get("shift_date"),
                 context_key=payload.get("context_key"),
+                request_source=payload.get("source"),
             )
             if applied:
                 orders_snapshot_recovery(self, role="doctor").applied()
@@ -152,7 +153,7 @@ class SnapshotApplicationMixin:
             return False
         return True
 
-    def _apply_snapshot_data(self, *, snapshot, admission_id, shift_date, context_key=None) -> bool:
+    def _apply_snapshot_data(self, *, snapshot, admission_id, shift_date, context_key=None, request_source=None) -> bool:
         current_context_key = self._current_context_key()
         if not self._snapshot_matches_current_context(snapshot, admission_id, shift_date, context_key, current_context_key):
             return False
@@ -192,16 +193,20 @@ class SnapshotApplicationMixin:
                 snapshot.get("context_hash"),
                 snapshot.get("load_trace_id"),
             )
-            self._queue_forced_reload_after_stale_snapshot(
-                reason="stale_apply_blocked",
-            )
+            if request_source != "write_conflict" or not self._retry_conflict_refresh():
+                self._queue_forced_reload_after_stale_snapshot(reason="stale_apply_blocked")
             return False
 
         if self._snapshot_predates_committed_doctor_mark(snapshot):
-            self._queue_forced_reload_after_stale_snapshot(reason="snapshot_before_doctor_mark")
+            if request_source != "write_conflict" or not self._retry_conflict_refresh():
+                self._queue_forced_reload_after_stale_snapshot(reason="snapshot_before_doctor_mark")
             return False
 
-        if self._should_preserve_local_cell_draft(snapshot):
+        overlapping, reconciled = self._reconcile_conflicting_draft(snapshot, request_source)
+        if overlapping:
+            return True
+
+        if reconciled is None and self._should_preserve_local_cell_draft(snapshot):
             logger.info(
                 "[OrdersClick] snapshot_skip_local_cell_draft_guard role=doctor admission_id=%s source=%s trace_id=%s current_has_drafts=%s snapshot_has_drafts=%s",
                 admission_id,
@@ -216,43 +221,14 @@ class SnapshotApplicationMixin:
             return True
 
         snapshot_signature = self._snapshot_apply_signature(snapshot, context_key)
-        if (
-            snapshot_signature is not None
-            and snapshot_signature == self._last_applied_snapshot_signature
-            and not self._pending_reorder_order_ids
+        if reconciled is None and self._skip_duplicate_applied_snapshot(
+            snapshot, snapshot_signature, admission_id, snapshot_change_id,
         ):
-            logger.info(
-                "[OrdersWidget] skip duplicate applied snapshot admission_id=%s context_hash=%s trace_id=%s version=%s",
-                admission_id,
-                snapshot.get("context_hash"),
-                snapshot.get("load_trace_id"),
-                snapshot.get("version"),
-            )
-            snapshot_source = str(snapshot.get("source") or "refresh").strip().lower()
-            metric_source = {
-                "user": "click",
-                "click": "click",
-                "post_finalize": "post_finalize",
-                "cache": "cache",
-            }.get(snapshot_source, "monitor")
-            record_metric(
-                "orders_snapshot_apply_skipped",
-                1,
-                admission_id=admission_id,
-                source=metric_source,
-                snapshot_source=snapshot_source,
-                reason="duplicate_snapshot",
-                context_hash=snapshot.get("context_hash"),
-                trace_id=snapshot.get("load_trace_id"),
-                version=snapshot.get("version"),
-            )
-            self._clear_soft_update_state()
-            observe_visible_orders_snapshot(self, snapshot, role="doctor", change_cursor=snapshot_change_id, applied=False)
             return True
 
         self._ensure_model_initialized()
         scroll_value = self._capture_table_scroll()
-        if self._try_apply_admin_only_snapshot(
+        if reconciled is None and self._try_apply_admin_only_snapshot(
             snapshot=snapshot,
             admission_id=admission_id,
             known_change_id=known_change_id,
@@ -273,7 +249,12 @@ class SnapshotApplicationMixin:
             len(snapshot.get("admin_rows") or []),
             scroll_value,
         )
-        self._apply_full_snapshot_to_model(snapshot)
+        if reconciled is None:
+            self._apply_full_snapshot_to_model(snapshot)
+        else:
+            self._discard_deferred_forced_reload_after_guard(discard_reason="write_conflict")
+            self._clear_local_cell_draft_guard()
+            self._apply_rebased_draft(snapshot, *reconciled)
         self._post_finalize_projection_pending = False
         legacy_preflight_detected = bool(
             snapshot.get("only_committed", False)
@@ -287,20 +268,22 @@ class SnapshotApplicationMixin:
         self.set_forced_read_only(self._forced_read_only)
         self._apply_pending_reorder_to_model()
         self._restore_table_scroll(scroll_value)
-        self._cached_has_drafts = bool(snapshot.get("has_any_draft", False)) or bool(self._pending_reorder_order_ids)
-        self._cached_has_administrations = bool(snapshot.get("has_any_administrations", False))
-        self._cached_has_orders = bool(snapshot.get("has_any_orders", False))
+        if reconciled is None:
+            self._cached_has_drafts = bool(snapshot.get("has_any_draft", False)) or bool(self._pending_reorder_order_ids)
+            self._cached_has_administrations = bool(snapshot.get("has_any_administrations", False))
+            self._cached_has_orders = bool(snapshot.get("has_any_orders", False))
         self._last_polled_change_id = max(known_change_id, snapshot_change_id)
         if self._last_polled_change_id > 0:
             self._last_polled_context_key = current_context_key
         self._apply_table_header_layout()
         self.check_drafts()
-        self._emit_committed_orders_balance_ready(
-            snapshot,
-            admission_id=admission_id,
-            shift_date=shift_date,
-            change_id=snapshot_change_id,
-        )
+        if reconciled is None or not self._has_local_draft_changes():
+            self._emit_committed_orders_balance_ready(
+                snapshot,
+                admission_id=admission_id,
+                shift_date=shift_date,
+                change_id=snapshot_change_id,
+            )
         self.localBalanceChanged.emit()
         self._clear_soft_update_state()
         record_orders_sync_event(
@@ -331,6 +314,59 @@ class SnapshotApplicationMixin:
                 ) if not self._is_closing and self._legacy_central_draft_detected else None,
             )
         return True
+
+    def _skip_duplicate_applied_snapshot(self, snapshot, signature, admission_id, change_id):
+        if signature is None or signature != self._last_applied_snapshot_signature or self._pending_reorder_order_ids:
+            return False
+        logger.info(
+            "[OrdersWidget] skip duplicate applied snapshot admission_id=%s context_hash=%s trace_id=%s version=%s",
+            admission_id,
+            snapshot.get("context_hash"),
+            snapshot.get("load_trace_id"),
+            snapshot.get("version"),
+        )
+        snapshot_source = str(snapshot.get("source") or "refresh").strip().lower()
+        metric_source = {
+            "user": "click",
+            "click": "click",
+            "post_finalize": "post_finalize",
+            "cache": "cache",
+        }.get(snapshot_source, "monitor")
+        record_metric(
+            "orders_snapshot_apply_skipped",
+            1,
+            admission_id=admission_id,
+            source=metric_source,
+            snapshot_source=snapshot_source,
+            reason="duplicate_snapshot",
+            context_hash=snapshot.get("context_hash"),
+            trace_id=snapshot.get("load_trace_id"),
+            version=snapshot.get("version"),
+        )
+        self._clear_soft_update_state()
+        observe_visible_orders_snapshot(self, snapshot, role="doctor", change_cursor=change_id, applied=False)
+        return True
+
+    def _reconcile_conflicting_draft(self, snapshot, request_source):
+        if (
+            request_source != "write_conflict"
+            or self._conflict_refresh_submission is None
+            or self._submitted_local_draft is not None
+            or self.model is None
+            or not snapshot.get("only_committed")
+            or snapshot.get("has_any_draft")
+        ):
+            return False, None
+        reconciled = self._draft_over_conflict_snapshot(snapshot, self._conflict_refresh_submission)
+        self._conflict_refresh_submission = None
+        if reconciled is not None:
+            return False, reconciled
+        self._queue_forced_reload_after_stale_snapshot(reason="draft_conflict_overlap")
+        self._show_warning(
+            "Свежие данные затрагивают ваш черновик. Черновик оставлен в карте. "
+            "Чтобы загрузить актуальный лист, сначала отмените изменения в черновике."
+        )
+        return True, None
 
     def _try_apply_admin_only_snapshot(
         self,
@@ -475,6 +511,8 @@ class SnapshotApplicationMixin:
         worker = self.sender()
         if worker is not None and worker is not self._snapshot_worker:
             return
+        if self._active_request_source == "write_conflict" and self._retry_conflict_refresh():
+            return
         if self._active_request_source == "post_finalize":
             try:
                 context_hash = self._build_orders_context().hash()
@@ -494,6 +532,25 @@ class SnapshotApplicationMixin:
         self._clear_soft_update_state()
         finish_orders_display(self, "error")
         logger.warning("[OrdersWidget] Orders snapshot load failed: %s", exc, exc_info=True)
+
+    def _retry_conflict_refresh(self):
+        submitted = self._conflict_refresh_submission
+        if submitted is None:
+            return False
+        if self._conflict_refresh_retries >= 2:
+            self._conflict_refresh_submission = None
+            self._show_warning("Не удалось обновить лист назначений. Черновик оставлен в карте.")
+            return True
+        self._conflict_refresh_retries += 1
+
+        def retry():
+            if self._conflict_refresh_submission is submitted and self._submitted_local_draft is None:
+                self._request_snapshot(
+                    force=True, source="write_conflict", priority="HIGH", invalidate_reason="write_conflict",
+                )
+
+        QTimer.singleShot(250 * self._conflict_refresh_retries, self, retry)
+        return True
 
     def _on_post_finalize_snapshot_watchdog(self):
         if self._is_closing:
@@ -708,7 +765,7 @@ class SnapshotApplicationMixin:
         source = str(value or "refresh").strip().lower() or "refresh"
         if source in {"user", "click", "user_click"}:
             return "click"
-        if source in {"post_finalize", "cache", "monitor", "background", "visible_tab", "refresh"}:
+        if source in {"post_finalize", "write_conflict", "cache", "monitor", "background", "visible_tab", "refresh"}:
             return source
         if source in {"local_silent_sync", "stale_snapshot", "poll_external_updates"}:
             return "monitor"
@@ -725,6 +782,7 @@ class SnapshotApplicationMixin:
             "visible_tab": 2,
             "click": 2,
             "post_finalize": 3,
+            "write_conflict": 4,
         }.get(cls._normalize_snapshot_source(source), 1)
         return source_rank * 10 + priority_rank
 

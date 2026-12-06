@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from copy import deepcopy
 from datetime import datetime, timedelta
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -12,13 +12,16 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
+from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
 from rem_card.data.dto.remcard_dto import AdministrationDTO, OrderDTO, OrderStatus, OrderType
+from rem_card.services.clinical_write import ClinicalJournalBusy, ClinicalOrderDependencyPending
 from rem_card.services.order_service import OrderConflictError, OrderService
 from rem_card.services.read_coordinator import OrdersContext
 from rem_card.ui.doctor_view.components.order_template_builder import build_orders_from_template
 from rem_card.ui.doctor_view.components.control_panel import ControlPanel
 from rem_card.ui.doctor_view.orders_widget import OrdersWidget
 from rem_card.ui.shared.components.vital_settings_dialog import VitalSettingsDialog
+from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.orders_model import OrdersModel
 
 
@@ -132,7 +135,9 @@ def test_doctor_mark_coalesces_pending_clicks_and_commits_displayed_revision():
         request = queued.pop()
         request["operation"]()
         request["on_success"](None)
-        assert written == [((101, "nurse_executed"), {"expected_version": 2})]
+        assert written[0][0] == (101, "nurse_executed")
+        assert written[0][1]["expected_version"] == 2
+        assert isinstance(written[0][1]["marked_at"], datetime)
         assert widget.model.admin_map[key].version == 3
         assert not hasattr(widget.model.admin_map[key], "_pending_mark")
         assert widget._pending_admin_write_count == 0
@@ -140,9 +145,15 @@ def test_doctor_mark_coalesces_pending_clicks_and_commits_displayed_revision():
         widget.shutdown()
 
 
-def test_doctor_mark_conflict_requires_fresh_display_before_another_write():
+def test_doctor_mark_conflict_requires_fresh_display_before_another_write(monkeypatch):
     from rem_card.services.concurrency import OrderMarkConflictError
     widget, _service, key, queued, written, refreshes, warnings = _make_mark_widget()
+    def choose_refresh(parent, title, message, actions):
+        warnings.append(message)
+        assert [caption for caption, _ in actions] == ["Обновить"]
+        return CustomMessageBox.Ok
+
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", choose_refresh)
     try:
         index = widget.model.index(0, 1)
         widget._handle_doctor_order_mark(index)
@@ -161,7 +172,8 @@ def test_doctor_mark_conflict_requires_fresh_display_before_another_write():
         widget._handle_doctor_order_mark(index)
         assert len(queued) == 1
         queued[0]["operation"]()
-        assert written == [((101, "nurse_executed"), {"expected_version": 5})]
+        assert written[0][0] == (101, "nurse_executed")
+        assert written[0][1]["expected_version"] == 5
         queued[0]["on_success"](None)
     finally:
         widget.shutdown()
@@ -522,6 +534,322 @@ def test_save_submits_exactly_one_write_task():
         widget.shutdown()
 
 
+def _draft_ack(widget, order, rows=(), *, id_map=None, written=(), change_id=18):
+    return {
+        "order_id_map": id_map or {order.id: order.id},
+        "committed_change_id": change_id,
+        "draft_projection": {
+            "admission_id": widget.admission_id,
+            "shift_date": widget.shift_date,
+            "only_committed": True,
+            "orders": [order],
+            "admin_rows": list(rows),
+            "written_admin_keys": list(written),
+        },
+    }
+
+
+def _planned_admin_row(order_id, key, *, row_id=51, comment=""):
+    return {
+        "id": row_id, "order_id": order_id, "planned_time": key[1],
+        "status": "planned", "cell_role": "single", "is_committed": 1,
+        "version": 1, "comment": comment,
+    }
+
+
+def test_clear_pending_new_order_survives_ack_and_can_be_undone():
+    widget, service = _make_widget()
+    requests = []
+    service.enqueue_write = lambda **request: requests.append(request)
+    try:
+        original = deepcopy(widget.model.orders[0])
+        widget._insert_local_orders_batch([original], replace_existing=True)
+        submitted = deepcopy(widget.model.orders[0])
+        widget.finalize_card()
+        widget._clear_local_orders()
+        assert widget.model.orders == []
+        assert widget.has_drafts()
+        assert widget._should_preserve_local_cell_draft({})
+        local_id = submitted.id
+        submitted.id, submitted.is_committed, submitted.revision = 42, 1, 0
+        requests[0]["on_success"](_draft_ack(widget, submitted, id_map={local_id: 42, original.id: original.id}))
+        assert widget.model.orders == []
+        assert widget._build_local_draft_payload()["deleted_order_ids"] == (42,)
+        assert widget.has_drafts()
+
+        widget.clear_drafts()
+
+        assert [order.id for order in widget.model.orders] == [42]
+        assert not widget.has_drafts()
+    finally:
+        widget.shutdown()
+
+
+def test_followup_save_freezes_click_and_rebases_new_order_and_cell_versions():
+    widget, service = _make_widget()
+    control = ControlPanel()
+    widget.draftStatusChanged.connect(control.set_save_active)
+    widget.draftSavePendingChanged.connect(control.set_save_pending)
+    widget.draftFollowupAvailableChanged.connect(control.set_save_followup_available)
+    control.btn_save.clicked.connect(widget.finalize_card)
+    requests = []
+    service.enqueue_write = lambda **request: requests.append(request)
+    try:
+        widget._insert_local_orders_batch([widget.model.orders[0]], replace_existing=True)
+        saved = deepcopy(widget.model.orders[0])
+        local_id, real_id = saved.id, 42
+        keys = [(real_id, slot.isoformat()) for slot in widget.model.time_slots[:3]]
+
+        def plan(column):
+            widget._handle_cell_action(widget.model.index(0, column), "orders_left_click", service.forbidden_cell_write)
+
+        plan(1)
+        control.btn_save.click()
+        assert not control.btn_save.isEnabled()
+        widget._clear_local_times()
+        plan(2)
+        assert control.btn_save.isEnabled()
+        control.btn_save.click()
+        assert len(requests) == 1
+        assert not control.btn_save.isEnabled()
+        plan(3)
+
+        saved.id, saved.is_committed = real_id, 1
+        requests[0]["on_success"](_draft_ack(
+            widget, saved, [_planned_admin_row(real_id, keys[0])],
+            id_map={local_id: real_id, 1: 1}, written=keys[:1],
+        ))
+        assert len(requests) == 2
+        assert set(widget.model.admin_map) == set(keys[1:])
+        write = requests[1]["operation"].kwargs
+        assert set(write["dirty_admin_keys"]) == set(keys[:2])
+        assert set(write["admin_map"]) == {keys[1]}
+        assert write["baseline_admin_map"][keys[0]].id == 51
+        assert write["orders"][0].id == real_id
+        assert write["expected_active_order_ids"] == (real_id,)
+
+        requests[1]["on_success"](_draft_ack(
+            widget, saved, [_planned_admin_row(real_id, keys[1], row_id=52)],
+            written=keys[:2], change_id=19,
+        ))
+        assert set(widget.model.admin_map) == set(keys[1:])
+        assert set(widget._local_draft_dirty_admin_keys) == {keys[2]}
+        assert widget.has_drafts() and control.btn_save.isEnabled()
+    finally:
+        widget.shutdown()
+        control.close()
+
+
+def test_followup_does_not_accept_peer_cell_version_from_first_projection():
+    widget, service = _make_widget()
+    requests = []
+    service.enqueue_write = lambda **request: requests.append(request)
+    try:
+        widget._handle_cell_action(widget.model.index(0, 1), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+        widget._handle_cell_action(widget.model.index(0, 2), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+        first, second = [(1, slot.isoformat()) for slot in widget.model.time_slots[:2]]
+        requests[0]["on_success"](_draft_ack(
+            widget, deepcopy(widget.model.orders[0]),
+            [_planned_admin_row(1, first), _planned_admin_row(1, second, row_id=52, comment="nurse_executed")],
+            written=(first,),
+        ))
+        write = requests[1]["operation"].kwargs
+        assert write["dirty_admin_keys"] == (second,)
+        assert second not in write["baseline_admin_map"]
+    finally:
+        widget.shutdown()
+
+
+def test_followup_preserves_explicit_cell_cancellation():
+    widget, service = _make_widget()
+    requests = []
+    service.enqueue_write = lambda **request: requests.append(request)
+    try:
+        widget._handle_cell_action(widget.model.index(0, 1), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+        key = (1, widget.model.time_slots[0].isoformat())
+        widget._recent_admin_cell_clicks.clear()
+        widget._handle_cell_action(widget.model.index(0, 1), "orders_middle_click", service.forbidden_cell_write)
+        widget.finalize_card()
+
+        requests[0]["on_success"](_draft_ack(
+            widget, deepcopy(widget.model.orders[0]), [_planned_admin_row(1, key)], written=(key,),
+        ))
+
+        assert widget.model.admin_map[key].status == "cancelled"
+        assert requests[1]["operation"].kwargs["admin_map"][key].status == "cancelled"
+    finally:
+        widget.shutdown()
+
+
+def test_followup_rejected_by_local_journal_leaves_draft_and_does_not_wait_on_exit():
+    widget, service = _make_widget()
+    requests, warnings = [], []
+    service.data_service = SimpleNamespace(_clinical_writes=object())
+
+    def enqueue(**request):
+        requests.append(request)
+        return request["operation"].method != "commit_local_order_followup"
+
+    service.enqueue_write = enqueue
+    widget._show_warning = warnings.append
+    try:
+        widget._handle_cell_action(widget.model.index(0, 1), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+        widget._clear_local_times()
+        widget._handle_cell_action(widget.model.index(0, 2), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+
+        assert len(requests) == 2 and len(warnings) == 1
+        assert not widget.has_unjournaled_followup()
+        assert not widget.has_queued_draft_save()
+        assert widget.has_drafts() and widget.is_draft_save_pending()
+        assert set(widget.model.admin_map) == {(1, widget.model.time_slots[1].isoformat())}
+    finally:
+        widget.shutdown()
+
+
+def test_failed_first_save_keeps_later_draft_and_stops_followup(monkeypatch):
+    widget, service = _make_widget()
+    requests, failures = [], []
+    service.enqueue_write = lambda **request: requests.append(request)
+    monkeypatch.setattr(
+        "rem_card.ui.doctor_view.order_features.draft_management.show_clinical_write_failure",
+        lambda *_args, **kwargs: failures.append(kwargs),
+    )
+    try:
+        widget._handle_cell_action(widget.model.index(0, 1), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+        widget._clear_local_times()
+        widget._handle_cell_action(widget.model.index(0, 2), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+        assert widget.has_queued_draft_save()
+
+        requests[0]["on_error"](RuntimeError("test write failure"))
+
+        assert len(requests) == 1
+        assert not widget.has_queued_draft_save()
+        assert not widget.is_draft_save_pending()
+        assert widget.has_drafts()
+        assert set(widget.model.admin_map) == {(1, widget.model.time_slots[1].isoformat())}
+        assert len(failures) == 1
+    finally:
+        widget.shutdown()
+
+
+def _queue_two_draft_saves(widget, service, *, owner=None):
+    requests = []
+    service.data_service = SimpleNamespace(_clinical_writes=object())
+
+    def enqueue(**request):
+        requests.append(request)
+        if owner is not None:
+            request["operation"]._owner = owner
+        return True
+
+    service.enqueue_write = enqueue
+    for column in (1, 2):
+        widget._handle_cell_action(widget.model.index(0, column), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+    assert len(requests) == 2 and widget.has_queued_draft_save()
+    return requests
+
+
+@pytest.mark.parametrize("child_failure_timing", ["buffered", "late"])
+def test_retry_first_save_resumes_journaled_followup_with_same_id(monkeypatch, child_failure_timing):
+    widget, service = _make_widget()
+    requests = _queue_two_draft_saves(widget, service, owner=object())
+    failures = []
+    monkeypatch.setattr(
+        "rem_card.ui.doctor_view.order_features.draft_management.show_clinical_write_failure",
+        lambda *_args, **kwargs: failures.append(kwargs),
+    )
+    try:
+        first, second = [(1, slot.isoformat()) for slot in widget.model.time_slots[:2]]
+        first_write, second_write = [request["operation"] for request in requests]
+        child_error = ClinicalOrderDependencyPending("parent not committed")
+        if child_failure_timing == "buffered":
+            requests[1]["on_error"](child_error)
+        requests[0]["on_error"](QueuedWriteDeadlineExceeded("test contention"))
+
+        assert len(failures) == 1
+        failures[0]["retry"]()
+        assert requests[2]["operation"] is first_write
+        requests[2]["on_success"](_draft_ack(
+            widget, deepcopy(widget.model.orders[0]), [_planned_admin_row(1, first)], written=(first,),
+        ))
+        if child_failure_timing == "late":
+            requests[1]["on_error"](child_error)
+
+        assert len(requests) == 4 and len(failures) == 1
+        assert requests[3]["operation"] is second_write
+        assert widget.is_draft_save_pending()
+        requests[3]["on_success"](_draft_ack(
+            widget, deepcopy(widget.model.orders[0]),
+            [_planned_admin_row(1, first), _planned_admin_row(1, second, row_id=52)],
+            written=(second,), change_id=19,
+        ))
+        assert not widget.is_draft_save_pending()
+    finally:
+        widget.shutdown()
+
+
+@pytest.mark.parametrize("discard", [True, False])
+def test_failed_parent_dialog_distinguishes_cancel_from_dismissal(monkeypatch, discard):
+    widget, service = _make_widget()
+    removed = []
+
+    def remove(operation_id):
+        removed.append(operation_id)
+        return True
+
+    requests = _queue_two_draft_saves(widget, service, owner=SimpleNamespace(discard=remove))
+
+    def handle_failure(*_args, **kwargs):
+        if discard:
+            kwargs["discard"]()
+
+    monkeypatch.setattr(
+        "rem_card.ui.doctor_view.order_features.draft_management.show_clinical_write_failure", handle_failure,
+    )
+    try:
+        requests[0]["on_error"](QueuedWriteDeadlineExceeded("test contention"))
+        requests[1]["on_error"](ClinicalOrderDependencyPending("parent not committed"))
+        assert removed == ([request["operation"].operation_id for request in requests] if discard else [])
+        assert widget.has_drafts() and not widget.is_draft_save_pending()
+    finally:
+        widget.shutdown()
+
+
+def test_deferred_followup_admission_failure_keeps_draft_for_same_id_retry(monkeypatch):
+    widget, service = _make_widget()
+    requests = _queue_two_draft_saves(widget, service)
+    failures = []
+    monkeypatch.setattr(
+        "rem_card.ui.doctor_view.order_features.draft_management.show_clinical_write_failure",
+        lambda *_args, **kwargs: failures.append(kwargs),
+    )
+    try:
+        first, second = [(1, slot.isoformat()) for slot in widget.model.time_slots[:2]]
+        child = requests[1]["operation"]
+        requests[1]["on_error"](ClinicalJournalBusy("test local journal contention"))
+        assert not failures
+        requests[0]["on_success"](_draft_ack(
+            widget, deepcopy(widget.model.orders[0]), [_planned_admin_row(1, first)], written=(first,),
+        ))
+
+        assert len(failures) == 1
+        assert "не принято в локальный журнал" in failures[0]["message"]
+        assert set(widget._local_draft_dirty_admin_keys) == {second}
+        assert not widget.is_draft_save_pending()
+        failures[0]["retry"]()
+        assert len(requests) == 3 and requests[-1]["operation"] is child
+    finally:
+        widget.shutdown()
+
+
 @pytest.mark.parametrize("orientation", [Qt.Horizontal, Qt.Vertical])
 def test_save_button_keeps_geometry_and_waits_for_current_projection(orientation):
     widget, service = _make_widget()
@@ -610,7 +938,8 @@ def test_post_finalize_snapshot_emits_committed_orders_for_balance_before_refres
         widget.shutdown()
 
 
-def test_double_save_queues_once_and_error_keeps_overlay_for_retry():
+def test_double_save_queues_once_and_error_keeps_overlay_for_retry(monkeypatch):
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", lambda *_: CustomMessageBox.Cancel)
     widget, service = _make_widget()
     try:
         widget._handle_cell_action(
@@ -764,7 +1093,8 @@ def test_save_publishes_write_snapshot_to_read_coordinator():
         widget.shutdown()
 
 
-def test_conflict_invalidates_cache_and_forces_authoritative_reload():
+def test_conflict_invalidates_cache_and_forces_authoritative_reload(monkeypatch):
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", lambda *_: CustomMessageBox.Ok)
     widget, service = _make_widget()
     invalidations = []
     refreshes = []
@@ -805,7 +1135,63 @@ def test_conflict_invalidates_cache_and_forces_authoritative_reload():
                 "invalidate_reason": "write_conflict",
             }
         ]
+        assert widget.has_drafts()
+        assert widget._apply_snapshot_data(
+            snapshot=deepcopy(widget._draft_baseline_snapshot), admission_id=1,
+            shift_date=widget.shift_date, request_source="write_conflict",
+        )
         assert not widget.has_drafts()
+    finally:
+        widget.shutdown()
+
+
+@pytest.mark.parametrize("refresh", ["dismiss", "apply", "overlap"])
+def test_order_conflict_preserves_changes_made_after_submission(monkeypatch, refresh):
+    choice = CustomMessageBox.Cancel if refresh == "dismiss" else CustomMessageBox.Ok
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", lambda *_: choice)
+    widget, service = _make_widget()
+    queued, requested, warnings = [], [], []
+    widget._enqueue_write = lambda *_args, **kwargs: queued.append(kwargs)
+    widget._request_snapshot = lambda **kwargs: requested.append(kwargs)
+    widget._show_warning = warnings.append
+    try:
+        original = deepcopy(widget._draft_baseline_snapshot)
+        first, later = [(1, slot.isoformat()) for slot in widget.model.time_slots[:2]]
+        widget._handle_cell_action(widget.model.index(0, 1), "orders_left_click", service.forbidden_cell_write)
+        widget.finalize_card()
+        widget._handle_cell_action(widget.model.index(0, 2), "orders_left_click", service.forbidden_cell_write)
+
+        queued[0]["on_error"](OrderConflictError(reason="administration_version_mismatch"))
+
+        assert widget.has_drafts()
+        assert set(widget.model.admin_map) == {first, later}
+        snapshot = dict(original, change_id=38, admin_rows=[
+            _planned_admin_row(1, first, comment="nurse_not_executed"),
+        ])
+        assert widget._apply_snapshot_data(snapshot=snapshot, admission_id=1, shift_date=widget.shift_date)
+        assert widget.model.admin_map[first].comment != "nurse_not_executed"
+        assert later in widget.model.admin_map
+        if refresh == "dismiss":
+            assert not requested
+            return
+        assert requested[-1]["source"] == "write_conflict"
+        if refresh == "overlap":
+            snapshot["admin_rows"].append(_planned_admin_row(1, later, row_id=52, comment="nurse_executed"))
+        assert widget._apply_snapshot_data(
+            snapshot=MappingProxyType(dict(snapshot, admin_rows=tuple(map(MappingProxyType, snapshot["admin_rows"])))),
+            admission_id=1, shift_date=widget.shift_date, request_source="write_conflict",
+        )
+        assert widget.has_drafts()
+        assert later in widget.model.admin_map
+        if refresh == "overlap":
+            assert warnings
+            assert widget.model.admin_map[later].comment != "nurse_executed"
+        else:
+            assert widget.model.admin_map[first].comment == "nurse_not_executed"
+            assert widget._build_local_draft_payload()["dirty_admin_keys"] == (later,)
+            widget.clear_drafts()
+            assert widget.model.admin_map[first].comment == "nurse_not_executed"
+            assert later not in widget.model.admin_map
     finally:
         widget.shutdown()
 
@@ -995,6 +1381,7 @@ def test_committed_order_delete_disappears_immediately_and_cancel_restores_it():
         payload = widget._build_local_draft_payload()
         assert len(payload["orders"]) == 1
         assert getattr(payload["orders"][0], "_pending_delete", False)
+        assert payload["deleted_order_ids"] == (order.id,)
         assert payload["expected_revisions"] == {order.id: order.revision}
         assert service.commit_calls == 0
 
@@ -1072,6 +1459,7 @@ def test_deleted_order_is_sent_as_tombstone_only_when_orders_sheet_is_saved():
         saved_orders = service.commit_payloads[0]["orders"]
         assert len(saved_orders) == 1
         assert getattr(saved_orders[0], "_pending_delete", False)
+        assert service.commit_payloads[0]["deleted_order_ids"] == (order.id,)
     finally:
         widget.shutdown()
 

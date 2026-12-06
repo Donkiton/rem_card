@@ -268,6 +268,30 @@ def test_confirmed_application_exit_does_not_ask_to_return_to_roles(shell, monke
     assert calls == [True]
 
 
+@pytest.mark.parametrize("rejected", [False, True])
+def test_application_exit_waits_for_local_admission_and_preserves_a_rejected_input_dialog(shell, monkeypatch, rejected):
+    from PySide6.QtTest import QTest
+
+    admission_state = [(True, False, 0)]
+    service = SimpleNamespace(clinical_intake_exit_state=lambda: admission_state[0])
+    shell.container = SimpleNamespace(data_service=service)
+    calls = []
+    monkeypatch.setattr(shell, "request_role_exit", lambda force=False: calls.append(force))
+    shell.show()
+    shell.request_application_exit(confirmed=True)
+    assert shell.isVisible()
+    assert not calls and shell._exit_started is None
+
+    admission_state[0] = (False, rejected, int(rejected))
+    deadline = time.monotonic() + 2
+    while shell._clinical_intake_exit_waiting and time.monotonic() < deadline:
+        QTest.qWait(20)
+
+    assert not shell._clinical_intake_exit_waiting
+    assert shell.isVisible() == rejected
+    assert calls == ([] if rejected else [True])
+
+
 @pytest.mark.parametrize('exit_action', ['button', 'native_close'])
 def test_application_exit_hides_window_and_keeps_runtime_until_drain(shell, monkeypatch, exit_action):
     from PySide6.QtWidgets import QWidget
@@ -331,6 +355,39 @@ def test_role_button_still_returns_to_chooser_after_drain(shell, monkeypatch):
     shell._finish_drained()
     assert not shell._pending_exit
     assert shell.stack.currentWidget() is shell.welcome
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_exit_waits_for_followup_order_save(shell, monkeypatch, success):
+    from PySide6.QtCore import QObject, Signal
+
+    class Orders(QObject):
+        localDraftResolutionFinished = Signal(bool)
+
+        def has_unjournaled_followup(self):
+            return True
+
+    orders = Orders()
+    shell.role_window = SimpleNamespace(_doctor_orders_widget_for_close=lambda: orders)
+    calls = []
+    monkeypatch.setattr(shell, "request_role_exit", lambda **kwargs: calls.append(kwargs))
+    shell._begin_application_exit()
+    assert shell._defer_role_exit_for_order_save()
+    assert shell._defer_role_exit_for_order_save()
+    assert not shell.stack.isEnabled()
+    assert not calls
+
+    orders.localDraftResolutionFinished.emit(success)
+    QApplication.processEvents()
+
+    assert not shell._orders_exit_waiting
+    if success:
+        assert calls == [{"force": True}]
+    else:
+        assert not calls
+        assert not shell._pending_exit
+        assert shell.isVisible()
+        assert shell.stack.isEnabled()
 
 
 @pytest.mark.parametrize('index,result', [(0, QMessageBox.Yes), (1, QMessageBox.No)])
@@ -1196,7 +1253,7 @@ def test_hung_release_keeps_hidden_event_loop_and_exit_guard_active(shell, monke
         _wait_for(lambda: not shell._workers)
 
 
-def test_native_second_close_offers_force_and_decline_keeps_deadline(shell, monkeypatch):
+def test_native_second_close_leaves_the_original_deadline_for_the_next_process(shell, monkeypatch):
     guard = shell._exit_guard = _ExitGuard()
     shell._begin_application_exit()
     started = shell._exit_started
@@ -1204,30 +1261,114 @@ def test_native_second_close_offers_force_and_decline_keeps_deadline(shell, monk
     monkeypatch.setattr(QMessageBox, 'question', lambda *a: prompts.append(a) or QMessageBox.No)
     event = SimpleNamespace(spontaneous=lambda: True, ignore=lambda: ignored.append(True))
     shell.closeEvent(event)
-    assert prompts and ignored and not guard.forced
+    assert not prompts and ignored and not guard.forced
+    assert shell._is_closing
     assert shell._exit_started == started and guard.arms == ['shutdown']
 
 
-@pytest.mark.parametrize('start_another_exit', [False, True])
-def test_stale_force_answer_cannot_kill_reopened_application(shell, monkeypatch, start_another_exit):
-    from rem_card.ui import unified_window
-    # Windows/Python 3.11 can return the same monotonic timestamp for two
-    # consecutive requests. Ownership must not depend on clock resolution.
-    monkeypatch.setattr(unified_window, 'time', SimpleNamespace(monotonic=lambda: 123.0))
+def test_cancelled_close_can_resume_normal_single_instance_activation(shell):
     guard = shell._exit_guard = _ExitGuard()
     shell._begin_application_exit()
+    assert shell._is_closing
+    shell._cancel_exit_deadline()
+    shell._pending_exit = False
+    assert not shell._is_closing
+    assert not guard.armed
 
-    def stale_answer(*args):
-        shell._cancel_exit_deadline()
-        shell._pending_exit = False
-        if start_another_exit:
-            shell._begin_application_exit()
-        return QMessageBox.Yes
 
-    monkeypatch.setattr(QMessageBox, 'question', stale_answer)
-    shell._offer_force_exit()
-    assert guard.forced == 0
-    assert guard.armed is start_another_exit
+def test_recovered_clinical_conflict_refreshes_central_data_without_retrying(shell):
+    from PySide6.QtWidgets import QPushButton
+    from rem_card.ui.shared.custom_message_box import CustomMessageBox
+
+    app = QApplication.instance()
+    calls = []
+    service = SimpleNamespace(
+        recover_clinical_writes=lambda on_success, on_error: on_success([{
+            "state": "conflict", "operation_id": "operation", "label": "Баланс жидкости",
+            "admission_id": 21, "accepted_at": time.time(),
+        }]),
+        discard_recovered_clinical_write=lambda operation: calls.append(("discard", operation)),
+        retry_recovered_clinical_write=lambda *args: pytest.fail("a conflict was retried"),
+    )
+    shell.container = SimpleNamespace(
+        data_service=service, runtime_mode="network",
+        remcard_service=SimpleNamespace(prepare_clinical_conflict_refresh=lambda patient: calls.append(("central", patient))),
+    )
+    shell.role, shell.session_id = "nurse", "session"
+    shell.role_window = SimpleNamespace(nurse_main=SimpleNamespace(auto_refresh=lambda *, force: calls.append(("refresh", force))))
+
+    shell._recover_interrupted_writes()
+    app.processEvents()
+    dialog = next(window for window in app.topLevelWidgets() if isinstance(window, CustomMessageBox) and window.isVisible())
+    actions = [button for button in dialog.findChildren(QPushButton) if button.objectName() == "DialogOkBtn"]
+    assert [button.text() for button in actions] == ["Обновить"]
+    actions[0].click()
+    assert calls == [("central", 21), ("refresh", True), ("discard", "operation")]
+
+
+def test_recovered_clinical_results_do_not_open_in_a_replaced_or_closed_session(shell, monkeypatch):
+    from rem_card.ui.shared import clinical_recovery_dialogs
+
+    received = []
+    service = SimpleNamespace(
+        recover_clinical_writes=lambda on_success, on_error: received.append(on_success),
+    )
+    shell.container = SimpleNamespace(data_service=service)
+    shell.session_id = "previous"
+    monkeypatch.setattr(clinical_recovery_dialogs, "show_recovered_writes",
+                        lambda *args: pytest.fail("a stale recovery dialog was shown"))
+    shell._recover_interrupted_writes()
+    shell.session_id = "current"
+    received[0]([{"state": "unknown"}])
+
+    shell._recover_interrupted_writes()
+    shell._begin_application_exit()
+    received[1]([{"state": "unknown"}])
+
+
+@pytest.mark.parametrize("action", ["Повторить запись", "Отменить действие"])
+def test_recovered_confirmed_failure_offers_explicit_retry_or_cancel(shell, action):
+    from PySide6.QtWidgets import QPushButton
+    from rem_card.ui.shared.custom_message_box import CustomMessageBox
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    calls = []
+
+    def retry(operation_id, *, on_success, on_error):
+        calls.append(("retry", operation_id))
+        on_success(None)
+
+    service = SimpleNamespace(
+        retry_recovered_clinical_write=retry,
+        discard_recovered_clinical_write=lambda operation: calls.append(("discard", operation)),
+    )
+    show_recovered_writes(shell, service, [{
+        "state": "failed", "operation_id": "operation", "retryable": True, "admission_id": 21,
+    }], lambda: True, lambda patient: calls.append(("refresh", patient)))
+    dialog = shell.findChild(CustomMessageBox)
+    actions = [button for button in dialog.findChildren(QPushButton) if button.objectName() == "DialogOkBtn"]
+    assert [button.text() for button in actions] == ["Повторить запись", "Отменить действие"]
+    assert calls == []
+    next(button for button in actions if button.text() == action).click()
+    expected = [("retry", "operation"), ("refresh", 21)] if action == "Повторить запись" else [("discard", "operation")]
+    assert calls == expected
+
+
+def test_recovery_of_abandoned_order_followup_does_not_offer_retry(shell):
+    from PySide6.QtWidgets import QPushButton
+    from rem_card.ui.shared.custom_message_box import CustomMessageBox
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    discarded = []
+    service = SimpleNamespace(discard_recovered_clinical_write=discarded.append)
+    show_recovered_writes(shell, service, [{
+        "state": "dependency_abandoned", "operation_id": "followup",
+    }], lambda: True, lambda _: None)
+    dialog = shell.findChild(CustomMessageBox)
+    buttons = [button for button in dialog.findChildren(QPushButton) if button.objectName() == "DialogOkBtn"]
+    assert [button.text() for button in buttons] == ["Понятно", "Отменить действие"]
+    buttons[1].click()
+    assert discarded == ["followup"]
 
 
 def test_cancel_entry_unlock_error_also_finishes_exit(shell, monkeypatch):
@@ -1314,6 +1455,8 @@ def test_update_launch_is_async_responsive_and_not_duplicated(shell, monkeypatch
 
     shell._candidate = SimpleNamespace(version='5.1.11')
     shell._update_requested = True
+    shell._exit_guard = _ExitGuard()
+    shell._exit_guard.handoff_breakaway = True
     monkeypatch.setattr(update_launcher, 'launch_unified_update', launch)
     monkeypatch.setattr(shell, 'close', lambda: closed.append(True))
     event = SimpleNamespace(ignore=lambda: None, spontaneous=lambda: False)
@@ -1324,7 +1467,7 @@ def test_update_launch_is_async_responsive_and_not_duplicated(shell, monkeypatch
         assert shell._update_launch_dialog.isVisible()
         shell.closeEvent(event)
         assert len(launches) == 1 and launches[0][2] != gui_thread
-        assert launches[0][1] == {'wait_for_parent': True, 'wait_for_window': True}
+        assert launches[0][1] == {'wait_for_parent': True, 'wait_for_window': True, 'breakaway': True}
         QTimer.singleShot(0, lambda: ticks.append(True))
         _wait_for(lambda: bool(ticks))
         assert not closed

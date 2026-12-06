@@ -336,6 +336,7 @@ def launch_update(
     restart_exe: Optional[str] = None,
     wait_for_parent: bool = True,
     wait_for_window: bool = False,
+    breakaway: bool = False,
 ) -> bool:
     if not is_compiled():
         return False
@@ -385,7 +386,8 @@ def launch_update(
         args.extend(["--restart-exe", restart_exe])
 
     try:
-        process = popen_hidden(args, cwd=os.path.dirname(os.path.abspath(updater_path)))
+        launch_options = {"breakaway": True} if breakaway else {}
+        process = popen_hidden(args, cwd=os.path.dirname(os.path.abspath(updater_path)), **launch_options)
         _mark_starting_lock_updater_pid(starting_lock_path, getattr(process, "pid", 0))
         _mark_starting_lock_updater_pid(local_starting_lock_path, getattr(process, "pid", 0))
         poll = getattr(process, "poll", None)
@@ -413,14 +415,17 @@ def launch_unified_update(
     *,
     wait_for_parent: bool = True,
     wait_for_window: bool = False,
+    breakaway: bool = False,
 ) -> bool:
     """Launch an update and return to the single RemCard entry afterwards."""
-    window_options = {"wait_for_window": True} if wait_for_window else {}
+    launch_options = {"wait_for_window": True} if wait_for_window else {}
+    if breakaway:
+        launch_options["breakaway"] = True
     return launch_update(
         candidate,
         restart_exe=UNIFIED_APP_EXE_NAME,
         wait_for_parent=wait_for_parent,
-        **window_options,
+        **launch_options,
     )
 
 

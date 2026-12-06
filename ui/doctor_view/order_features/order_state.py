@@ -35,6 +35,7 @@ class OrderStateMixin:
         if self.model is not None:
             return bool(
                 self._has_local_draft_changes()
+                or getattr(self, "_submitted_local_draft", None) is not None
                 or self._cached_has_drafts
                 or getattr(self.model, "has_any_draft", False)
             )
@@ -93,6 +94,7 @@ class OrderStateMixin:
             return str(value or "").strip().lower() in {"1", "true", "yes"}
 
     def check_drafts(self):
+        self.draftFollowupAvailableChanged.emit(self._can_queue_followup_draft())
         self.draftStatusChanged.emit(self.has_drafts())
         self.administrationStatusChanged.emit(self.has_administrations())
         self.ordersPresenceChanged.emit(self.has_orders())

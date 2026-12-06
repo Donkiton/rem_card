@@ -6,6 +6,7 @@ from typing import List, Mapping, Optional, Sequence
 
 from rem_card.data.dao.sync_cursor import normalize_sync_cursor
 from rem_card.app.logger import logger
+from rem_card.services.concurrency import DataConflictError
 from rem_card.services.order_domain_service import OrderDomainService
 from rem_card.services.shift_service import ShiftService
 
@@ -18,7 +19,7 @@ CVP_QUICK_ORDER_TEXT = "ЦВД (см.вод.ст.)"
 CVP_QUICK_ORDER_KEY = "quick_cvp"
 
 
-class OrderConflictError(RuntimeError):
+class OrderConflictError(DataConflictError):
     def __init__(
         self,
         message: str = ORDER_CONFLICT_MESSAGE,
@@ -438,13 +439,14 @@ class OrderService:
         order: OrderDTO,
         position: int,
         current_orders: Mapping[int, object],
+        deleted_order_ids: set[int],
     ) -> tuple[int, int] | None:
         raw_order_id = getattr(order, "id", None)
         if raw_order_id is None:
             raise ValueError("Local draft order has no temporary identifier")
         local_order_id = int(raw_order_id)
         desired_sort_order = int(getattr(order, "sort_order", position) or 0)
-        pending_delete = bool(getattr(order, "_pending_delete", False))
+        pending_delete = local_order_id in deleted_order_ids
         status = self._order_status_value(order, pending_delete=pending_delete)
 
         if local_order_id <= 0:
@@ -487,6 +489,7 @@ class OrderService:
         end: datetime,
         effective_orders: Sequence[OrderDTO],
         current_orders: Mapping[int, object],
+        deleted_order_ids: set[int],
     ) -> dict[int, int]:
         order_id_map: dict[int, int] = {}
         for position, order in enumerate(effective_orders):
@@ -498,6 +501,7 @@ class OrderService:
                 order,
                 position,
                 current_orders,
+                deleted_order_ids,
             )
             if saved_ids is not None:
                 local_order_id, real_order_id = saved_ids
@@ -710,8 +714,10 @@ class OrderService:
         baseline_admin_map: Mapping[tuple, AdministrationDTO],
         expected_revisions=None,
         expected_active_order_ids: Optional[Sequence[int]] = None,
+        deleted_order_ids: Optional[Sequence[int]] = None,
         return_change_cursor: bool = False,
-    ) -> dict[int, int] | tuple[dict[int, int], int]:
+        return_projection: bool = False,
+    ) -> dict[int, int] | tuple[dict[int, int], int] | tuple[dict[int, int], int, dict]:
         """Apply the doctor's in-memory draft as one central transaction.
 
         Intermediate clicks never reach SQLite.  Only the final effective order
@@ -735,6 +741,14 @@ class OrderService:
                 expected_active_order_ids,
             )
             effective_orders, existing_ids, current_orders = self._load_local_draft_orders(cursor, orders)
+            if deleted_order_ids is None:
+                # Direct callers may still pass the original in-memory draft objects.
+                deleted_ids = {int(order.id) for order in effective_orders if getattr(order, "_pending_delete", False)}
+            else:
+                deleted_ids = {int(order_id) for order_id in deleted_order_ids}
+                if deleted_ids.difference(existing_ids):
+                    raise OrderConflictError("Изменился состав назначений для удаления. Обновите лист назначений.",
+                                             reason="stale_order_set")
             order_id_map = self._commit_local_draft_orders(
                 cursor,
                 admission_id,
@@ -742,6 +756,7 @@ class OrderService:
                 end,
                 effective_orders,
                 current_orders,
+                deleted_ids,
             )
 
             current_admins = self._fetch_latest_committed_admins(
@@ -776,7 +791,7 @@ class OrderService:
                 relevant = relevant or (current is not None and str(current["drug_key"] or "").lower().strip() in {"blood", "plasma"})
                 changed = (
                     current is None or local_id in dirty_order_ids
-                    or bool(getattr(order, "_pending_delete", False))
+                    or local_id in deleted_ids
                     or not self._order_row_matches_clinical_fields(current, order)
                     or str(current["status"] or "") != str(getattr(order.status, "value", order.status))
                 )
@@ -786,10 +801,33 @@ class OrderService:
                 self._domain_service.sync_transfusions_for_admission(
                     cursor, int(admission_id), order_ids=transfusion_ids,
                 )
-            if return_change_cursor:
+            if return_change_cursor or return_projection:
                 cursor.execute("SELECT COALESCE(MAX(id), 0) FROM change_log WHERE admission_id = ?", (admission_id,))
-                return order_id_map, int(cursor.fetchone()[0])
+                change_id = int(cursor.fetchone()[0])
+                if return_projection:
+                    return order_id_map, change_id, self._committed_draft_projection(
+                        cursor, admission_id, shift_date, start, end, order_id_map, current_admins, normalized_dirty,
+                    )
+                return order_id_map, change_id
             return order_id_map
+
+    def _committed_draft_projection(
+        self, cursor, admission_id, shift_date, start, end, order_id_map, previous_admins, dirty_keys,
+    ):
+        orders = self.dao.get_orders_in_range(admission_id, start, end, only_committed=True, cursor=cursor)
+        admins = self._fetch_latest_committed_admins(cursor, [order.id for order in orders], start, end)
+        written = []
+        for order_id, planned_time in dirty_keys:
+            key = (order_id_map.get(order_id), planned_time)
+            row = admins.get(key)
+            previous = previous_admins.get(key)
+            if row is not None and (previous is None or row["id"] != previous["id"]):
+                written.append(key)
+        return {
+            "admission_id": admission_id, "shift_date": shift_date, "only_committed": True,
+            "orders": orders, "admin_rows": [dict(row) for row in admins.values()],
+            "written_admin_keys": written,
+        }
 
     def add_order(self, dto: OrderDTO):
         with self.dao.db.remcard_transaction():
@@ -1767,14 +1805,20 @@ class OrderService:
     def apply_right_click(self, order: OrderDTO, admin, planned_time: datetime):
         self._domain_service.handle_right_click(order, admin, planned_time)
 
-    def set_nurse_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *, expected_version: Optional[int] = None):
-        return self._domain_service.set_nurse_status(admin_id, mark, performer_id=performer_id, expected_version=expected_version)
+    def set_nurse_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *,
+                         expected_version: Optional[int] = None, marked_at: datetime | None = None):
+        return self._domain_service.set_nurse_status(
+            admin_id, mark, performer_id=performer_id, expected_version=expected_version, marked_at=marked_at,
+        )
 
     def cancel_nurse_action(self, admin_id: int, *, expected_version: Optional[int] = None):
         return self._domain_service.cancel_nurse_action(admin_id, expected_version=expected_version)
 
-    def set_doctor_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *, expected_version: Optional[int] = None):
-        return self._domain_service.set_doctor_status(admin_id, mark, performer_id=performer_id, expected_version=expected_version)
+    def set_doctor_status(self, admin_id: int, mark: str, performer_id: Optional[int] = None, *,
+                          expected_version: Optional[int] = None, marked_at: datetime | None = None):
+        return self._domain_service.set_doctor_status(
+            admin_id, mark, performer_id=performer_id, expected_version=expected_version, marked_at=marked_at,
+        )
 
     def cancel_doctor_action(self, admin_id: int, *, expected_version: Optional[int] = None):
         return self._domain_service.cancel_doctor_action(admin_id, expected_version=expected_version)

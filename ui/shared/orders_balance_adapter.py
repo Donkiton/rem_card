@@ -218,10 +218,7 @@ def _current_orders_mark_overrides(current_orders_widget):
         pending = get_pending(admin_id) if callable(get_pending) else None
         if not pending:
             continue
-        overrides[int(admin_id)] = {
-            "comment": str(pending.get("mark") or ""),
-            "actual_time": _parse_datetime(pending.get("actual_time")),
-        }
+        overrides[int(admin_id)] = pending
 
     if overrides:
         return overrides
@@ -246,25 +243,7 @@ def apply_current_order_mark_overrides(
     if not overrides:
         return None
 
-    patched_orders = []
-    for order in orders or []:
-        order_copy = copy(order)
-        patched_admins = []
-        for admin in getattr(order, "administrations", []) or []:
-            admin_copy = copy(admin)
-            try:
-                override = overrides.get(int(getattr(admin, "id", 0) or 0))
-            except Exception:
-                override = None
-            if override is not None:
-                mark = str(override.get("comment") or "")
-                admin_copy.comment = mark if mark in _NURSE_MARKS else ""
-                admin_copy.actual_time = override.get("actual_time") if admin_copy.comment else None
-            patched_admins.append(admin_copy)
-        order_copy.administrations = patched_admins
-        patched_orders.append(order_copy)
-
-    return patched_orders
+    return _apply_mark_overrides(orders, overrides)
 
 
 def apply_orders_widget_mark_overrides(
@@ -292,6 +271,10 @@ def apply_orders_widget_mark_overrides(
     if not overrides:
         return None
 
+    return _apply_mark_overrides(orders, overrides)
+
+
+def _apply_mark_overrides(orders, overrides):
     patched_orders = []
     for order in orders or []:
         order_copy = copy(order)
@@ -302,7 +285,7 @@ def apply_orders_widget_mark_overrides(
                 override = overrides.get(int(getattr(admin, "id", 0) or 0))
             except Exception:
                 override = None
-            if override is not None:
+            if override is not None and _mark_override_matches_version(admin, override):
                 mark = str(override.get("mark") or "")
                 admin_copy.comment = mark if mark in _NURSE_MARKS else ""
                 admin_copy.actual_time = (
@@ -310,10 +293,20 @@ def apply_orders_widget_mark_overrides(
                     if admin_copy.comment
                     else None
                 )
+                # Subsequent overlays also need the newest version observed
+                # while preparing this projection.
+                admin_copy.version = int(override["base_version"])
             patched_admins.append(admin_copy)
         order_copy.administrations = patched_admins
         patched_orders.append(order_copy)
     return patched_orders
+
+
+def _mark_override_matches_version(admin, override):
+    base_version = override.get("base_version")
+    # A committed snapshot already at base_version + 1 contains either
+    # this operation's result or a competing write to the same cell.
+    return base_version is not None and int(getattr(admin, "version", 0) or 0) <= int(base_version)
 
 
 def build_balance_orders_from_orders_widget(
@@ -409,7 +402,20 @@ def project_balance_orders(committed_orders, orders_widget, admission_id, shift_
             if committed is not None:
                 admin_copy.comment = committed.comment
                 admin_copy.actual_time = committed.actual_time
+                admin_copy.version = committed.version
             admins.append(admin_copy)
         order_copy.administrations = admins
         projected.append(order_copy)
     return projected
+
+
+def read_local_oral_balance_state(widget, runtime):
+    snapshot = getattr(widget, "_snapshot", None)
+    if isinstance(snapshot, dict) and "events" in snapshot and "planned_rows" in snapshot:
+        authoritative = (runtime or {}).get("oral_change_id")
+        if authoritative is not None and int(snapshot.get("change_id") or 0) <= int(authoritative):
+            return None
+        return list(snapshot.get("events") or []), list(snapshot.get("planned_rows") or [])
+    if not hasattr(widget, "_events") and not hasattr(widget, "_plan"):
+        return None
+    return list(getattr(widget, "_events", []) or []), getattr(widget, "_plan", None)

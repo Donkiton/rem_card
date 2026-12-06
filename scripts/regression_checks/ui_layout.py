@@ -2230,6 +2230,7 @@ def _check_orders_balance_adapter_uses_local_state(temp_root: str) -> tuple[bool
                 201: {
                     "mark": mark,
                     "actual_time": (shift_start + timedelta(hours=1)).isoformat(),
+                    "base_version": 0,
                     "started_mono": 0.0,
                 }
             }

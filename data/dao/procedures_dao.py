@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from rem_card.services.concurrency import DATA_CONFLICT_MESSAGE, DataConflictError
+
 import json
 from datetime import datetime
 from typing import Any, Optional
@@ -479,7 +481,7 @@ class ProceduresDAO:
                 updated_by = ?,
                 revision = COALESCE(revision, 0) + 1,
                 updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
-            WHERE id = ?
+            WHERE id = ? AND is_deleted = 0 AND COALESCE(revision, 0) = ?
             """,
             (
                 dto.status,
@@ -493,8 +495,12 @@ class ProceduresDAO:
                 dto.notes,
                 dto.updated_by or "doctor",
                 int(dto.id),
+                int(dto.revision or 0),
             ),
         )
+        if cursor.rowcount != 1:
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
+        dto.revision = int(dto.revision or 0) + 1
         return int(dto.id)
 
     def save_cvc(self, cursor, dto: ProcedureCvcDTO):
@@ -839,7 +845,12 @@ class ProceduresDAO:
         )
         return self._map_consent(row) if row else None
 
-    def cancel_procedure(self, cursor, procedure_id: int, *, updated_by: str = "doctor"):
+    def cancel_procedure(self, cursor, procedure_id: int, *, updated_by: str = "doctor", expected_revision=None):
+        if expected_revision is not None:
+            cursor.execute("SELECT COALESCE(revision, 0) FROM procedures WHERE id = ? AND is_deleted = 0", (int(procedure_id),))
+            row = cursor.fetchone()
+            if row is None or int(row[0]) != expected_revision:
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
         del updated_by
         cursor.execute("DELETE FROM procedure_cvc WHERE procedure_id = ?", (int(procedure_id),))
         cursor.execute("DELETE FROM procedure_lumbar_puncture WHERE procedure_id = ?", (int(procedure_id),))

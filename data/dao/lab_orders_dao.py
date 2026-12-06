@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from rem_card.data.dto.lab_orders_dto import LabOrderDTO, LabOrderStatus
+from rem_card.services.concurrency import DATA_CONFLICT_MESSAGE, DataConflictError
 
 
 class LabOrdersDAO:
@@ -174,9 +175,12 @@ class LabOrdersDAO:
         completed_at: datetime,
         completed_by_role: str = "nurse",
         completed_by_user: Optional[str] = None,
+        expected_revision: Optional[int] = None,
     ) -> None:
+        revision_clause = "" if expected_revision is None else " AND COALESCE(revision, 0) = ?"
+        revision_params = () if expected_revision is None else (int(expected_revision),)
         cursor.execute(
-            """
+            f"""
             UPDATE lab_orders
             SET status = ?,
                 completed_at = ?,
@@ -184,7 +188,7 @@ class LabOrdersDAO:
                 completed_by_user = ?,
                 revision = COALESCE(revision, 0) + 1,
                 updated_at = STRFTIME('%Y-%m-%d %H:%M:%f', 'now')
-            WHERE id = ?
+            WHERE id = ? AND status <> ?{revision_clause}
             """,
             (
                 LabOrderStatus.COMPLETED.value,
@@ -192,9 +196,17 @@ class LabOrdersDAO:
                 completed_by_role,
                 completed_by_user,
                 int(order_id),
+                LabOrderStatus.COMPLETED.value,
+                *revision_params,
             ),
         )
         if cursor.rowcount == 0:
+            if expected_revision is not None:
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
+            cursor.execute("SELECT status FROM lab_orders WHERE id = ?", (int(order_id),))
+            row = cursor.fetchone()
+            if row and row[0] == LabOrderStatus.COMPLETED.value:
+                return
             raise ValueError("Назначение анализа не найдено.")
 
     def update_lab_order_details(
@@ -232,21 +244,19 @@ class LabOrdersDAO:
         )
         if cursor.rowcount == 0:
             if expected_revision is not None:
-                raise ValueError("Назначение анализа было изменено другим пользователем.")
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
             raise ValueError("Назначение анализа не найдено.")
 
-    def delete_lab_orders(self, cursor, admission_id: int, order_ids: list[int]) -> int:
+    def delete_lab_orders(self, cursor, admission_id: int, order_ids: list[int], *, expected_revisions=None) -> int:
         normalized_ids = sorted({int(order_id) for order_id in (order_ids or []) if order_id})
         if not normalized_ids:
             return 0
         placeholders = ", ".join("?" for _ in normalized_ids)
+        where = f"admission_id = ? AND id IN ({placeholders})"
+        params = (int(admission_id), *normalized_ids)
+        self._assert_expected_rows(cursor, where, params, expected_revisions)
         cursor.execute(
-            f"""
-            DELETE FROM lab_orders
-            WHERE admission_id = ?
-              AND id IN ({placeholders})
-            """,
-            (int(admission_id), *normalized_ids),
+            f"DELETE FROM lab_orders WHERE {where}", params,
         )
         deleted_count = int(cursor.rowcount or 0)
         if deleted_count != len(normalized_ids):
@@ -264,6 +274,7 @@ class LabOrdersDAO:
         card_day_id: Optional[str],
         start_dt: Optional[datetime],
         end_dt: Optional[datetime],
+        expected_revisions=None,
     ) -> None:
         params: list[Any] = [int(admission_id)]
         filters: list[str] = []
@@ -292,10 +303,18 @@ class LabOrdersDAO:
             params.extend([start_value, end_value, start_value, end_value])
         if not filters:
             return
-        cursor.execute(
-            f"DELETE FROM lab_orders WHERE admission_id = ? AND ({' OR '.join(filters)})",
-            tuple(params),
-        )
+        where = f"admission_id = ? AND ({' OR '.join(filters)})"
+        params = tuple(params)
+        self._assert_expected_rows(cursor, where, params, expected_revisions)
+        cursor.execute(f"DELETE FROM lab_orders WHERE {where}", params)
+
+    @staticmethod
+    def _assert_expected_rows(cursor, where, params, expected_revisions):
+        if expected_revisions is None:
+            return
+        cursor.execute(f"SELECT id, COALESCE(revision, 0) FROM lab_orders WHERE {where}", params)
+        if {int(row[0]): int(row[1]) for row in cursor.fetchall()} != expected_revisions:
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
 
     def _map(self, row) -> LabOrderDTO:
         data = self._row_dict(row)

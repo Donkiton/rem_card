@@ -3,6 +3,7 @@ from PySide6.QtCore import QAbstractTableModel, Qt, QModelIndex
 from datetime import datetime, timedelta
 from typing import List, Dict, Tuple
 from ...data.dto.remcard_dto import OrderDTO, OrderStatus, AdministrationDTO
+from rem_card.services.order_draft_followup import administration_from_row
 from ...data.dao.sync_cursor import EPOCH_SYNC_TS, is_cursor_newer, make_sync_cursor
 
 class OrdersModel(QAbstractTableModel):
@@ -131,27 +132,7 @@ class OrdersModel(QAbstractTableModel):
         planned_dt = datetime.fromisoformat(rd['planned_time'])
         return (rd['order_id'], planned_dt.isoformat())
 
-    def _row_to_admin_dto(self, rd: Dict) -> AdministrationDTO:
-        planned_dt = datetime.fromisoformat(rd['planned_time'])
-        actual_raw = rd.get('actual_time')
-        actual_dt = datetime.fromisoformat(actual_raw) if actual_raw else None
-        return AdministrationDTO(
-            id=rd['id'],
-            order_id=rd['order_id'],
-            chain_id=rd.get('chain_id'),
-            big_chain_id=rd.get('big_chain_id'),
-            cell_role=rd['cell_role'],
-            planned_time=planned_dt,
-            actual_time=actual_dt,
-            performer_id=rd.get('performer_id'),
-            status=rd['status'],
-            version=rd.get('version', 0) or 0,
-            is_committed=rd.get('is_committed', 0),
-            comment=rd.get('comment') or "",
-            volume_ml=rd.get('volume_ml', 0.0),
-            updated_at=rd.get('updated_at'),
-            last_modified_by=rd.get('last_modified_by')
-        )
+    _row_to_admin_dto = staticmethod(administration_from_row)
 
     def _compute_sync_cursor(self, rows) -> Dict[str, object]:
         max_cursor = make_sync_cursor(EPOCH_SYNC_TS, 0)

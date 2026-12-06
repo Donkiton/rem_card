@@ -169,6 +169,7 @@ class LabOrdersService:
         source_orders: Sequence[Any],
         created_by_role: str = "doctor",
         created_by_user: Optional[str] = None,
+        expected_revisions=None,
     ) -> list[int]:
         patient_id = self.dao.get_admission_patient_id(int(admission_id))
         if patient_id is None:
@@ -216,6 +217,7 @@ class LabOrdersService:
                 card_day_id=str(target_card_day_id or ""),
                 start_dt=target_start,
                 end_dt=target_end,
+                expected_revisions=expected_revisions,
             )
             return [self.dao.save_lab_order(cursor, dto) for dto in dtos]
 
@@ -231,6 +233,7 @@ class LabOrdersService:
         completed_at: Optional[datetime] = None,
         completed_by_role: str = "nurse",
         completed_by_user: Optional[str] = None,
+        expected_revision: Optional[int] = None,
     ) -> int:
         completed_dt = completed_at or datetime.now().replace(microsecond=0)
 
@@ -241,6 +244,7 @@ class LabOrdersService:
                 completed_at=completed_dt,
                 completed_by_role=completed_by_role or "nurse",
                 completed_by_user=completed_by_user,
+                expected_revision=expected_revision,
             )
             return int(order_id)
 
@@ -273,13 +277,13 @@ class LabOrdersService:
 
         return int(self._run_write(f"lab_order_update:{order_id}", operation))
 
-    def delete_lab_orders(self, admission_id: int, *, order_ids: Sequence[int]) -> int:
+    def delete_lab_orders(self, admission_id: int, *, order_ids: Sequence[int], expected_revisions=None) -> int:
         normalized_ids = sorted({int(order_id) for order_id in (order_ids or []) if order_id})
         if not normalized_ids:
             raise ValueError("Не выбраны анализы для удаления.")
 
         def operation(cursor):
-            return self.dao.delete_lab_orders(cursor, int(admission_id), normalized_ids)
+            return self.dao.delete_lab_orders(cursor, int(admission_id), normalized_ids, expected_revisions=expected_revisions)
 
         return int(self._run_write(f"lab_orders_delete:{admission_id}", operation))
 

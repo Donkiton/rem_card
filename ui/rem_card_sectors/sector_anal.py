@@ -1,4 +1,9 @@
 from __future__ import annotations
+from rem_card.services.clinical_write import clinical_write
+from rem_card.ui.shared.clinical_write_dialog import (
+    refresh_clinical_write_context, show_clinical_write_failure, show_detached_clinical_write_failure,
+    submit_clinical_write,
+)
 from rem_card.ui.styles.theme_manager import get_theme_manager
 from rem_card.ui.styles.theme_runtime import register_theme_callback, set_widget_style
 
@@ -316,6 +321,7 @@ class SectorAnal(BaseSectorWidget):
         self._refresh_error = False
         self._refresh_closed = False
         self._refresh_generation = 0
+        self._write_context_generation = 0
         self._refresh_context = None
         self._refresh_worker = None
         self._refresh_request = None
@@ -1004,6 +1010,7 @@ class SectorAnal(BaseSectorWidget):
         context = (self.remcard_service, self.admission_id, self.card_date, self.role_key)
         changed = context != self._refresh_context
         if changed:
+            self._reset_pending_writes_for_card_change()
             self._refresh_context = context
             self._last_content_hash = None
             self._snapshot_ready = False
@@ -1044,6 +1051,7 @@ class SectorAnal(BaseSectorWidget):
             self._on_snapshot_finished()
 
     def clear_context(self):
+        self._reset_pending_writes_for_card_change()
         self.admission_id = None
         self.card_date = None
         self._refresh_context = None
@@ -1054,6 +1062,11 @@ class SectorAnal(BaseSectorWidget):
         self._checked_order_ids.clear()
         self._set_snapshot_state("empty")
         self.set_lab_orders([])
+
+    def _reset_pending_writes_for_card_change(self):
+        self._write_context_generation += 1
+        self._delete_pending = self._load_yesterday_pending = self._edit_pending = False
+        self._completion_pending_ids.clear()
 
     def _snapshot_request_is_current(self):
         if self._refresh_closed or self._refresh_request is None:
@@ -1228,18 +1241,20 @@ class SectorAnal(BaseSectorWidget):
         if self._load_yesterday_worker and self._load_yesterday_worker.isRunning():
             return
 
+        admission_id = int(self.admission_id)
+        shift_date = self._effective_card_datetime()
+        service = self.remcard_service
+        expected_revisions = self._displayed_revisions()
         reply = CustomMessageBox.question(
             self,
             "Подтверждение",
             "Вы уверены, что хотите загрузить вчерашние анализы?\n"
             "Текущие анализы за выбранную карту будут заменены.",
         )
-        if reply != CustomMessageBox.Yes:
+        if (reply != CustomMessageBox.Yes or self.admission_id != admission_id
+                or self._effective_card_datetime() != shift_date or self.remcard_service is not service):
             return
 
-        admission_id = int(self.admission_id)
-        shift_date = self._effective_card_datetime()
-        service = self.remcard_service
         self._set_load_yesterday_pending(True)
 
         def job():
@@ -1254,6 +1269,7 @@ class SectorAnal(BaseSectorWidget):
                 "orders": orders,
                 "found_date": found_date,
                 "service": service,
+                "expected_revisions": expected_revisions,
             }
 
         self._load_yesterday_worker = AsyncCallThread(job)
@@ -1294,15 +1310,20 @@ class SectorAnal(BaseSectorWidget):
             if reply == CustomMessageBox.No:
                 self._set_load_yesterday_pending(False)
                 return
+            self._resolve_runtime_context()
+            if (self.admission_id != target_admission_id or self._effective_card_datetime() != target_shift_date
+                    or self.remcard_service is not service):
+                return
 
-        def operation():
-            return service.replace_lab_orders_from_date(
-                admission_id=target_admission_id,
-                target_shift_date=target_shift_date,
-                source_shift_date=found_date,
-                source_orders=yesterday_orders,
-                created_by_role="doctor",
-            )
+        operation = clinical_write(
+            service, "replace_lab_orders_from_date",
+            admission_id=target_admission_id,
+            target_shift_date=target_shift_date,
+            source_shift_date=found_date,
+            source_orders=yesterday_orders,
+            created_by_role="doctor",
+            expected_revisions=payload.get("expected_revisions"),
+        )
 
         def on_success(result=None):
             if self._refresh_closed:
@@ -1318,32 +1339,9 @@ class SectorAnal(BaseSectorWidget):
                 count = len(result or [])
                 CustomMessageBox.information(self, "Анализы", f"Загружено анализов: {count}.")
 
-        def on_error(exc):
-            if self._refresh_closed:
-                return
-            self._set_load_yesterday_pending(False)
-            self._last_content_hash = None
-            same_context = (
-                int(self.admission_id or 0) == target_admission_id
-                and self._effective_card_datetime() == target_shift_date
-            )
-            if same_context:
-                self.refresh(force=True)
-                CustomMessageBox.warning(self, "Ошибка загрузки", f"Не удалось загрузить вчерашние анализы: {exc}")
-
-        if hasattr(service, "enqueue_write"):
-            service.enqueue_write(
-                description=f"lab_orders_load_yesterday_ui:{target_admission_id}",
-                operation=operation,
-                on_success=on_success,
-                on_error=on_error,
-            )
-            return
-
-        try:
-            on_success(operation())
-        except Exception as exc:
-            on_error(exc)
+        self._submit_clinical_write(f"lab_orders_load_yesterday_ui:{target_admission_id}", operation, on_success,
+                                    lambda: self._set_load_yesterday_pending(True), lambda: self._set_load_yesterday_pending(False),
+                                    "Не удалось загрузить вчерашние анализы.")
 
     def _on_load_yesterday_lab_orders_failed(self, exc):
         if self._refresh_closed:
@@ -1404,17 +1402,14 @@ class SectorAnal(BaseSectorWidget):
             return
         expected_revision = _optional_int(_row_value(row_payload, "revision"))
         service = self.remcard_service
-        self._edit_pending = True
-        self._update_controls_state()
-
-        def operation():
-            return service.update_lab_order_details(
-                int(order_id),
-                material=data.get("material"),
-                scheduled_at=scheduled_at,
-                comment=str(data.get("comment") or ""),
-                expected_revision=expected_revision,
-            )
+        operation = clinical_write(
+            service, "update_lab_order_details",
+            int(order_id),
+            material=data.get("material"),
+            scheduled_at=scheduled_at,
+            comment=str(data.get("comment") or ""),
+            expected_revision=expected_revision,
+        )
 
         def on_success(_result=None):
             if self._refresh_closed:
@@ -1423,28 +1418,9 @@ class SectorAnal(BaseSectorWidget):
             self._last_content_hash = None
             self.refresh(force=True)
 
-        def on_error(exc):
-            if self._refresh_closed:
-                return
-            self._edit_pending = False
-            self._last_content_hash = None
-            self.refresh(force=True)
-            CustomMessageBox.warning(self, "Ошибка сохранения", f"Не удалось изменить анализ: {exc}")
-
-        if hasattr(service, "enqueue_write"):
-            service.enqueue_write(
-                description=f"lab_order_update_ui:{int(order_id)}",
-                operation=operation,
-                on_success=on_success,
-                on_error=on_error,
-            )
-            return
-
-        try:
-            result = operation()
-            on_success(result)
-        except Exception as exc:
-            on_error(exc)
+        self._submit_clinical_write(f"lab_order_update_ui:{int(order_id)}", operation, on_success,
+                                    lambda: self._set_edit_pending(True), lambda: self._set_edit_pending(False),
+                                    "Не удалось изменить анализ.")
 
     def _on_table_item_changed(self, item: QTableWidgetItem):
         if self._rendering_table or item is None or item.column() != 0:
@@ -1498,14 +1474,14 @@ class SectorAnal(BaseSectorWidget):
             CustomMessageBox.warning(self, "Анализы", "Удаление анализов сейчас недоступно.")
             return
 
-        self._set_delete_pending(True)
         service, admission_id = self.remcard_service, int(self.admission_id)
 
-        def operation():
-            return service.delete_lab_orders(
-                admission_id,
-                order_ids=order_ids,
-            )
+        operation = clinical_write(
+            service, "delete_lab_orders",
+            admission_id,
+            order_ids=order_ids,
+            expected_revisions=self._displayed_revisions(order_ids),
+        )
 
         def on_success(_result=None):
             if self._refresh_closed:
@@ -1515,28 +1491,9 @@ class SectorAnal(BaseSectorWidget):
             self._last_content_hash = None
             self.refresh(force=True)
 
-        def on_error(exc):
-            if self._refresh_closed:
-                return
-            self._set_delete_pending(False)
-            self._last_content_hash = None
-            self.refresh(force=True)
-            CustomMessageBox.warning(self, "Ошибка удаления", f"Не удалось удалить отмеченные анализы: {exc}")
-
-        if hasattr(service, "enqueue_write"):
-            service.enqueue_write(
-                description=f"lab_orders_delete_ui:{admission_id}",
-                operation=operation,
-                on_success=on_success,
-                on_error=on_error,
-            )
-            return
-
-        try:
-            result = operation()
-            on_success(result)
-        except Exception as exc:
-            on_error(exc)
+        self._submit_clinical_write(f"lab_orders_delete_ui:{admission_id}", operation, on_success,
+                                    lambda: self._set_delete_pending(True), lambda: self._set_delete_pending(False),
+                                    "Не удалось удалить отмеченные анализы.")
 
     def _scheduled_datetime_from_time(self, time_text: str) -> datetime:
         normalized_time = str(time_text or "").strip()
@@ -1811,15 +1768,15 @@ class SectorAnal(BaseSectorWidget):
             CustomMessageBox.warning(self, "Анализы", "Отметка выполнения анализа сейчас недоступна.")
             return
 
-        self._completion_pending_ids.add(order_id)
-        self._apply_filter()
         service = self.remcard_service
 
-        def operation():
-            return service.mark_lab_order_completed(
-                int(order_id),
-                completed_by_role="nurse",
-            )
+        operation = clinical_write(
+            service, "mark_lab_order_completed",
+            int(order_id),
+            completed_by_role="nurse",
+            expected_revision=_optional_int(_row_value(row_payload, "revision")),
+            completed_at=datetime.now().replace(microsecond=0),
+        )
 
         def on_success(_result=None):
             if self._refresh_closed:
@@ -1828,28 +1785,62 @@ class SectorAnal(BaseSectorWidget):
             self._last_content_hash = None
             self.refresh(force=True)
 
-        def on_error(exc):
+        self._submit_clinical_write(f"lab_order_complete_ui:{int(order_id)}", operation, on_success,
+                                    lambda: self._set_completion_pending(order_id, True), lambda: self._set_completion_pending(order_id, False),
+                                    "Не удалось отметить анализ выполненным.")
+
+    def _set_edit_pending(self, pending):
+        self._edit_pending = pending
+        self._update_controls_state()
+
+    def _displayed_revisions(self, order_ids=None):
+        rows = ((_optional_int(_row_value(row, "id")), _optional_int(_row_value(row, "revision")))
+                for row in self._orders)
+        return {order_id: revision or 0 for order_id, revision in rows
+                if order_id is not None and (order_ids is None or order_id in order_ids)}
+
+    def _set_completion_pending(self, order_id, pending):
+        if pending:
+            self._completion_pending_ids.add(order_id)
+        else:
+            self._completion_pending_ids.discard(order_id)
+        self._apply_filter()
+
+    def _submit_clinical_write(self, description, operation, on_success, begin, reset, message):
+        service = operation.service
+        admission_id, shift_date = self.admission_id, self.card_date
+        generation = self._write_context_generation
+
+        def is_current():
+            return (not self._refresh_closed and self.remcard_service is service
+                    and self.admission_id == admission_id and self.card_date == shift_date
+                    and self._write_context_generation == generation)
+
+        def on_error(error):
             if self._refresh_closed:
                 return
-            self._completion_pending_ids.discard(order_id)
-            self._last_content_hash = None
-            self.refresh(force=True)
-            CustomMessageBox.warning(self, "Ошибка выполнения", f"Не удалось отметить анализ выполненным: {exc}")
-
-        if hasattr(service, "enqueue_write"):
-            service.enqueue_write(
-                description=f"lab_order_complete_ui:{int(order_id)}",
-                operation=operation,
-                on_success=on_success,
-                on_error=on_error,
+            if not is_current():
+                show_detached_clinical_write_failure(
+                    self, error, message=message, admission_id=admission_id, discard=operation.discard,
+                )
+                return
+            reset()
+            show_clinical_write_failure(
+                self, error, message=message, retry=submit, discard=operation.discard,
+                refresh=lambda: refresh_clinical_write_context(service, lambda: self.refresh(force=True), admission_id),
+                fallback=lambda exc: CustomMessageBox.warning(self, "Анализы", f"{message} {exc}"),
             )
-            return
 
-        try:
-            result = operation()
-            on_success(result)
-        except Exception as exc:
-            on_error(exc)
+        def on_written(result):
+            if is_current():
+                on_success(result)
+
+        def submit():
+            if is_current():
+                begin()
+                submit_clinical_write(service, description, operation, on_written, on_error)
+
+        submit()
 
     def _hide_item_text(self, row: int, column: int):
         item = self.table.item(row, column)

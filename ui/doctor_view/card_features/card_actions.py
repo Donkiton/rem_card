@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
+from rem_card.services.clinical_write import clinical_write
 from rem_card.ui.shared.async_patient_navigation import cancel_card_date_lookup, patient_navigation
 from PySide6.QtWidgets import QDialog
 from PySide6.QtCore import QTimer
@@ -155,13 +157,7 @@ class DoctorCardActionsMixin:
         should_ensure_initial_status = bool(ensure_guard(target_date)) if callable(ensure_guard) else True
         requested_at = datetime.now()
 
-        def operation():
-            if planned:
-                return service.create_plan_card(admission_id, target_date, requested_at=requested_at)
-            create = getattr(service, "create_empty_card", None)
-            if callable(create):
-                return create(admission_id, target_date, ensure_initial_status=should_ensure_initial_status)
-
+        def create_legacy_card():
             from rem_card.data.dto.remcard_dto import VitalDTO
             start, _ = service.get_day_period(target_date)
             patient = service.get_patient(admission_id)
@@ -171,6 +167,14 @@ class DoctorCardActionsMixin:
                 service.status_service.ensure_initial_status(admission_id, start, adm_dt)
             service.add_vital(VitalDTO(id=None, admission_id=admission_id, timestamp=vital_time), shift_date=target_date, force=True)
             return True
+
+        if planned:
+            operation = clinical_write(service, "create_plan_card", admission_id, target_date, requested_at=requested_at)
+        elif callable(getattr(service, "create_empty_card", None)):
+            operation = clinical_write(service, "create_empty_card", admission_id, target_date,
+                                       ensure_initial_status=should_ensure_initial_status)
+        else:
+            operation = create_legacy_card
 
         def on_success(_result):
             self._finish_create_card_pending()
@@ -202,27 +206,32 @@ class DoctorCardActionsMixin:
         def on_error(exc):
             self._finish_create_card_pending()
             logger.error(f"Error creating empty vital for card: {exc}", exc_info=(type(exc), exc, exc.__traceback__))
-            try:
-                self.force_reload_all()
-            except Exception:
-                logger.warning("Failed to refresh after create-card error", exc_info=True)
-            CustomMessageBox.warning(self, "Создание карты", f"Не удалось создать карту: {exc}")
-
-        self._begin_create_card_pending()
-        try:
-            if hasattr(service, "enqueue_write"):
-                service.enqueue_write(
-                    f"doctor_create_empty_card:{'plan:' if planned else ''}{admission_id}",
-                    operation,
-                    on_success=on_success,
-                    on_error=on_error,
-                )
+            if self.admission_id != admission_id or self.service is not service:
                 return
-            result = operation()
-        except Exception as exc:
-            on_error(exc)
-            return
-        on_success(result)
+            show_clinical_write_failure(
+                self, exc, message="Не удалось создать карту.",
+                refresh=lambda: refresh_clinical_write_context(service, self.force_reload_all),
+                retry=submit, discard=getattr(operation, "discard", None),
+            )
+
+        def submit():
+            self._begin_create_card_pending()
+            try:
+                if hasattr(service, "enqueue_write"):
+                    service.enqueue_write(
+                        f"doctor_create_empty_card:{'plan:' if planned else ''}{admission_id}",
+                        operation,
+                        on_success=on_success,
+                        on_error=on_error,
+                    )
+                    return
+                result = operation()
+            except Exception as exc:
+                on_error(exc)
+                return
+            on_success(result)
+
+        submit()
 
     def _begin_create_card_pending(self):
         self._create_card_write_pending = True

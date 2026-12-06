@@ -280,9 +280,9 @@ class ProceduresService:
 
         return int(self._run_write(f"procedure_transfusion_save:{procedure.admission_id}", operation))
 
-    def cancel_procedure(self, procedure_id: int, *, updated_by: str = "doctor"):
+    def cancel_procedure(self, procedure_id: int, *, updated_by: str = "doctor", expected_revision=None):
         def operation(cursor):
-            self.dao.cancel_procedure(cursor, int(procedure_id), updated_by=updated_by)
+            self.dao.cancel_procedure(cursor, int(procedure_id), updated_by=updated_by, expected_revision=expected_revision)
             return int(procedure_id)
 
         return self._run_write(f"procedure_cancel:{procedure_id}", operation)

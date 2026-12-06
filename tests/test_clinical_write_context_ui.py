@@ -1,9 +1,12 @@
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from rem_card.services.shift_service import ShiftService
 from rem_card.ui.shared.vitals_widget import VitalsWidget, CustomMessageBox
@@ -114,6 +117,96 @@ def test_vital_confirmed_receipt_hydrates_local_projection(widget):
     assert view._cached_vitals[0].temp == 36.7
 
 
+@pytest.mark.parametrize("peer_change", ["edited", "deleted", "replaced"])
+def test_vital_late_save_receipt_keeps_newer_snapshot(widget, peer_change):
+    from rem_card.data.dao.vitals_dao import VitalsDAO
+    from test_collaborative_clinical_writes import ClinicalDb, save_vital
+
+    view, service = widget
+    db = ClinicalDb()
+    with closing(db.conn) as conn:
+        def persist(dto, _shift, *, force, expected_revision):
+            with db.remcard_transaction():
+                return VitalsDAO(db).add_vital(dto, expected_revision=expected_revision)
+
+        service.add_vital = persist
+        view.save_data()
+        request = service.queue.pop()
+        receipt = request["operation"]()
+        if peer_change == "edited":
+            latest, _ = save_vital(db, expected=receipt["revision"], pulse=90, temp=37)
+        else:
+            with db.remcard_transaction():
+                conn.execute("DELETE FROM vitals WHERE id=?", (receipt["vital_id"],))
+            latest = save_vital(db, pulse=90, temp=37)[0] if peer_change == "replaced" else None
+        view.apply_context_snapshot(
+            patient=view.patient, settings={"pulse": 1},
+            effective_bounds=(SHIFT, SHIFT + timedelta(days=1)),
+            has_vitals=latest is not None, vitals=[latest] if latest is not None else [],
+        )
+        notifications, refreshes = [], []
+        view.vital_changed.connect(notifications.append)
+        view.data_changed.connect(lambda: refreshes.append(True))
+
+        request["on_success"](receipt)
+
+        assert view._cached_vitals == ([latest] if latest is not None else [])
+        assert notifications == []
+        assert refreshes == [True]
+        assert view.save_btn.isEnabled()
+
+
+def test_vital_late_save_receipt_can_update_an_older_snapshot_of_same_row(widget):
+    from rem_card.data.dto.remcard_dto import VitalDTO
+
+    view, service = widget
+    original = VitalDTO(id=15, admission_id=1, timestamp=SHIFT, pulse=65, revision=2)
+    view._cached_vitals = [original]
+    service.add_vital = lambda *_a, **_kw: {"admission_id": 1, "vital_id": 15, "revision": 3}
+    view.save_data()
+    view.apply_context_snapshot(
+        patient=view.patient, settings={"pulse": 1},
+        effective_bounds=(SHIFT, SHIFT + timedelta(days=1)), has_vitals=True, vitals=[original],
+    )
+    notifications = []
+    view.vital_changed.connect(notifications.append)
+
+    service.finish()
+
+    assert len(notifications) == 1
+    assert view._cached_vitals[0].pulse == 70
+    assert view._cached_vitals[0].revision == 3
+
+
+def test_vital_late_undo_receipt_keeps_a_newer_confirmed_row(widget):
+    from rem_card.data.dto.remcard_dto import VitalDTO
+
+    view, service = widget
+    current = VitalDTO(id=15, admission_id=1, timestamp=SHIFT, pulse=80, revision=2)
+    view._cached_vitals = [current]
+    view._undo_by_context[view._write_context()] = [{
+        "admission_id": 1, "vital_id": 15, "revision": 2, "previous_revision": 1, "before": {"pulse": 70},
+    }]
+    service.undo_vital_change = lambda *_: {
+        "action": "upsert", "vital_id": 15, "revision": 3,
+        "vital": {"id": 15, "admission_id": 1, "timestamp": SHIFT, "pulse": 70, "revision": 3},
+    }
+    view.undo_last_vital()
+    newer = VitalDTO(id=15, admission_id=1, timestamp=SHIFT, pulse=90, revision=4)
+    view.apply_context_snapshot(
+        patient=view.patient, settings={"pulse": 1},
+        effective_bounds=(SHIFT, SHIFT + timedelta(days=1)), has_vitals=True, vitals=[newer],
+    )
+    notifications = []
+    view.vital_changed.connect(notifications.append)
+
+    service.finish()
+
+    assert view._cached_vitals == [newer]
+    assert not notifications
+    assert not view.undo_btn.isEnabled()
+
+
 def test_vital_checks_current_status_once_in_write_worker(widget, monkeypatch):
     from rem_card.data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
     from rem_card.services.vital_service import VitalService
@@ -211,18 +304,25 @@ def test_order_panels_send_displayed_version_to_captured_service(panel):
     service = SimpleNamespace(set_nurse_order_mark=lambda *args, **kwargs: written.append((args, kwargs)))
     harness = SimpleNamespace(
         _display_enabled=True, _pending_marks={}, _all_data=[{"id": 17, "version": 7, "expected_revision": 7}], service=service,
+        _is_shutting_down=False, _cache_key=lambda: (1, SHIFT),
         _is_lab_order_card_id=lambda _: False, _get_pending_mark=lambda _: None,
         _set_pending_mark=lambda *_: None, _render_from_cache=lambda: None,
         _enqueue_write=lambda *args, **kwargs: requests.append((args, kwargs)),
         localBalanceChanged=SimpleNamespace(emit=lambda: None),
     )
     method = CurrentNurseOrdersWidget.handle_status_change if panel == "current" else SectorW1a.handle_status_change
+    before_click = datetime.now()
     method(harness, 17, "nurse_executed")
+    after_click = datetime.now()
     harness.service = SimpleNamespace()
     args, kwargs = requests[0]
     operation = kwargs.get("operation") or args[1]
     operation()
-    assert written == [((17, "nurse_executed"), {"expected_version": 7})]
+    assert len(written) == 1
+    values, options = written[0]
+    assert values == (17, "nurse_executed")
+    assert options["expected_version"] == 7
+    assert before_click <= options["marked_at"] <= after_click
 
 
 def test_balance_history_is_separate_for_patient_and_day(app):
@@ -265,12 +365,93 @@ def test_balance_completion_does_not_unlock_another_pending_patient(app):
 def test_balance_sequential_undo_uses_revision_produced_by_previous_undo(app):
     service = QueuedService()
     controller = BalanceController(service, 1, SHIFT)
-    controller._undo_stack.extend([("add", 10, 0), ("update", 10, "urine", 100, 1), ("update", 10, "urine", 200, 2)])
+    controller._undo_stack.extend([
+        ("add", 10, 0), ("update", 10, "urine", 100, 1, 0), ("update", 10, "urine", 200, 2, 1),
+    ])
     for _ in range(3):
         controller.undo()
         service.finish()
     assert service.undone == [(10, 2), (10, 3), (10, 4)]
     assert not controller._undo_stack
+
+
+@pytest.mark.parametrize("peer_edited", [False, True])
+def test_vital_sequential_undo_keeps_peer_field_in_same_minute(widget, peer_edited):
+    from rem_card.data.dao.vitals_dao import VitalsDAO
+    from rem_card.services.concurrency import DataConflictError
+    from rem_card.services.vital_service import VitalService
+    from test_collaborative_clinical_writes import ClinicalDb, save_vital
+
+    view, service = widget
+    db = ClinicalDb()
+    with closing(db.conn) as conn:
+        service.undo_vital_change = VitalService(VitalsDAO(db), None).undo_vital_change
+
+        def save(dto, _, **kwargs):
+            kwargs.pop("force")
+            with db.remcard_transaction():
+                return VitalsDAO(db).add_vital(dto, **kwargs)
+
+        service.add_vital = save
+        view.save_data()
+        service.finish()
+        if peer_edited:
+            peer, _ = save_vital(db, temp=37, expected=0)
+            view._cache_saved_vital(peer)
+        view._set_time_from_service("08:00")
+        view.pulse.setText("80")
+        view.save_data()
+        service.finish()
+        view.undo_last_vital()
+        service.finish()
+
+        view.undo_last_vital()
+        if peer_edited:
+            request = service.queue.pop()
+            with pytest.raises(DataConflictError):
+                request["operation"]()
+            assert tuple(conn.execute("SELECT pulse, temp FROM vitals").fetchone()) == (70, 37)
+        else:
+            service.finish()
+            assert conn.execute("SELECT id FROM vitals").fetchone() is None
+
+
+@pytest.mark.parametrize("peer_edited", [False, True])
+def test_balance_sequential_undo_keeps_peer_field_in_same_hour(app, peer_edited):
+    from rem_card.data.dao.fluids_dao import FluidsDAO
+    from rem_card.services.concurrency import DataConflictError
+    from rem_card.services.fluid_service import FluidService
+    from test_collaborative_clinical_writes import ClinicalDb
+
+    db = ClinicalDb()
+    with closing(db.conn) as conn:
+        backend = FluidService(FluidsDAO(db), None)
+        backend._resolve_hour_datetime = lambda *_: SHIFT
+        bounds = SHIFT, SHIFT + timedelta(days=1)
+        backend.get_balance_bounds = lambda *_: bounds
+        queue = QueuedService()
+        service = SimpleNamespace(enqueue_write=queue.enqueue_write, upsert_hourly_output=backend.upsert_hourly_output,
+                                  undo_hourly_output=backend.undo_hourly_output)
+        controller = BalanceController(service, 1, SHIFT)
+        controller._process_update("urine", 8, 100)
+        queue.finish()
+        if peer_edited:
+            backend.upsert_hourly_output(1, SHIFT, 8, "drain_output", 40, expected_revision=0)
+            controller.apply_loaded_data(backend.get_fluids_in_bounds(1, *bounds), bounds)
+        controller._process_update("urine", 8, 120)
+        queue.finish()
+        controller.undo()
+        queue.finish()
+
+        controller.undo()
+        if peer_edited:
+            request = queue.queue.pop()
+            with pytest.raises(DataConflictError):
+                request["operation"]()
+            assert tuple(conn.execute("SELECT urine, drain_output FROM fluids").fetchone()) == (100, 40)
+        else:
+            queue.finish()
+            assert conn.execute("SELECT id FROM fluids").fetchone() is None
 
 
 def test_balance_refresh_only_schedules_read(app):
@@ -347,3 +528,102 @@ def test_failed_balance_load_keeps_last_good_snapshot_and_reports_status(app):
     assert not sync.is_dirty
     assert messages[-1] == ""
     sync.shutdown()
+
+
+@pytest.mark.parametrize("action", ["close", "esc", "shutdown", "cancel", "retry"])
+def test_busy_dialog_discards_only_explicit_cancel(app, tmp_path, action):
+    from rem_card.app.clinical_write_journal import ClinicalWriteJournal
+    from rem_card.ui.shared.clinical_write_dialog import show_clinical_write_failure
+
+    path = tmp_path / "journal.db"
+    source = str(tmp_path / "central.db")
+    journal = ClinicalWriteJournal(path, source, "doctor")
+    journal.record("synthetic-operation", "generation", "procedure_cancel_ui:1", "{}")
+    journal.transition("synthetic-operation", "failed", retryable=True)
+    parent = QWidget()
+    retried = []
+
+    def respond():
+        dialog = app.activeModalWidget()
+        try:
+            if action == "esc":
+                QTest.keyClick(dialog, Qt.Key_Escape)
+            elif action == "shutdown":
+                dialog.reject()
+            elif action == "close":
+                dialog.findChild(QPushButton, "DialogCloseBtn").click()
+            else:
+                label = "Отменить" if action == "cancel" else "Повторить запись"
+                next(button for button in dialog.findChildren(QPushButton) if button.text() == label).click()
+        finally:
+            if dialog.isVisible():
+                dialog.reject()
+
+    QTimer.singleShot(0, respond)
+    show_clinical_write_failure(
+        parent, sqlite3.OperationalError("database is locked"), message="Синтетическая запись",
+        retry=lambda: retried.append(True),
+        discard=lambda: journal.remove("synthetic-operation", only_resolved=True),
+    )
+
+    reopened = ClinicalWriteJournal(path, source, "doctor")
+    remaining = [(row["state"], row["retryable"]) for row in reopened.read()]
+    assert remaining == ([] if action == "cancel" else [("failed", 1)])
+    assert retried == ([True] if action == "retry" else [])
+
+
+def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed_revision(app, monkeypatch):
+    from rem_card.app.unified_db_schema import ensure_unified_schema
+    from rem_card.data.dao.procedures_dao import ProceduresDAO
+    from rem_card.data.dto.procedures_dto import ProcedureDTO
+    from rem_card.ui.procedures.procedures_panel import ProceduresPanel
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_unified_schema(conn)
+        adapter = SimpleNamespace(fetch_all_remcard=lambda query, params: conn.execute(query, params).fetchall())
+        dao = ProceduresDAO(adapter)
+        with conn:
+            conn.execute("INSERT INTO patients (id, full_name) VALUES (1, 'Synthetic')")
+            conn.execute(
+                "INSERT INTO admissions (id, patient_id, bed_number, history_number, admission_datetime) "
+                "VALUES (1, 1, 1, 'synthetic', ?)", (SHIFT.isoformat(),),
+            )
+            procedure_id = dao.save_procedure(conn.cursor(), ProcedureDTO(patient_id=1, admission_id=1))
+
+        def cancel(procedure_id, **kwargs):
+            with conn:
+                dao.cancel_procedure(conn.cursor(), procedure_id, **kwargs)
+
+        panel = ProceduresPanel()
+        panel.set_runtime_context(SimpleNamespace(list_procedures=dao.list_by_admission, cancel_procedure=cancel), 1)
+        assert panel.list_widget.displayed_revision(procedure_id) == 0
+
+        refreshed_revisions = []
+
+        def peer_update_during_confirmation():
+            dialog = app.activeModalWidget()
+            try:
+                with conn:
+                    dao.save_procedure(
+                        conn.cursor(), ProcedureDTO(id=procedure_id, admission_id=1, revision=0, notes="Свежая версия"),
+                    )
+                panel.refresh()
+                refreshed_revisions.append(panel.list_widget.displayed_revision(procedure_id))
+                next(button for button in dialog.findChildren(QPushButton) if button.text() == "Да").click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        warnings = []
+        monkeypatch.setattr(
+            CustomMessageBox, "warning_with_actions",
+            lambda _parent, title, _text, actions: warnings.append((title, actions)) or CustomMessageBox.Ok,
+        )
+        QTimer.singleShot(0, peer_update_during_confirmation)
+        panel._cancel_procedure(procedure_id)
+
+        row = conn.execute("SELECT notes, revision FROM procedures WHERE id = ?", (procedure_id,)).fetchone()
+        assert refreshed_revisions == [1]
+        assert row is not None and tuple(row) == ("Свежая версия", 1)
+        assert warnings == [("Данные изменились", [("Обновить", CustomMessageBox.Ok)])]

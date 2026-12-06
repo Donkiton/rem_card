@@ -30,6 +30,7 @@ from rem_card.data.dto.procedures_dto import (
     ProcedureType,
 )
 from rem_card.services.doctor_list_service import DoctorListStore
+from rem_card.services.clinical_write import clinical_write
 from rem_card.ui.procedures.cvc_consent_widget import CvcConsentWidget
 from rem_card.ui.procedures.cvc_procedure_widget import CvcProcedureWidget
 from rem_card.ui.procedures.cvc_removal_widget import CvcRemovalWidget
@@ -49,6 +50,10 @@ from rem_card.ui.procedures.transfusion_widgets import (
 )
 from rem_card.ui.procedures.procedure_pdf_worker import ProcedurePdfWorker
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.async_call import AsyncCallThread
+from rem_card.ui.shared.clinical_write_dialog import (
+    refresh_clinical_write_context, show_clinical_write_failure, submit_clinical_write,
+)
 from rem_card.ui.shared.custom_title_bar import CustomTitleBar
 from rem_card.ui.shared.pdf_opener import open_pdf_file
 from rem_card.ui.shared.window_state import SavedFramelessDialogMixin
@@ -74,6 +79,7 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
         self._close_after_save = False
         self._syncing_time_bounds = False
         self._pdf_worker = None
+        self._bundle_worker = None
         self._print_buttons: list[QPushButton] = []
         self._transfusion_times_user_changed = False
 
@@ -540,46 +546,72 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
             CustomMessageBox.warning(self, "Процедуры", str(exc))
             return
 
-        self._close_after_save = bool(close_after_success)
-        self._set_write_pending(True, "Сохранение...")
         service = self.remcard_service
         if procedure.procedure_type == ProcedureType.LUMBAR_PUNCTURE.value:
             description = f"procedure_lumbar_puncture_save_ui:{self.admission_id}"
-
-            def operation():
-                return service.save_lumbar_puncture_procedure(procedure, cvc, consent)
-
+            method = "save_lumbar_puncture_procedure"
         elif procedure.procedure_type == ProcedureType.TRANSFUSION.value:
             description = f"procedure_transfusion_save_ui:{self.admission_id}"
-
-            def operation():
-                return service.save_transfusion_procedure(procedure, cvc, consent)
-
+            method = "save_transfusion_procedure"
         else:
             description = f"procedure_cvc_save_ui:{self.admission_id}"
+            method = "save_cvc_procedure"
+        operation = clinical_write(service, method, procedure, cvc, consent)
 
-            def operation():
-                return service.save_cvc_procedure(procedure, cvc, consent)
+        def on_error(error):
+            self._close_after_save = False
+            self._set_write_pending(False, "Ошибка сохранения.")
+            show_clinical_write_failure(
+                self, error, message="Не удалось сохранить процедуру.", retry=submit, discard=operation.discard,
+                refresh=lambda: refresh_clinical_write_context(service, self._reload_bundle, self.admission_id),
+                fallback=self._on_save_error,
+            )
 
-        service.enqueue_write(
-            description=description,
-            operation=operation,
-            on_success=self._on_save_success,
-            on_error=self._on_save_error,
-        )
+        def submit():
+            self._close_after_save = bool(close_after_success)
+            self._set_write_pending(True, "Сохранение...")
+            submit_clinical_write(service, description, operation, self._on_save_success, on_error)
+
+        submit()
 
     def _on_save_success(self, procedure_id):
-        self._set_write_pending(False, "Сохранено.")
         self.procedure_id = int(procedure_id)
-        try:
-            self.bundle = self.remcard_service.get_procedure_bundle(int(procedure_id))
-            self._apply_bundle()
-        except Exception:
-            pass
         close_after_save = self._close_after_save
         self._close_after_save = False
         if close_after_save:
+            self._set_write_pending(False, "Сохранено.")
             self.accept()
+        else:
+            self._reload_bundle()
+
+    def _reload_bundle(self):
+        if self._bundle_worker is not None or not self.procedure_id:
+            return
+        self._set_write_pending(True, "Обновление данных...")
+        worker = AsyncCallThread(self.remcard_service.get_procedure_bundle, int(self.procedure_id), parent=self)
+        self._bundle_worker = worker
+        worker.succeeded.connect(self._apply_reloaded_bundle, Qt.QueuedConnection)
+        worker.failed.connect(self._on_bundle_reload_failed, Qt.QueuedConnection)
+        worker.finished.connect(self._finish_bundle_reload)
+        worker.start()
+
+    def _apply_reloaded_bundle(self, bundle):
+        if bundle is None:
+            self._on_bundle_reload_failed(ValueError("Процедура больше недоступна."))
+            return
+        self.bundle = bundle
+        self._apply_bundle()
+        self._set_write_pending(False, "Данные обновлены.")
+
+    def _on_bundle_reload_failed(self, error):
+        self._set_write_pending(False, "Не удалось обновить данные.")
+        CustomMessageBox.warning(self, "Процедуры", str(error))
+
+    def _finish_bundle_reload(self):
+        worker = self._bundle_worker
+        self._bundle_worker = None
+        if worker is not None:
+            worker.deleteLater()
 
     def _on_save_error(self, exc: Exception):
         self._close_after_save = False

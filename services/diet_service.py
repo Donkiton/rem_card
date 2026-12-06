@@ -557,6 +557,7 @@ class DietPlanService:
         version_id: Optional[int] = None,
         expected_version: Optional[int] = None,
         clear_facts_mode: str = "preserve",
+        expected_facts=None,
     ) -> DietPlanVersionDTO:
         if self.version_dao is None:
             raise RuntimeError("История назначений диеты недоступна")
@@ -600,6 +601,8 @@ class DietPlanService:
             if version_id is not None:
                 previous = self.version_dao.get_by_id(int(version_id), cursor=cur)
                 if previous is None or previous.admission_id != dto.admission_id:
+                    if expected_version is not None:
+                        raise OptimisticLockError("Назначение диеты было изменено или удалено другим пользователем")
                     raise ValueError("Назначение диеты не найдено")
             if template is not None:
                 self._sync_template_row_for_fk(cur, template)
@@ -623,6 +626,7 @@ class DietPlanService:
                     admission_id,
                     before=effective if clear_facts_mode == "before" else None,
                     cursor=cur,
+                    expected_facts=expected_facts,
                 )
             return version
 
@@ -965,8 +969,9 @@ class OralIntakeService:
             return 0
         return self.dao.delete_action(int(admission_id), action_id, actor=str(actor or "nurse"))
 
-    def clear_facts(self, admission_id: int, *, before: Optional[datetime] = None) -> int:
-        return self.dao.clear_events(int(admission_id), before=normalize_minute(before) if before else None)
+    def clear_facts(self, admission_id: int, *, before: Optional[datetime] = None, expected_facts=None) -> int:
+        return self.dao.clear_events(int(admission_id), before=normalize_minute(before) if before else None,
+                                     **({"expected_facts": expected_facts} if expected_facts is not None else {}))
 
     def active_restrictions(self, admission_id: int, moment: datetime) -> dict[str, Any]:
         if self.diet_plan_service is None:

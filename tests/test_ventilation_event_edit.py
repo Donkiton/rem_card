@@ -107,6 +107,58 @@ def test_extubation_moves_case_and_tube_end_and_recalculates_duration(service):
     assert service.get_active_case_summary(1)["total_duration_seconds"] == 40 * 60
 
 
+@pytest.mark.parametrize("peer_change", ["closed", "later_event"])
+def test_stale_extubation_reports_conflict_before_time_or_status_validation(service, peer_change):
+    original = open_case(service)
+    if peer_change == "closed":
+        service.close_case(original.id, end_time=START + timedelta(minutes=50))
+        active = service.create_case(1, start_time=START + timedelta(minutes=55), initial_mode="CPAP")
+    else:
+        add_mode(service, original, 50)
+        active = original
+    before_cases = rows(service, "ivl_episodes")
+    before_events = rows(service, "clinical_events")
+
+    with pytest.raises(DataConflictError):
+        service.close_case(original.id, end_time=START + timedelta(minutes=35),
+                           expected_case_revision=original.revision)
+
+    assert rows(service, "ivl_episodes") == before_cases
+    assert rows(service, "clinical_events") == before_events
+    assert service.get_active_case(1).id == active.id
+
+
+@pytest.mark.parametrize("kind", ["TRACHEOSTOMY", "TUBE_REPLACEMENT"])
+def test_tube_change_rejects_another_action_based_on_the_previous_case_revision(service, kind):
+    case = open_case(service)
+    when = START + timedelta(minutes=25)
+
+    def submit(revision, event_time=when):
+        if kind == "TUBE_REPLACEMENT":
+            return service.replace_tube(case.id, replacement_time=event_time, expected_case_revision=revision)
+        return service.add_event(
+            case.id, event_time=event_time, event_type=kind, expected_case_revision=revision,
+        )
+
+    first = submit(case.revision)
+    assert first.event_type.value == kind
+    before_events = rows(service, "clinical_events")
+    before_devices = rows(service, "devices")
+
+    with pytest.raises(DataConflictError):
+        submit(case.revision)
+    with pytest.raises(DataConflictError):
+        service.close_case(case.id, end_time=when, expected_case_revision=case.revision)
+
+    assert rows(service, "clinical_events") == before_events
+    assert rows(service, "devices") == before_devices
+    updated = service.get_active_case(1)
+    assert updated.revision == case.revision + 1
+    second = submit(updated.revision, event_time=when + timedelta(minutes=5))
+    assert second.id != first.id
+    assert service.get_active_case(1).revision == updated.revision + 1
+
+
 @pytest.mark.parametrize("kind", ["TRACHEOSTOMY", "TUBE_REPLACEMENT"])
 def test_tube_event_time_moves_adjacent_intervals(service, kind):
     case = open_case(service)

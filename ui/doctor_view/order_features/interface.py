@@ -17,6 +17,7 @@ from datetime import timedelta
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import OrderDTO
+from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED
 from rem_card.services.order_domain_service import NURSE_MARK_NOT_EXECUTED
 from rem_card.services.concurrency import OrderMarkConflictError
@@ -24,6 +25,7 @@ from rem_card.ui.doctor_view.components.order_template_builder import build_orde
 from rem_card.ui.doctor_view.template_dialog import TemplateSelectionDialog
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.ui.shared.orders_delegate import OrdersDelegate
 from rem_card.ui.styles.theme import BG_ALT_ROW
 from rem_card.ui.styles.theme import BG_CARD
@@ -449,23 +451,23 @@ class OrdersInterfaceMixin:
         required_versions.pop(admin_id, None)
 
         mark = str(getattr(admin, "comment", "") or "")
-        set_mark = getattr(self.service, "set_doctor_order_mark", None) or getattr(self.service, "set_nurse_order_mark", None)
-        cancel_mark = getattr(self.service, "cancel_doctor_order_mark", None) or getattr(self.service, "cancel_nurse_order_mark", None)
-        if not callable(set_mark) or not callable(cancel_mark):
+        service = self.service
+        set_method = "set_doctor_order_mark" if callable(getattr(service, "set_doctor_order_mark", None)) else "set_nurse_order_mark"
+        cancel_method = "cancel_doctor_order_mark" if callable(getattr(service, "cancel_doctor_order_mark", None)) else "cancel_nurse_order_mark"
+        if not callable(getattr(service, set_method, None)) or not callable(getattr(service, cancel_method, None)):
             self._show_warning("Сервис отметок назначений недоступен.")
             return
         if mark == NURSE_MARK_EXECUTED:
             next_mark = NURSE_MARK_NOT_EXECUTED
-            operation = lambda aid=admin_id: set_mark(aid, NURSE_MARK_NOT_EXECUTED, expected_version=expected_version)
+            operation = clinical_write(service, set_method, admin_id, next_mark, expected_version=expected_version, marked_at=datetime.now())
         elif mark == NURSE_MARK_NOT_EXECUTED:
             next_mark = ""
-            operation = lambda aid=admin_id: cancel_mark(aid, expected_version=expected_version)
+            operation = clinical_write(service, cancel_method, admin_id, expected_version=expected_version)
         else:
             next_mark = NURSE_MARK_EXECUTED
-            operation = lambda aid=admin_id: set_mark(aid, NURSE_MARK_EXECUTED, expected_version=expected_version)
+            operation = clinical_write(service, set_method, admin_id, next_mark, expected_version=expected_version, marked_at=datetime.now())
 
         click_seq = self._next_orders_click_seq()
-        pending[admin_id] = click_seq
         logger.info(
             "[OrdersClick] click_accept role=doctor_mark seq=%s admission_id=%s row=%s col=%s admin_id=%s old_mark=%s next_mark=%s",
             click_seq,
@@ -479,10 +481,8 @@ class OrdersInterfaceMixin:
 
         target_admission_id = self.admission_id
         target_shift_date = self.shift_date
-        self._admin_only_snapshot_until = time.monotonic() + self._admin_only_snapshot_window_sec
-        self._begin_admin_write()
-        previous_by_key = self._apply_pending_order_mark(index, admin, next_mark)
-        balance_sequence = self._balance_mark_override_seq
+        previous_by_key = {}
+        balance_sequence = None
 
         def on_success(result):
             if pending.get(admin_id) == click_seq:
@@ -514,16 +514,31 @@ class OrdersInterfaceMixin:
                         delattr(previous, "_pending_mark")
                 self._restore_admin_cells(previous_by_key)
             self.balanceSnapshotRequired.emit()
-            self.request_refresh(force=True, source="doctor_order_mark_failed", priority="HIGH")
+            show_clinical_write_failure(
+                self, exc, message="Не удалось сохранить отметку назначения.",
+                refresh=lambda: refresh_clinical_write_context(service, lambda: self.request_refresh(
+                    force=True, source="doctor_order_mark_failed", priority="HIGH",
+                ), target_admission_id), retry=submit, discard=operation.discard,
+                fallback=lambda error: self._show_warning(f"Ошибка сохранения: {error}"),
+            )
 
-        self._enqueue_write(
-            f"doctor_order_mark:{admin_id}:seq={click_seq}",
-            operation=operation,
-            on_success=on_success,
-            on_error=on_error,
-            block_ui=False,
-            pass_result_to_success=True,
-        )
+        def submit():
+            nonlocal previous_by_key, balance_sequence
+            if (self._is_closing or service is not self.service or admin_id in pending
+                    or not self._is_current_context(target_admission_id, target_shift_date)
+                    or self._pending_doctor_mark_writes is not pending):
+                return
+            pending[admin_id] = click_seq
+            self._admin_only_snapshot_until = time.monotonic() + self._admin_only_snapshot_window_sec
+            self._begin_admin_write()
+            previous_by_key = self._apply_pending_order_mark(index, admin, next_mark)
+            balance_sequence = self._balance_mark_override_seq
+            self._enqueue_write(
+                f"doctor_order_mark:{admin_id}:seq={click_seq}", operation=operation,
+                on_success=on_success, on_error=on_error, block_ui=False, show_error=False, pass_result_to_success=True,
+            )
+
+        submit()
 
     def _next_orders_click_seq(self) -> int:
         self._orders_click_seq += 1
