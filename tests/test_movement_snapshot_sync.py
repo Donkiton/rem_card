@@ -453,3 +453,64 @@ def test_service_snapshot_preserves_late_outcome_and_uses_one_read_scope(outcome
     assert [event.id for event in result["events"]] == ([1, 2] if eligible else [1])
     assert result["current_status"] is final
     assert result["version"] == 7 and reads == [1]
+
+
+def test_outcome_refreshes_conflicting_revisions_without_losing_form_input(sector, monkeypatch):
+    from rem_card.services.concurrency import DataConflictError
+
+    requests, loads, notices, workers = [], [], [], []
+    initial_snapshot = snapshot()
+    start(sector).complete(initial_snapshot)
+    initial = initial_snapshot["current_status"]
+    fresh = snapshot(status=PatientStatus.OUT)["current_status"]
+    fresh.revision = 2
+    when = datetime.now().replace(second=0, microsecond=0)
+    payload = {"event_time": when, "admission_details": {"transfer_department": "Терапия"}}
+
+    class Worker(ManualWorker):
+        def start(self):
+            workers.append(self)
+
+    class Dialog:
+        def __init__(self, context, *_args):
+            self.admission_context = dict(context)
+            self.pending = False
+
+        def set_submit_handler(self, handler):
+            self.submit = handler
+
+        def set_submit_pending(self, pending):
+            self.pending = pending
+
+        def exec(self):
+            self.submit(payload, self)
+            requests[0][1]["on_error"](DataConflictError("stale"))
+            assert self.pending
+            worker = workers[-1]
+            worker.complete(worker.fn(*worker.args))
+            assert not self.pending
+            assert len(requests) == 1
+            assert self.admission_context["revision"] == 10
+            self.submit(payload, self)
+            return QDialog.Accepted
+
+    def load(_admission, _shift, _reference, *, force_central=False):
+        loads.append(force_central)
+        return ({"revision": 10}, {}, fresh) if force_central else ({"revision": 9}, {}, initial)
+
+    monkeypatch.setattr(module, "AsyncCallThread", Worker)
+    monkeypatch.setattr(module, "TransferOutcomeDialog", Dialog)
+    monkeypatch.setattr(module.CustomMessageBox, "warning", lambda *args: notices.append(args[-1]))
+    sector.status_service.load_outcome_form = load
+    sector.status_service.enqueue_change_status_with_outcome_details = (
+        lambda *args, **kwargs: requests.append((args, kwargs))
+    )
+    sector.on_status_btn_clicked(PatientStatus.TRANSFERRED)
+    worker = workers[0]
+    worker.complete(worker.fn(*worker.args))
+
+    assert loads == [False, True]
+    assert [request["expected_admission_revision"] for _, request in requests] == [9, 10]
+    assert [request["expected_active_revision"] for _, request in requests] == [0, 2]
+    assert all(request["admission_details"] == payload["admission_details"] for _, request in requests)
+    assert "подтвердите" in notices[0]

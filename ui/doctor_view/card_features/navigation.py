@@ -43,7 +43,7 @@ class DoctorNavigationMixin:
 
         if current_idx == 0 and not self._archive_read_only_mode:
             orders_widget = getattr(self.layout_manager, "orders_widget", None)
-            if orders_widget is not None:
+            if orders_widget is not None and not getattr(orders_widget, "can_leave_journaled_draft", lambda: False)():
                 if getattr(orders_widget, "is_draft_save_pending", lambda: False)():
                     CustomMessageBox.warning(
                         self,

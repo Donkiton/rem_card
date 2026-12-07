@@ -9,7 +9,9 @@ from rem_card.data.dto.remcard_dto import OrderStatus
 
 def can_save_order_draft(widget, has_drafts):
     unknown = getattr(widget, "_draft_save_outcome_unknown", None)
-    return bool(has_drafts and not (callable(unknown) and unknown()))
+    journaled = getattr(widget, "_journaled_draft_operations", lambda: ())
+    followup = getattr(widget, "_can_queue_followup_draft", lambda: False)
+    return bool(has_drafts and not (callable(unknown) and unknown()) and (not journaled() or followup()))
 
 
 class OrderStateMixin:
@@ -22,6 +24,7 @@ class OrderStateMixin:
         return bool(
             self._forced_read_only or self._legacy_central_draft_detected
             or getattr(self, "_post_finalize_projection_pending", False)
+            or self._draft_save_context() in self._detached_draft_writes
         )
 
     def set_forced_read_only(self, enabled: bool):

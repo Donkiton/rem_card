@@ -1513,3 +1513,44 @@ def test_manual_cvp_name_variant_is_not_duplicated_by_quick_button():
         assert widget.model.rowCount() == 1
     finally:
         widget.shutdown()
+
+
+def test_journaled_save_can_leave_and_reports_later_failure_without_touching_other_card(monkeypatch):
+    from rem_card.ui.doctor_view.order_features import draft_management
+
+    widget, service = _make_widget()
+    requests, failures, indicators = [], [], []
+    service.enqueue_write = lambda **request: requests.append(request)
+    monkeypatch.setattr(draft_management, "show_detached_clinical_write_failure",
+                        lambda _widget, error, **kwargs: failures.append(dict(kwargs, error=error)))
+    widget.draftSavePendingChanged.connect(indicators.append)
+    try:
+        widget._insert_local_orders_batch([widget.model.orders[0]], replace_existing=True)
+        widget.finalize_card()
+        request, = requests
+        operation = request["operation"]
+        assert not widget.can_leave_journaled_draft()
+        assert indicators[-1] is True
+
+        operation._owner = object()
+        operation.on_journaled(None)
+        assert indicators[-1] is False
+        assert widget.is_draft_save_pending()
+        assert widget.can_leave_journaled_draft()
+
+        day = widget.shift_date
+        widget.set_context(admission_id=2, shift_date=day)
+        assert not widget.is_draft_save_pending()
+        widget.set_context(admission_id=1, shift_date=day)
+        assert widget._is_read_only()
+        widget.set_context(admission_id=2, shift_date=day)
+        error = RuntimeError("central write failed")
+        error.retry_clinical_write = lambda: True
+        request["on_error"](error)
+        assert [failure["admission_id"] for failure in failures] == [1]
+        assert widget.admission_id == 2 and not widget._is_read_only()
+        assert failures[0]["error"].retry_clinical_write()
+        request["on_error"](RuntimeError("retry failed"))
+        assert [failure["admission_id"] for failure in failures] == [1, 1]
+    finally:
+        widget.shutdown()
