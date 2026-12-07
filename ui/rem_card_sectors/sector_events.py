@@ -12,7 +12,7 @@ from rem_card.ui.shared.base_sector import BaseSectorWidget
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import PatientStatus
-from rem_card.services.concurrency import EXPECTED_ABSENT
+from rem_card.services.concurrency import DataConflictError, EXPECTED_ABSENT
 from rem_card.services.patient_status_service import transfer_error_message
 from rem_card.ui.rem_card_sectors.s_print.movement import movement_comment_text
 from rem_card.ui.rem_card_sectors.outcome_dialogs import (
@@ -935,7 +935,12 @@ class SectorEvents(BaseSectorWidget):
         reference = datetime.now().replace(second=0, microsecond=0)
         shift_start = self.shift_start if self._context_is_archive() else None
 
+        displayed_event = self._displayed_current_event()
+
         def load_context():
+            loader = getattr(service, "load_outcome_form", None)
+            if callable(loader):
+                return loader(admission_id, shift_start, reference)
             get_context = getattr(service, "get_admission_outcome_context", None)
             get_late_state = getattr(service, "get_late_outcome_card_state", None)
             context = get_context(admission_id) if callable(get_context) else {}
@@ -943,9 +948,9 @@ class SectorEvents(BaseSectorWidget):
                 get_late_state(admission_id, shift_start, reference_dt=reference)
                 if shift_start and callable(get_late_state) else {}
             )
-            return dict(context or {}), dict(late_state or {})
+            return dict(context or {}), dict(late_state or {}), displayed_event
 
-        self._outcome_context_request = (self._movement_context(), status, base_comment, self._displayed_current_event())
+        self._outcome_context_request = (self._movement_context(), status, base_comment)
         self._outcome_context_worker = worker = AsyncCallThread(load_context)
         self.content_area.setEnabled(False)
         worker.succeeded.connect(self._on_outcome_context_loaded)
@@ -975,8 +980,8 @@ class SectorEvents(BaseSectorWidget):
         request = self._take_outcome_context_request()
         if request is None:
             return
-        movement_context, status, base_comment, current_event = request
-        context, late_state = result
+        movement_context, status, base_comment = request
+        context, late_state, current_event = result
         if self._context_is_archive():
             if not late_state.get("eligible"):
                 CustomMessageBox.information(
@@ -1045,12 +1050,21 @@ class SectorEvents(BaseSectorWidget):
                     )
                 CustomMessageBox.warning(outcome_dialog, "Ошибка", message)
 
+            def update_form(fresh):
+                nonlocal context, late_state, current_event
+                context, late_state, current_event = fresh
+                outcome_dialog.admission_context.update(context)
+
             def on_error(exc):
                 action_name = "СЛР" if is_cpr_recovery else "исхода"
                 message = f"Не удалось сохранить данные {action_name}."
                 if movement_context != self._movement_context():
                     outcome_dialog.reject()
                     self._show_detached_status_write_failure(exc, message, admission_id)
+                    return
+                if isinstance(exc, DataConflictError) and self._reload_outcome_form(
+                    outcome_dialog, movement_context, admission_id, late_state, exc, update_form,
+                ):
                     return
                 self._set_status_write_pending(False)
                 outcome_dialog.set_submit_pending(False)
@@ -1159,6 +1173,53 @@ class SectorEvents(BaseSectorWidget):
         dialog.set_submit_handler(submit_payload)
         if dialog.exec() != QDialog.Accepted:
             self.refresh(force=True)
+
+    def _reload_outcome_form(self, dialog, movement_context, admission_id, late_state, error, update_form):
+        loader = getattr(self.status_service, "load_outcome_form", None)
+        if not callable(loader):
+            return False
+        discard = getattr(error, "discard_clinical_write", None)
+        if callable(discard):
+            discard()
+        shift_start = late_state.get("shift_start") if self._context_is_archive() else None
+        reference = datetime.now().replace(second=0, microsecond=0)
+        worker = AsyncCallThread(lambda: loader(admission_id, shift_start, reference, force_central=True))
+
+        def finish():
+            if movement_context != self._movement_context() or self._refresh_closed:
+                return False
+            self._set_status_write_pending(False)
+            dialog.set_submit_pending(False)
+            return True
+
+        def loaded(fresh):
+            if not finish():
+                return
+            context, fresh_late_state, event = fresh
+            if not context or (shift_start is not None and not fresh_late_state.get("eligible")):
+                CustomMessageBox.warning(dialog, "Данные изменились", "Исход для этой карты больше недоступен.")
+                dialog.reject()
+                return
+            update_form(fresh)
+            status_text = self._status_badge_values(event)[0] if event else "нет активного статуса"
+            status_start = f" с {event.start_time:%d.%m.%Y %H:%M}" if event and event.start_time else ""
+            CustomMessageBox.warning(
+                dialog, "Данные изменились",
+                f"Текущий статус пациента: {status_text}{status_start}. "
+                "Проверьте введённые данные и подтвердите исход ещё раз.",
+            )
+
+        def failed(exc):
+            if finish():
+                CustomMessageBox.warning(dialog, "Ошибка", f"Не удалось обновить данные госпитализации: {exc}")
+
+        worker.succeeded.connect(loaded)
+        worker.failed.connect(failed)
+        try:
+            worker.start()
+        except Exception as exc:
+            failed(exc)
+        return True
 
     def _outcome_report_reminder_enabled(self) -> bool:
         try:

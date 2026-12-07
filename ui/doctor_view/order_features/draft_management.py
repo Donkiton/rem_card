@@ -19,7 +19,9 @@ from rem_card.services import order_draft_followup
 from rem_card.services.orders_sync_observability import record_orders_sync_event
 from rem_card.services.shift_service import ShiftService
 from rem_card.services.write_dispatch import service_write_failure_state
-from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
+from rem_card.ui.shared.clinical_write_dialog import (
+    refresh_clinical_write_context, show_clinical_write_failure, show_detached_clinical_write_failure,
+)
 import time
 
 
@@ -234,6 +236,7 @@ class DraftManagementMixin:
     def _queue_followup_draft(self):
         desired = self._build_local_draft_payload()
         self._queued_local_draft = desired
+        self.draftSavePendingChanged.emit(True)
         data_service = getattr(self.service, "data_service", None)
         if getattr(data_service, "_clinical_writes", None) is None:
             self.check_drafts()
@@ -247,8 +250,12 @@ class DraftManagementMixin:
         operation.local_predecessor = self._submitted_local_draft_operation
         accepted = {"operation": operation}
         self._queued_local_draft_write = accepted
+        save_context = self._draft_save_context()
+        operation.on_journaled = lambda _: self._update_draft_intake_indicator(save_context)
 
         def deliver(outcome, value):
+            if self._finish_detached_draft_write(save_context, operation, value if outcome == "error" else None):
+                return
             if accepted.get("rejected"):
                 return
             callback = accepted.get("callback")
@@ -269,6 +276,7 @@ class DraftManagementMixin:
         if enqueued is False and not operation.is_journaled:
             accepted["rejected"] = True
             self._queued_local_draft_write = self._queued_local_draft = None
+            self._update_draft_intake_indicator(save_context)
             self.check_drafts()
             self._show_warning(
                 "Повторное сохранение не принято в локальный журнал. Изменения остались в черновике."
@@ -396,6 +404,64 @@ class DraftManagementMixin:
 
     def is_draft_save_pending(self) -> bool:
         return bool(self._local_draft_save_pending)
+
+    def _journaled_draft_operations(self):
+        submitted = self._submitted_local_draft_operation
+        if submitted is None or not submitted.is_journaled:
+            return ()
+        if self._queued_local_draft is None:
+            return (submitted,)
+        followup = (self._queued_local_draft_write or {}).get("operation")
+        return (submitted, followup) if followup is not None and followup.is_journaled else ()
+
+    def can_leave_journaled_draft(self):
+        if not self._journaled_draft_operations() or self.model is None:
+            return False
+        saved = self._queued_local_draft or self._submitted_local_draft
+        return not any(self._draft_changes_after_submission(saved, self.model.orders, self.model.admin_map))
+
+    def _update_draft_intake_indicator(self, save_context):
+        if save_context == self._draft_save_context() and self._local_draft_save_pending:
+            self.draftSavePendingChanged.emit(not bool(self._journaled_draft_operations()))
+            self.check_drafts()
+
+    def _detach_journaled_draft(self, previous_context):
+        operations = self._journaled_draft_operations()
+        if operations:
+            self._detached_draft_writes[previous_context] = {
+                operation.operation_id for operation in operations
+            }
+            self._set_local_draft_save_pending(False)
+
+    def _finish_detached_draft_write(self, save_context, operation, error=None):
+        pending = self._detached_draft_writes.get(save_context)
+        if pending is None or operation.operation_id not in pending:
+            return False
+        pending.remove(operation.operation_id)
+        if not pending:
+            del self._detached_draft_writes[save_context]
+            if save_context == self._draft_save_context():
+                self.set_forced_read_only(self._forced_read_only)
+                self.request_refresh(force=True, source="post_finalize", priority="HIGH")
+        if error is not None and not self._is_closing:
+            retry = getattr(error, "retry_clinical_write", None)
+            if callable(retry):
+                error.retry_clinical_write = lambda: self._retry_detached_draft_write(save_context, operation, retry)
+            show_detached_clinical_write_failure(
+                self, error, message="Не удалось сохранить лист назначений.",
+                admission_id=save_context[1], discard=getattr(error, "discard_clinical_write", None),
+            )
+        return True
+
+    def _retry_detached_draft_write(self, save_context, operation, retry):
+        pending = self._detached_draft_writes.setdefault(save_context, set())
+        pending.add(operation.operation_id)
+        if save_context == self._draft_save_context():
+            self.set_forced_read_only(self._forced_read_only)
+        accepted = retry()
+        if accepted is False:
+            self._finish_detached_draft_write(save_context, operation)
+        return accepted
 
     def _restore_local_draft_baseline(self) -> bool:
         if self.model is None or not self._draft_baseline_snapshot:
@@ -627,6 +693,8 @@ class DraftManagementMixin:
 
     def finalize_card(self):
         if not self.admission_id or self._forced_read_only: return
+        if self._draft_save_context() in self._detached_draft_writes:
+            return
         if self._post_finalize_projection_pending or self._draft_save_outcome_unknown():
             return
         if self._local_draft_save_pending:
@@ -686,7 +754,11 @@ class DraftManagementMixin:
             expected_active_order_ids=payload["expected_active_order_ids"],
         )
 
+        operation.on_journaled = lambda _: self._update_draft_intake_indicator(save_context)
+
         def after_success(result):
+            if self._finish_detached_draft_write(save_context, operation):
+                return
             if service is not self.service or not self._is_current_context(target_admission_id, target_shift_date):
                 return
             current = self._build_local_draft_payload()
@@ -796,6 +868,8 @@ class DraftManagementMixin:
             self.localDraftResolutionFinished.emit(True)
 
         def after_error(exc, *, wait_for_followup=True):
+            if self._finish_detached_draft_write(save_context, operation, exc):
+                return
             if service is not self.service or not self._is_current_context(target_admission_id, target_shift_date):
                 return
             followup = self._queued_local_draft_write

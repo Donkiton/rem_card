@@ -30,13 +30,15 @@ class RefreshCoordinationMixin:
 
     def set_context(self, *, service=None, admission_id=None, shift_date=None):
         previous_context_key = self._current_context_key()
-        previous_service = self.service
+        previous_draft_context = self._draft_save_context()
         if service is not None:
             self.service = service
         self.admission_id = admission_id
         self.shift_date = shift_date
         current_context_key = self._current_context_key()
-        if previous_context_key != current_context_key or previous_service is not self.service:
+        draft_context_changed = previous_draft_context != self._draft_save_context()
+        if draft_context_changed or previous_context_key != current_context_key:
+            self._detach_journaled_draft(previous_draft_context)
             orders_snapshot_recovery(self, role="doctor").context_changed()
             self._snapshot_seq += 1
             finish_orders_display(self, "cancelled")
@@ -45,12 +47,13 @@ class RefreshCoordinationMixin:
                 new_context_key=current_context_key,
                 new_context_hash=None,
                 replacement_request_id=None,
-                force_detach=previous_service is not self.service,
+                force_detach=previous_draft_context[0] != id(self.service),
             )
             self._clear_pending_reorder()
             if self.model is not None:
                 self.model.clear_for_context(self.admission_id, self.shift_date)
             self._reset_cached_state()
+            self.set_forced_read_only(self._forced_read_only)
             self._reset_change_cursor()
             self._snapshot_stale = False
             self._reset_change_batch(stop_timer=True)

@@ -102,6 +102,8 @@ class DoctorPatientCardMixin:
             except Exception:
                 orders_context_unchanged = False
         if orders_widget is not None and not self._archive_read_only_mode and not orders_context_unchanged:
+            if getattr(orders_widget, "can_leave_journaled_draft", lambda: False)():
+                return orders_context_unchanged
             if getattr(orders_widget, "is_draft_save_pending", lambda: False)():
                 CustomMessageBox.warning(
                     self,

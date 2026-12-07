@@ -1582,6 +1582,8 @@ class DataService(QObject):
                         error = future.exception()
                         if error is not None:
                             handle_error(error, rejected_intake=True)
+                        elif clinical_action.on_journaled is not None:
+                            self._success_callback_requested.emit(clinical_action.on_journaled, None)
                     finally:
                         with self._write_outcome_condition:
                             self._clinical_intake_pending -= 1

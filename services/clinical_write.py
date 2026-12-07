@@ -266,6 +266,7 @@ class ClinicalWrite:
         self._owner = None
         self._frozen_payload = None
         self.local_predecessor = None
+        self.on_journaled = None
 
     def __call__(self):
         return getattr(self.service, self.method)(*self.args, **self.kwargs)

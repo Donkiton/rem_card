@@ -762,3 +762,35 @@ def test_order_receipt_commits_with_local_journal_locked(tmp_path, monkeypatch):
             peer.rollback()
         assert coordinator.recover() == []
         assert coordinator.journal.read() == []
+
+
+def test_local_acceptance_callback_precedes_blocked_central_completion(queued_lab, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    _db, data, command, _facade = queued_lab
+    coordinator = data._clinical_writes
+    apply = coordinator.apply
+    entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+    events = []
+
+    def blocked_apply(operation_id):
+        entered.set()
+        assert release.wait(5)
+        return apply(operation_id)
+
+    monkeypatch.setattr(coordinator, "apply", blocked_apply)
+    command.on_journaled = lambda _: events.append("local")
+    assert data.enqueue_write("synthetic_lab_mark", command, on_settled=lambda *_: completed.set())
+    try:
+        assert entered.wait(5)
+        deadline = time.monotonic() + 2
+        while not events and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        assert events == ["local"]
+        assert [row["state"] for row in coordinator.journal.read()] == ["pending"]
+        assert not completed.is_set()
+    finally:
+        release.set()
+    assert completed.wait(5)

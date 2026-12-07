@@ -147,6 +147,16 @@ class PatientStatusService:
     def get_admission_outcome_context(self, admission_id: int) -> Dict[str, Any]:
         return self.status_dao.get_admission_outcome_context(admission_id)
 
+    def load_outcome_form(self, admission_id, shift_start, reference, *, force_central=False):
+        db = self.status_dao.db
+        with db.snapshot_read_scope("outcome_form", force_central=force_central):
+            context = self.get_admission_outcome_context(admission_id)
+            current_event = self.get_current_status(admission_id)
+            late_state = self.get_late_outcome_card_state(
+                admission_id, shift_start, reference_dt=reference,
+            ) if shift_start is not None else {}
+        return context, late_state, current_event
+
     def get_late_outcome_card_state(
         self,
         admission_id: int,
