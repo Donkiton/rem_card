@@ -38,6 +38,8 @@ from rem_card.services.diet_service import diet_details, schedule_items
 from rem_card.services.concurrency import EXPECTED_ABSENT
 from rem_card.services.shift_service import ShiftService
 from rem_card.ui.shared.async_call import AsyncCallThread
+from rem_card.ui.shared.card_undo_preview import CardUndoPreview, confirm_card_undo
+from rem_card.services.card_entry_undo import UndoSelectionChanged
 from rem_card.ui.shared.base_dialog import BaseStyledDialog
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.loading_overlay import LoadingOverlay
@@ -1435,7 +1437,10 @@ class OralNutritionWidget(QWidget):
             break
 
     def _undo_last(self):
-        if not self.admission_id:
+        if not self.admission_id or self.read_only or self._write_pending or self._diet_refresh_pending:
+            return
+        if callable(getattr(self.service, "preview_oral_intake_undo", None)):
+            self._undo_confirmed_fact()
             return
         if self._local_undo:
             action = self._local_undo[-1]
@@ -1477,6 +1482,34 @@ class OralNutritionWidget(QWidget):
             return
         self._set_status_message("Нет действия текущего сеанса для отмены")
 
+    def _undo_confirmed_fact(self, *, changed=False):
+        context = self._write_context()
+        service, admission_id, _, _ = context
+
+        def finish():
+            if self._write_context() != context:
+                return False
+            self._write_pending = False
+            self._update_actions()
+            return not self.read_only
+
+        def failed(error):
+            if finish():
+                show_clinical_write_failure(self, error, message="Не удалось прочитать историю питания.")
+
+        def show_preview(preview):
+            if self._write_context() != context:
+                return
+            accepted = not self.read_only and confirm_card_undo(self, preview, changed=changed)
+            if finish() and accepted:
+                self._enqueue_write("oral_fact_undo", clinical_write(
+                    service, "undo_latest_oral_intake", admission_id, preview["token"],
+                ))
+
+        self._write_pending = True
+        self._update_actions()
+        CardUndoPreview(self, lambda: service.preview_oral_intake_undo(admission_id), show_preview, failed)
+
     def _clear_facts(self):
         if self.role != "doctor" or not self._snapshot.get("events"):
             return
@@ -1501,6 +1534,8 @@ class OralNutritionWidget(QWidget):
         return None
 
     def _remember_undo(self, action):
+        if callable(getattr(self.service, "preview_oral_intake_undo", None)):
+            return
         self._local_undo.append(action)
         self._local_undo = self._local_undo[-20:]
 
@@ -1590,6 +1625,12 @@ class OralNutritionWidget(QWidget):
         def refresh():
             if is_current():
                 refresh_clinical_write_context(service, self.refresh_data, admission_id)
+
+        if isinstance(exc, UndoSelectionChanged):
+            refresh()
+            if is_current() and not self.read_only:
+                self._undo_confirmed_fact(changed=True)
+            return
 
         def retry():
             if is_current():

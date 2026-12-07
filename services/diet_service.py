@@ -961,7 +961,23 @@ class OralIntakeService:
         return self.dao.update_event_by_id(current, expected_version=expected_version)
 
     def delete_fact(self, event_id: int, *, expected_version: Optional[int] = None) -> None:
-        self.dao.delete_event_by_id(int(event_id), expected_version=expected_version)
+        with self.dao.db.remcard_transaction(source="oral_intake_delete_fact") as cursor:
+            self.dao.delete_event_by_id(int(event_id), expected_version=expected_version, cursor=cursor)
+            if cursor.rowcount == 1:
+                # Only a single fact deletion can be undone here. Bulk clears
+                # and deletes from cascading operations keep their ordinary audit.
+                cursor.execute(
+                    """
+                    INSERT INTO medical_audit_log (
+                        operation_id, table_name, row_id, admission_id, action_type, changed_by, before_json
+                    )
+                    SELECT operation_id, table_name, row_id, admission_id, 'undoable_delete', ?, before_json
+                    FROM medical_audit_log
+                    WHERE table_name = 'oral_intake_events' AND row_id = ? AND action_type = 'delete'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (self.dao.db._runtime_role, event_id),
+                )
 
     def undo_last_action(self, admission_id: int, actor: str) -> int:
         action_id = self.dao.last_action_id(int(admission_id), str(actor or "nurse"))

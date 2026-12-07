@@ -8,6 +8,7 @@ from ..data.dto.remcard_dto import PatientStatus, VitalDTO
 from .shift_service import ShiftService
 from .vital_validation import validate_vital_dto
 from .vital_undo import undo_vital_change
+from .card_entry_undo import preview_card_entry_undo, undo_card_entry
 from .vital_context import vital_context_bounds
 from .concurrency import DATA_CONFLICT_MESSAGE, DataConflictError
 
@@ -171,6 +172,13 @@ class VitalService:
                     )
             identity = {"expected_vital_id": expected_vital_id} if expected_vital_id is not None else {}
             return self.vitals_dao.add_vital(dto, expected_revision=expected_revision, **identity)
+
+    def preview_vital_undo(self, admission_id):
+        return preview_card_entry_undo(self.vitals_dao.db, admission_id, "vitals")
+
+    def undo_latest_vital(self, admission_id, token):
+        db = self.vitals_dao.db
+        return undo_card_entry(db, admission_id, "vitals", token, db._runtime_role)
 
     def undo_vital_change(self, change):
         with self.vitals_dao.db.remcard_transaction() as cursor:

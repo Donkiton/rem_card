@@ -231,7 +231,7 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         self.active_case_id: Optional[int] = None
         self._active_case_revision: Optional[int] = None
         self._latest_case_revision: Optional[int] = None
-        self._latest_event_revision_by_case: dict[int, int] = {}
+        self._latest_event_by_case = {}
         self._snapshot_cache = OrderedDict()
         self._input_context = (None, None)
         self._write_context_generation = 0
@@ -1189,7 +1189,7 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
         self._snapshot_active_case_events = []
         self._active_case_revision = None
         self._latest_case_revision = None
-        self._latest_event_revision_by_case = {}
+        self._latest_event_by_case = {}
 
     def _cache_key(self):
         if not self.admission_id:
@@ -1447,11 +1447,11 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
             or previous_has_history != bool(timeline)
             or not any(button.isEnabled() for button in (self.btn_create_case, self.btn_undo, self.btn_add_event))
         )
-        self._latest_event_revision_by_case = {}
+        self._latest_event_by_case = {}
         for event in timeline:
             case_id = getattr(event, "ivl_episode_id", None)
             if case_id is not None:
-                self._latest_event_revision_by_case[int(case_id)] = int(getattr(event, "revision", 0) or 0)
+                self._latest_event_by_case[int(case_id)] = event
 
         if active_case:
             set_text(self.lbl_case_status, f"Случай #{active_case.episode_number}. Активен с:")
@@ -2165,17 +2165,25 @@ class SectorIvl(IvlEventEditorMixin, BaseSectorWidget):
             return
 
         service = self.remcard_service
-        expected_last_event_revision = self._latest_event_revision_by_case.get(int(case_id))
-        if expected_last_event_revision is None:
-            events = self._snapshot_active_case_events
-            if events:
-                expected_last_event_revision = int(getattr(events[-1], "revision", 0) or 0)
+        event = self._latest_event_by_case.get(int(case_id))
+        if event is None or event.id is None:
+            CustomMessageBox.information(self, "ИВЛ", "Нет события для отмены.")
+            return
+        context = self.admission_id, self._write_context_generation
+        event_code = getattr(event.event_type, "value", str(event.event_type))
+        label = self.EVENT_LABELS.get(event_code, event_code)
+        when = event.timestamp.strftime("%d.%m.%Y %H:%M")
+        if CustomMessageBox.question(self, "ИВЛ", f"Отменить событие «{label}» от {when}?") != CustomMessageBox.Yes:
+            return
+        if service is not self.remcard_service or context != (self.admission_id, self._write_context_generation):
+            return
 
         operation = clinical_write(
             service, "rollback_last_ventilation_action",
             case_id,
             expected_case_revision=expected_case_revision,
-            expected_last_event_revision=expected_last_event_revision,
+            expected_last_event_id=event.id,
+            expected_last_event_revision=int(event.revision or 0),
         )
 
         def on_success(event):

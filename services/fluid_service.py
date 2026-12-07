@@ -4,6 +4,7 @@ from ..data.dto.remcard_dto import FluidDTO, PatientStatus
 from ..data.dao.fluids_dao import FluidsDAO
 from .concurrency import DataConflictError, DATA_CONFLICT_MESSAGE, assert_new_row_expected, assert_revision_matches
 from .vital_service import VitalService
+from .card_entry_undo import preview_card_entry_undo, undo_card_entry
 from rem_card.services.write_dispatch import enqueue_service_write
 
 
@@ -247,6 +248,13 @@ class FluidService:
                 "old_revision": None,
                 "new_revision": 0,
             }
+
+    def preview_hourly_output_undo(self, admission_id):
+        return preview_card_entry_undo(self.fluids_dao.db, admission_id, "fluids")
+
+    def undo_latest_hourly_output(self, admission_id, token):
+        db = self.fluids_dao.db
+        return undo_card_entry(db, admission_id, "fluids", token, db._runtime_role)
 
     def undo_hourly_output(self, action):
         kind, fluid_id, *values = action

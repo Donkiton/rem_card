@@ -519,7 +519,9 @@ class VitalsWidget(QWidget):
         pending = context in self._pending_contexts
         self.undo_btn.setEnabled(
             not self._forced_read_only and not pending
-            and bool(self._undo_by_context.get(context))
+            and bool(self.admission_id)
+            and (callable(getattr(self.service, "preview_vital_undo", None))
+                 or bool(self._undo_by_context.get(context)))
         )
         self.save_btn.setEnabled(not self._forced_read_only and not pending)
 
@@ -535,6 +537,9 @@ class VitalsWidget(QWidget):
             CustomMessageBox.information(self, "Только чтение", "Архивная карта открыта в режиме только чтения.")
             return
         if not self.service: return
+        if callable(getattr(self.service, "preview_vital_undo", None)):
+            self._undo_confirmed_vital()
+            return
         context = self._write_context()
         stack = self._undo_by_context.get(context, [])
         if not stack or context in self._pending_contexts:
@@ -597,6 +602,65 @@ class VitalsWidget(QWidget):
             )
 
         submit()
+
+    def _undo_confirmed_vital(self, *, changed=False):
+        from .card_undo_preview import CardUndoPreview, confirm_card_undo
+        from rem_card.services.card_entry_undo import UndoSelectionChanged
+
+        service, admission_id = self.service, self.admission_id
+        context, generation = self._write_context(), self._context_generation
+        if not admission_id or context in self._pending_contexts or self._forced_read_only:
+            return
+
+        def is_current():
+            return (self._write_context() == context and self._context_generation == generation
+                    and not self._forced_read_only)
+
+        def finish():
+            self._pending_contexts.discard(context)
+            self.update_undo_button_state()
+
+        def refresh():
+            refresh_clinical_write_context(service, self.data_changed.emit, admission_id)
+
+        def preview_failed(error):
+            finish()
+            if is_current():
+                show_clinical_write_failure(self, error, message="Не удалось прочитать историю витальных функций.")
+
+        def show_preview(preview):
+            if not is_current() or not confirm_card_undo(self, preview, changed=changed) or not is_current():
+                finish()
+                return
+            operation = clinical_write(service, "undo_latest_vital", admission_id, preview["token"])
+
+            def succeeded(_result):
+                finish()
+                if is_current():
+                    refresh()
+
+            def failed(error):
+                finish()
+                if not is_current():
+                    return
+                if isinstance(error, UndoSelectionChanged):
+                    refresh()
+                    if is_current():
+                        self._undo_confirmed_vital(changed=True)
+                    return
+                self._show_write_failure(
+                    error, service, context, generation, "Не удалось отменить запись.", operation, submit,
+                )
+
+            def submit():
+                self._submit_vital_write(service, f"undo_latest_vital:{admission_id}",
+                                         operation, context, succeeded, failed)
+
+            submit()
+
+        self._pending_contexts.add(context)
+        self.update_undo_button_state()
+        CardUndoPreview(self, lambda: service.preview_vital_undo(admission_id), show_preview, preview_failed)
 
     def save_data(self):
         context = self._write_context()
@@ -688,9 +752,10 @@ class VitalsWidget(QWidget):
                 for key, value in (change.get("before") or {}).items():
                     if key in VITAL_FIELDS and getattr(dto, key) is None:
                         setattr(dto, key, value)
-                stack = self._undo_by_context.setdefault(context, [])
-                stack.append(change)
-                del stack[:-50]
+                if not callable(getattr(service, "preview_vital_undo", None)):
+                    stack = self._undo_by_context.setdefault(context, [])
+                    stack.append(change)
+                    del stack[:-50]
             if self._write_context() != context or generation != self._context_generation:
                 self.update_undo_button_state()
                 return

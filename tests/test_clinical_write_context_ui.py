@@ -9,6 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from rem_card.services.shift_service import ShiftService
+from rem_card.services.card_entry_undo import UndoSelectionChanged
 from rem_card.ui.shared.vitals_widget import VitalsWidget, CustomMessageBox
 from rem_card.ui.shared.components.balance_controller import BalanceController
 from rem_card.ui.shared.balance_snapshot_sync import BalanceSnapshotSync
@@ -344,6 +345,46 @@ def test_balance_history_is_separate_for_patient_and_day(app):
     service.finish()
     assert service.undone == [(1, 0)]
     assert len(refreshes) == 2
+
+
+@pytest.mark.parametrize("section", ["vitals", "balance"])
+def test_shared_undo_prompts_again_before_using_a_new_token(widget, monkeypatch, section):
+    view, service = widget
+    preview_method = "preview_vital_undo" if section == "vitals" else "preview_hourly_output_undo"
+    previews = iter([
+        {"token": ("first", 1), "description": "10:00", "before": None, "current": {}},
+        {"token": ("second", 2), "description": "11:00", "before": None, "current": {}},
+    ])
+    setattr(service, preview_method, lambda admission_id: next(previews))
+    prompts = []
+
+    def question(_parent, _title, text):
+        prompts.append(text)
+        assert not service.queue
+        return CustomMessageBox.Yes
+
+    monkeypatch.setattr(CustomMessageBox, "question", question)
+    if section == "vitals":
+        view.undo_last_vital()
+    else:
+        controller = BalanceController(service, 1, SHIFT)
+        controller.undo()
+
+    def wait_for_queued_operation():
+        for _ in range(100):
+            if service.queue:
+                return service.queue.pop(0)
+            QTest.qWait(10)
+        pytest.fail("Undo was not queued after confirmation")
+
+    first = wait_for_queued_operation()
+    assert first["operation"].args == (1, ("first", 1))
+    first["on_error"](UndoSelectionChanged("Данные изменились"))
+    second = wait_for_queued_operation()
+    assert second["operation"].args == (1, ("second", 2))
+    assert len(prompts) == 2 and "10:00" in prompts[0]
+    assert "Данные изменились" in prompts[1] and "11:00" in prompts[1]
+    second["on_success"](None)
 
 
 def test_balance_completion_does_not_unlock_another_pending_patient(app):

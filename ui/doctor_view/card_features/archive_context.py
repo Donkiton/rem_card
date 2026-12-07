@@ -132,6 +132,7 @@ class DoctorArchiveContextMixin:
         events_sector = getattr(layout, "sector_events", None) if layout is not None else None
         emergency_sector = getattr(layout, "sector_7vit_b", None) if layout is not None else None
         diet_widget = getattr(self, "diet_intake_widget", None)
+        balance_controller = getattr(self, "balance_controller", None)
         widget_signature = (
             int(self.admission_id or 0),
             self._current_date.isoformat(timespec="seconds") if self._current_date else None,
@@ -143,6 +144,7 @@ class DoctorArchiveContextMixin:
             id(events_sector) if events_sector else None,
             id(emergency_sector) if emergency_sector else None,
             id(diet_widget) if diet_widget else None,
+            id(balance_controller) if balance_controller else None,
         )
         apply_widget_state = widget_signature != self._read_only_widget_signature
 
@@ -164,6 +166,8 @@ class DoctorArchiveContextMixin:
             emergency_sector.set_forced_read_only(read_only)
         if apply_widget_state and diet_widget:
             diet_widget.set_read_only(read_only)
+        if apply_widget_state and balance_controller:
+            balance_controller.set_undo_read_only(read_only)
         if apply_widget_state:
             self._read_only_widget_signature = widget_signature
 
