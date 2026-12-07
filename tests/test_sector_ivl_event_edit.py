@@ -226,16 +226,32 @@ def test_extubation_fields_share_one_row_with_compact_time_type_and_oxygen(widge
         assert before.geometry().right() < after.geometry().left()
 
 
-def test_upper_undo_discards_edit_without_removing_record_then_restores_normal_undo(widget):
+def test_upper_undo_discards_edit_without_removing_record_then_restores_normal_undo(widget, monkeypatch):
+    cached_snapshot(widget, closed=True)
     writes = []
+    prompts = []
     widget.remcard_service.enqueue_write = lambda **kwargs: writes.append(kwargs)
+
+    def confirm(_owner, _title, message):
+        prompts.append(message)
+        return CustomMessageBox.Yes
+
+    monkeypatch.setattr(CustomMessageBox, "question", confirm)
+    monkeypatch.setattr(CustomMessageBox, "information", lambda *_args: pytest.fail("Запись для отмены не найдена"))
     select(widget, 2)
     widget.btn_undo.click()
-    assert not writes
+    assert not prompts and not writes
     assert len(widget._history_events) == 3
     assert widget._editing_event is None
     widget.btn_undo.click()
-    assert writes[0]["description"] == "ivl_rollback_last_action:7"
+    assert len(prompts) == 1 and "03.10.2026 08:40" in prompts[0]
+    request, = writes
+    assert request["description"] == "ivl_rollback_last_action:7"
+    assert request["operation"].kwargs == {
+        "expected_case_revision": 5,
+        "expected_last_event_id": 3,
+        "expected_last_event_revision": 3,
+    }
 
 
 @pytest.mark.parametrize("tab", ["ИВЛ", "Процедуры"])
