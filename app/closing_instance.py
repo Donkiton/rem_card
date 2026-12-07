@@ -325,7 +325,7 @@ class ClosingObservation:
     def force_available(self):
         if (not self.job or not self.cancel_event
                 or self.api.WaitForSingleObject(self.cancel_event, 0) != _WAIT_TIMEOUT
-                or time.monotonic() - self.state["started"] < MANUAL_CLOSE_DELAY_SEC):
+                or time.monotonic() < self.state["started"] + MANUAL_CLOSE_DELAY_SEC):
             return False
         try:
             still_current = _latest_marker(self.path, require_readable=True) == self.state

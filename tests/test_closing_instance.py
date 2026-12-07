@@ -28,6 +28,10 @@ def _hold_marker_exclusively(api, path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process handles and jobs")
 def test_observer_waits_and_terminates_only_the_verified_previous_job(tmp_path, monkeypatch):
+    # Subtracting this start time from its rounded deadline loses precision.
+    started = 1001.1
+    clock = SimpleNamespace(monotonic=lambda: started + 119.9)
+    monkeypatch.setattr(closing_instance, "time", clock)
     script = textwrap.dedent("""
         import subprocess
         import sys
@@ -36,11 +40,12 @@ def test_observer_waits_and_terminates_only_the_verified_previous_job(tmp_path, 
 
         instance = ClosingInstance(sys.argv[1], "test-session")
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-        instance.publish(time.monotonic())
+        assert instance.publish(float(sys.argv[2]))
         print(child.pid, flush=True)
         time.sleep(60)
     """)
-    previous = subprocess.Popen([sys.executable, "-c", script, str(tmp_path)], stdout=subprocess.PIPE, text=True)
+    previous = subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(started)],
+                                stdout=subprocess.PIPE, text=True)
     unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     api = closing_instance._process_api()
     child_handle = None
@@ -60,10 +65,8 @@ def test_observer_waits_and_terminates_only_the_verified_previous_job(tmp_path, 
         target = closing_instance.ClosingObservation.open(tmp_path, "test-session")
         assert target is not None and target.active
         assert closing_instance.MANUAL_CLOSE_DELAY_SEC == 120.0
-        clock = SimpleNamespace(monotonic=lambda: target.state["started"] + 119.9)
-        monkeypatch.setattr(closing_instance, "time", clock)
         assert not target.force_available and not target.force()
-        clock.monotonic = lambda: target.state["started"] + 120.0
+        clock.monotonic = lambda: started + 120.0
         handle = _hold_marker_exclusively(api, path)
         try:
             assert target.active
@@ -88,8 +91,11 @@ def test_observer_waits_and_terminates_only_the_verified_previous_job(tmp_path, 
             previous.kill()
         previous.wait(timeout=5)
         if child_handle:
-            if api.WaitForSingleObject(child_handle, 0) != 0:
-                os.kill(child_pid, 15)
+            if api.WaitForSingleObject(child_handle, 0) == closing_instance._WAIT_TIMEOUT:
+                try:
+                    os.kill(child_pid, 15)
+                except PermissionError:
+                    assert api.WaitForSingleObject(child_handle, 1000) == 0
             api.CloseHandle(child_handle)
         if unrelated.poll() is None:
             unrelated.kill()

@@ -33,6 +33,7 @@
     "tests/test_shutdown_safety_guard.py",
     "tests/test_no_database_upgrades.py",
     "tests/test_startup_check_worker.py",
+    "tests/test_startup_announcement.py",
     "tests/test_startup_snapshot_cache.py",
     "tests/test_role_admission.py",
     "tests/test_unified_main.py",

@@ -1,6 +1,7 @@
 """One application window. Each role owns a fresh, fully drained runtime."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import time
@@ -16,6 +17,9 @@ from rem_card.app.version import APP_DISPLAY_TITLE, APP_VERSION
 from rem_card.app.unified_runtime import CentralUnavailable, CompatibilityError, check_client_compatibility, lifecycle_event, SessionShutdown
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.unified_entry_pages import WelcomePage, StartupPage
+
+
+_ANNOUNCEMENT_READ_TIMEOUT_MS = 900
 
 
 class UnifiedWindow(QMainWindow):
@@ -73,6 +77,8 @@ class UnifiedWindow(QMainWindow):
         self._restart = False
         self._restart_resume_role = None
         self._candidate = None
+        self._startup_announcement_pending = False
+        self._announcement_editor_open = False
         self._update_requested = False
         self._update_launch_in_flight = False
         self._update_launch_ready = False
@@ -381,10 +387,66 @@ class UnifiedWindow(QMainWindow):
         next_role()
 
     def _ready(self, _=None):
-        startup_diagnostics.event("chooser_ready")
         self.loading.complete_stage(3)
         self.loading.set_stage(4)
         self.loading.complete_stage(4)
+        from rem_card.app.unified_preflight import get_startup_request
+
+        if not self.root or get_startup_request(self).emergency_role:
+            self._show_role_chooser()
+            return
+
+        from rem_card.services.settings.startup_announcement import announcement_for_startup
+
+        root = self.root
+        self._startup_announcement_pending = True
+        # A stalled share must not hold up the chooser or application exit.
+        worker = AsyncCallThread(
+            announcement_for_startup, root, *self._announcement_suppression(),
+        )
+        worker.succeeded.connect(self._finish_startup_announcement)
+        worker.failed.connect(self._startup_announcement_failed)
+        QTimer.singleShot(_ANNOUNCEMENT_READ_TIMEOUT_MS, self, self._finish_startup_announcement)
+        worker.start()
+
+    def _announcement_suppression_key(self):
+        root = os.path.normcase(os.path.normpath(self.root))
+        return "startup_announcement/" + hashlib.sha256(root.encode("utf-8")).hexdigest()
+
+    def _announcement_suppression(self):
+        value = self.settings.value(self._announcement_suppression_key(), {})
+        if isinstance(value, dict):
+            return value.get("revision", ""), value.get("until", "")
+        return "", ""
+
+    def _startup_announcement_failed(self, exc):
+        lifecycle_event("startup_announcement_read_failed", error_class=type(exc).__name__)
+        self._finish_startup_announcement()
+
+    def _finish_startup_announcement(self, announcement=None):
+        if not self._startup_announcement_pending:
+            return
+        self._startup_announcement_pending = False
+        if self._closing or self._exit_started is not None:
+            return
+        if announcement is not None:
+            from rem_card.services.settings.startup_announcement import suppress_announcement
+            from rem_card.ui.shared.startup_announcement_dialog import StartupAnnouncementDialog
+
+            dialog = StartupAnnouncementDialog(self, announcement, theme=self.welcome.theme_switch.mode)
+            try:
+                dialog.exec()
+                if dialog.hide_until_next_shift:
+                    revision, until = suppress_announcement(announcement)
+                    self.settings.setValue(self._announcement_suppression_key(), {"revision": revision, "until": until})
+                    self.settings.sync()
+            finally:
+                dialog.deleteLater()
+        if not self._closing and self._exit_started is None:
+            self._show_role_chooser()
+
+    def _show_role_chooser(self):
+        startup_diagnostics.event("chooser_ready")
         self.stack.setCurrentWidget(self.welcome)
         self.refresh_access()
         self._check_updates()
@@ -1574,6 +1636,65 @@ class UnifiedWindow(QMainWindow):
             self._set_institution(value)
             lifecycle_event("unified_institution_saved", session_id=self.session_id, role=self.role)
         self._async(lambda: service.set_app_setting("institution", "identity", value), saved)
+
+    def edit_startup_announcement(self):
+        if (self.role not in {"settings", "doctor"} or self.container is None or not self.root
+                or self._leaving or self._closing or self._announcement_editor_open):
+            return
+        if self._local_only or self._requires_fresh_runtime:
+            QMessageBox.information(
+                self, "Объявления при запуске", "Подключитесь к общей базе RemCard, чтобы изменить объявление.",
+            )
+            return
+        from rem_card.services.settings.startup_announcement import (
+            is_announcement_suppressed, read_announcement, save_announcement,
+        )
+        from rem_card.ui.shared.startup_announcement_dialog import StartupAnnouncementEditor
+
+        root, session, role = self.root, self.session_id, self.role
+        service = self.container.settings_service
+        self._announcement_editor_open = True
+
+        def loaded(announcement):
+            if self.role != role or self.session_id != session or self._leaving or self._closing:
+                self._announcement_editor_open = False
+                return
+
+            def save(editor, value):
+                if value == announcement:
+                    editor.accept()
+                    return
+                self._async(
+                    lambda: save_announcement(
+                        root, value, settings_service=service,
+                        changed_by_role="doctor" if role == "doctor" else "administrator",
+                    ),
+                    lambda _: editor.accept(),
+                    lambda exc: editor.save_failed(f"Не удалось сохранить объявление. {exc}"),
+                )
+
+            def reset_suppression():
+                self.settings.remove(self._announcement_suppression_key())
+                self.settings.sync()
+                return self.settings.status() == QSettings.Status.NoError
+
+            editor = StartupAnnouncementEditor(
+                self, announcement, on_save=save,
+                on_reset_suppression=reset_suppression,
+                suppressed=is_announcement_suppressed(announcement, *self._announcement_suppression()),
+            )
+            try:
+                editor.exec()
+            finally:
+                editor.deleteLater()
+                self._announcement_editor_open = False
+
+        def load_failed(exc):
+            self._announcement_editor_open = False
+            if self.role == role and self.session_id == session and not self._leaving and not self._closing:
+                QMessageBox.warning(self, "Объявления при запуске", f"Не удалось загрузить объявление. {exc}")
+
+        self._async(lambda: read_announcement(root), loaded, load_failed)
 
     def about(self):
         from rem_card.ui.shared.unified_settings_dialogs import EntryInformationDialog
