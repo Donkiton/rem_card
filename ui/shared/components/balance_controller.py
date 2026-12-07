@@ -1,5 +1,7 @@
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
+from rem_card.ui.shared.card_undo_preview import CardUndoPreview, confirm_card_undo
+from rem_card.services.card_entry_undo import UndoSelectionChanged
 from datetime import datetime, timedelta
 from PySide6.QtCore import QObject, Signal
 from ....app.logger import logger
@@ -69,9 +71,14 @@ class BalanceController(QObject):
         self._snapshot_generation = 0
         self._effective_bounds_cache = None
         self._allow_patient_period = False
+        self._undo_read_only = False
 
     def set_patient_period_manual_mode(self, enabled: bool):
         self._allow_patient_period = bool(enabled)
+
+    def set_undo_read_only(self, enabled: bool):
+        self._undo_read_only = bool(enabled)
+        self._update_write_controls()
 
     def _context_key(self):
         shift_start, _ = ShiftService.get_day_period(self.shift_date)
@@ -80,6 +87,9 @@ class BalanceController(QObject):
     @property
     def _undo_stack(self):
         return self._undo_by_context.setdefault(self._context_key(), [])
+
+    def _uses_shared_undo(self):
+        return callable(getattr(self.service, "preview_hourly_output_undo", None))
 
     @property
     def _write_pending(self):
@@ -308,7 +318,7 @@ class BalanceController(QObject):
         expected_revision, fluid_id = self._hour_write_target(hour) if expected_target is None else expected_target
         context = self._context_key()
         generation = self._context_generation
-        stack = self._undo_stack
+        stack = None if self._uses_shared_undo() else self._undo_stack
         allow_patient_period = self._allow_patient_period
 
         values = dict(
@@ -330,18 +340,13 @@ class BalanceController(QObject):
         ) if callable(getattr(service, "undo_hourly_output", None)) else compatibility_operation
 
         def handle_success(result, snapshot_generation):
-            if result["action"] == "add":
-                stack.append(("add", result["fluid_id"], result.get("new_revision")))
-                logger.debug(f"[BalanceCtrl] Created new record {result['fluid_id']} for hour {hour}")
-            else:
-                stack.append(("update", result["fluid_id"], row_key, result["old_value"],
-                              result.get("new_revision"), result.get("old_revision")))
-                logger.debug(
-                    f"[BalanceCtrl] Updated record {result['fluid_id']} for hour {hour}. {row_key}: "
-                    f"{result['old_value']}->{result['new_value']}"
-                )
-
-            del stack[:-50]
+            if stack is not None:
+                if result["action"] == "add":
+                    stack.append(("add", result["fluid_id"], result.get("new_revision")))
+                else:
+                    stack.append(("update", result["fluid_id"], row_key, result["old_value"],
+                                  result.get("new_revision"), result.get("old_revision")))
+                del stack[:-50]
             if context != self._context_key():
                 self._finish_pending(context=context, hour=hour)
                 return
@@ -360,8 +365,6 @@ class BalanceController(QObject):
             if on_success:
                 on_success(result)
             self.refresh()
-            if self.panel_2d:
-                self.panel_2d.set_undo_active(len(self._undo_stack) > 0)
             self._finish_pending("Сохранено", context=context, hour=hour)
 
         def handle_error(exc):
@@ -383,6 +386,11 @@ class BalanceController(QObject):
         submit()
 
     def undo(self):
+        if self._undo_read_only:
+            return
+        if self._uses_shared_undo():
+            self._undo_confirmed_output()
+            return
         if not self._undo_stack:
             logger.warning("[BalanceCtrl] Undo stack is empty")
             return
@@ -456,6 +464,62 @@ class BalanceController(QObject):
             )
 
         submit()
+
+    def _undo_confirmed_output(self, *, changed=False):
+        service, admission_id = self.service, self.admission_id
+        context, generation = self._context_key(), self._context_generation
+        if not admission_id or self._write_pending or self._undo_read_only:
+            return
+
+        def is_current():
+            return (self._context_key() == context and self._context_generation == generation
+                    and not self._undo_read_only)
+
+        def finish():
+            self._finish_pending(context=context)
+            if self.panel_2d and self._context_key() == context and not self._write_pending:
+                self.panel_2d.status_lbl.clear()
+
+        def refresh():
+            refresh_clinical_write_context(service, self.refresh, admission_id)
+
+        def preview_failed(error):
+            finish()
+            if is_current():
+                show_clinical_write_failure(self.grid, error, message="Не удалось прочитать историю баланса.")
+
+        def show_preview(preview):
+            if not is_current() or not confirm_card_undo(self.grid, preview, changed=changed) or not is_current():
+                finish()
+                return
+            operation = clinical_write(service, "undo_latest_hourly_output", admission_id, preview["token"],
+                                       target="fluid")
+
+            def succeeded(_result):
+                self._finish_pending("Отменено", context=context)
+                if is_current():
+                    refresh()
+
+            def failed(error):
+                finish()
+                if not is_current():
+                    return
+                if isinstance(error, UndoSelectionChanged):
+                    refresh()
+                    if is_current():
+                        self._undo_confirmed_output(changed=True)
+                    return
+                self._show_write_failure(error, context, generation, "Не удалось отменить действие с балансом.",
+                                         operation, submit)
+
+            def submit():
+                self._enqueue_write(f"balance_undo:{admission_id}", operation, pending_text="Отмена...",
+                                    on_success=succeeded, on_error=failed)
+
+            submit()
+
+        self._begin_pending("Проверяется история...", None)
+        CardUndoPreview(self, lambda: service.preview_hourly_output_undo(admission_id), show_preview, preview_failed)
 
     def _show_write_failure(self, error, context, generation, message, operation, submit, *, hour=None):
         def is_current():
@@ -535,7 +599,10 @@ class BalanceController(QObject):
             self.panel_2d.edit_input.setEnabled(can_edit)
             self.panel_2d.btn_save.setEnabled(can_edit)
             self.panel_2d.btn_delete.setEnabled(can_edit and current_val > 0)
-            self.panel_2d.btn_undo.setEnabled(not self._write_pending and bool(self._undo_stack))
+            self.panel_2d.btn_undo.setEnabled(
+                bool(self.admission_id) and not self._write_pending and not self._undo_read_only
+                and (self._uses_shared_undo() or bool(self._undo_stack))
+            )
         if self.quick_input:
             self.quick_input.set_quick_input_enabled(self.is_current_shift() and not self._write_pending_for(datetime.now().hour))
 

@@ -123,15 +123,15 @@ class VentilationDAO:
         )
         return [self._map_case(row) for row in rows]
 
-    def get_last_event(self, case_id: int) -> Optional[VentilationEventDTO]:
-        row = self.db.fetch_one_remcard(
-            """
+    def get_last_event(self, case_id: int, *, cursor=None) -> Optional[VentilationEventDTO]:
+        query = """
             SELECT * FROM clinical_events
             WHERE ivl_episode_id = ?
             ORDER BY DATETIME(timestamp) DESC, id DESC
             LIMIT 1
-            """,
-            (case_id,),
+            """
+        row = cursor.execute(query, (case_id,)).fetchone() if cursor is not None else self.db.fetch_one_remcard(
+            query, (case_id,),
         )
         return self._map_event(row) if row else None
 

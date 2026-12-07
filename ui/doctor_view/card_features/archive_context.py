@@ -132,6 +132,7 @@ class DoctorArchiveContextMixin:
         events_sector = getattr(layout, "sector_events", None) if layout is not None else None
         emergency_sector = getattr(layout, "sector_7vit_b", None) if layout is not None else None
         diet_widget = getattr(self, "diet_intake_widget", None)
+        balance_controller = getattr(self, "balance_controller", None)
         widget_signature = (
             int(self.admission_id or 0),
             self._current_date.isoformat(timespec="seconds") if self._current_date else None,
@@ -143,28 +144,25 @@ class DoctorArchiveContextMixin:
             id(events_sector) if events_sector else None,
             id(emergency_sector) if emergency_sector else None,
             id(diet_widget) if diet_widget else None,
+            id(balance_controller) if balance_controller else None,
         )
         apply_widget_state = widget_signature != self._read_only_widget_signature
 
-        if apply_widget_state and hasattr(self, "vitals_input") and self.vitals_input:
-            if hasattr(self.vitals_input, "set_forced_read_only"):
-                self.vitals_input.set_forced_read_only(read_only)
-            else:
-                self.vitals_input.setEnabled(not read_only)
-
-        if apply_widget_state and ow:
-            if hasattr(ow, "set_forced_read_only"):
-                ow.set_forced_read_only(read_only)
-            else:
-                ow.setEnabled(not read_only)
-
-        if apply_widget_state and events_sector:
-            events_sector.setEnabled(not read_only)
-        if apply_widget_state and emergency_sector and hasattr(emergency_sector, "set_forced_read_only"):
-            emergency_sector.set_forced_read_only(read_only)
-        if apply_widget_state and diet_widget:
-            diet_widget.set_read_only(read_only)
         if apply_widget_state:
+            for widget in (getattr(self, "vitals_input", None), ow):
+                if widget:
+                    if hasattr(widget, "set_forced_read_only"):
+                        widget.set_forced_read_only(read_only)
+                    else:
+                        widget.setEnabled(not read_only)
+            if events_sector:
+                events_sector.setEnabled(not read_only)
+            if emergency_sector and hasattr(emergency_sector, "set_forced_read_only"):
+                emergency_sector.set_forced_read_only(read_only)
+            if diet_widget:
+                diet_widget.set_read_only(read_only)
+            if balance_controller:
+                balance_controller.set_undo_read_only(read_only)
             self._read_only_widget_signature = widget_signature
 
         if hasattr(self, "controls") and self.controls:

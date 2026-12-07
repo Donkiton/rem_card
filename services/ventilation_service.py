@@ -481,19 +481,15 @@ class VentilationService:
         *,
         expected_case_revision: Optional[int] = None,
         expected_last_event_revision: Optional[int] = None,
+        expected_last_event_id: Optional[int] = None,
     ) -> VentilationEventDTO:
-        case = self.dao.get_case_by_id(case_id)
-        if not case:
-            raise ValueError("Случай ИВЛ не найден.")
-
-        last_event = self.dao.get_last_event(case_id)
-        if not last_event:
-            raise ValueError("В этом случае нет событий для отмены.")
-        if last_event.id is None:
-            raise ValueError("Некорректная запись события ИВЛ: отсутствует идентификатор.")
-
         def operation(cursor):
             self.dao.assert_case_revision(cursor, case_id, expected_case_revision)
+            last_event = self.dao.get_last_event(case_id, cursor=cursor)
+            if expected_last_event_id is not None and (not last_event or last_event.id != expected_last_event_id):
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
+            if not last_event or last_event.id is None:
+                raise ValueError("В этом случае нет событий для отмены.")
             self.dao.assert_event_revision(cursor, int(last_event.id), expected_last_event_revision)
             self.dao.delete_respiratory_support_by_event(cursor, int(last_event.id))
 
@@ -516,9 +512,9 @@ class VentilationService:
                 self.dao.delete_case(cursor, case_id)
             elif last_event.event_type != VentilationEventType.EXTUBATION:
                 self.dao.bump_case_revision(cursor, case_id)
+            return last_event
 
-        self._run_write(f"vent_rollback_last_action:{case_id}", operation)
-        return last_event
+        return self._run_write(f"vent_rollback_last_action:{case_id}", operation)
 
     def _validate_event_time(self, case: VentilationCaseDTO, event_time: datetime):
         if event_time < case.start_time:

@@ -74,6 +74,21 @@ def test_start_empty_parameters_edit_keeps_event_and_support_ids(service):
     assert service.dao.get_case_by_id(case.id).revision > case.revision
 
 
+def test_rollback_rejects_another_event_with_the_same_revision(service):
+    case = open_case(service)
+    shown = add_mode(service, case)
+    newer = add_mode(service, case, 30)
+    assert shown.revision == newer.revision
+    with pytest.raises(DataConflictError):
+        service.rollback_last_action(case.id, expected_last_event_id=shown.id,
+                                     expected_last_event_revision=shown.revision)
+    assert service.dao.get_last_event(case.id).id == newer.id
+    cancelled = service.rollback_last_action(case.id, expected_last_event_id=newer.id,
+                                             expected_last_event_revision=newer.revision)
+    assert cancelled.id == newer.id
+    assert service.dao.get_last_event(case.id).id == shown.id
+
+
 def test_old_mode_in_closed_case_updates_only_selected_event(service):
     case = open_case(service)
     event = add_mode(service, case)

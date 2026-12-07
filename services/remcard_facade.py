@@ -1676,6 +1676,12 @@ class RemCardService(QObject):
         identity = {"expected_vital_id": expected_vital_id} if expected_vital_id is not None else {}
         return self._vitals.add_vital(dto, shift_date, force, expected_revision=expected_revision, **identity)
 
+    def preview_vital_undo(self, admission_id):
+        return self._vitals.preview_vital_undo(admission_id)
+
+    def undo_latest_vital(self, admission_id, token):
+        return self._vitals.undo_latest_vital(admission_id, token)
+
     def undo_vital_change(self, change):
         return self._vitals.undo_vital_change(change)
 
@@ -2008,6 +2014,17 @@ class RemCardService(QObject):
 
     def undo_last_oral_intake_action(self, admission_id: int, actor: str) -> int:
         return self._oral_intake.undo_last_action(admission_id, actor)
+
+    def preview_oral_intake_undo(self, admission_id):
+        from .card_entry_undo import preview_card_entry_undo
+
+        return preview_card_entry_undo(self.oral_intake_dao.db, admission_id, "oral_intake_events")
+
+    def undo_latest_oral_intake(self, admission_id, token):
+        from .card_entry_undo import undo_card_entry
+
+        db = self.oral_intake_dao.db
+        return undo_card_entry(db, admission_id, "oral_intake_events", token, db._runtime_role)
 
     def clear_oral_intake_facts(self, admission_id: int, before: Optional[datetime] = None, *, expected_facts=None) -> int:
         return self._oral_intake.clear_facts(admission_id, before=before, expected_facts=expected_facts)

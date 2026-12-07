@@ -1403,9 +1403,9 @@ class SectorEvents(BaseSectorWidget):
             "expected_latest_event_id": expected_latest_event_id,
             "expected_latest_revision": expected_latest_revision,
         }
-        reply = self._show_question(
-            "Вы уверены, что хотите отменить последнее изменение статуса и вернуться к предыдущему?"
-        )
+        status_name = self._status_label(latest_event.status)
+        when = latest_event.start_time.strftime("%d.%m.%Y %H:%M")
+        reply = self._show_question(f"Отменить изменение статуса «{status_name}» от {when}?")
 
         if reply == CustomMessageBox.Yes and context == self._movement_context() and not self._status_write_pending:
             if hasattr(self.status_service, "enqueue_rollback_last_status"):

@@ -19,6 +19,15 @@ from rem_card.data.dao.orders_dao import OrdersDAO
 from rem_card.data.dto.remcard_dto import OrderDTO
 from rem_card.services.order_domain_service import OrderDomainService
 from rem_card.services.order_service import OrderService
+from rem_card.data.dao.fluids_dao import FluidsDAO
+from rem_card.data.dao.patient_dao import PatientDAO
+from rem_card.data.dao.vitals_dao import VitalsDAO
+from rem_card.data.dto.remcard_dto import VitalDTO
+from rem_card.services.card_entry_undo import UndoSelectionChanged, preview_card_entry_undo, undo_card_entry
+from rem_card.services.diet_service import OralIntakeService
+from rem_card.data.dao.diet_dao import OralIntakeDAO
+from rem_card.services.fluid_service import FluidService
+from rem_card.services.vital_service import VitalService
 
 
 SHIFT = datetime(2026, 10, 20, 8, 0)
@@ -61,6 +70,10 @@ class ClinicalConnection:
         with self.remcard_transaction(source=source) as cursor:
             return operation(cursor)
 
+    def run_read_operation(self, operation, *, source):
+        with closing(self.conn.cursor()) as cursor:
+            return operation(cursor)
+
     def close(self):
         self.conn.close()
 
@@ -69,6 +82,107 @@ def _domain(database: ClinicalConnection) -> OrderDomainService:
     service = OrderDomainService(database)
     service._legacy_statuses_sanitized = True
     return service
+
+
+@pytest.mark.parametrize("section", ["vitals", "fluids"])
+def test_shared_card_undo_revalidates_the_confirmed_entry(section, tmp_path):
+    path = tmp_path / "remcard.db"
+    _seed_database(path, order_count=0)
+
+    def service(db, role):
+        db._runtime_role = role
+        vital = VitalService(VitalsDAO(db), PatientDAO(db))
+        return vital if section == "vitals" else FluidService(FluidsDAO(db), vital)
+
+    def save(client, admission_id, hour, value, role):
+        if section == "vitals":
+            client.add_vital_from_card(VitalDTO(None, admission_id, SHIFT.replace(hour=hour),
+                                                pulse=value, last_modified_by=role),
+                                       SHIFT, force=False, allow_inactive=False)
+        else:
+            client.upsert_hourly_output(admission_id, SHIFT, hour, "urine", value)
+
+    def preview(client, admission_id=1):
+        lookup = client.preview_vital_undo if section == "vitals" else client.preview_hourly_output_undo
+        return lookup(admission_id)
+
+    def undo(client, token):
+        action = client.undo_latest_vital if section == "vitals" else client.undo_latest_hourly_output
+        action(1, token)
+
+    value_column = "pulse" if section == "vitals" else "urine"
+    with closing(ClinicalConnection(path)) as doctor, closing(ClinicalConnection(path)) as nurse:
+        doctor_service, nurse_service = service(doctor, "doctor"), service(nurse, "nurse")
+        doctor.conn.execute("INSERT INTO patients(id, full_name) VALUES(2, 'Другой пациент')")
+        doctor.conn.execute(
+            """INSERT INTO admissions(id, patient_id, bed_number, history_number, admission_datetime)
+               VALUES(2, 2, 2, 'SYNTHETIC-2', ?)""", (SHIFT.isoformat(),)
+        )
+        save(doctor_service, 1, 11, 80, "doctor")
+        first = preview(doctor_service)
+        # A backdated save still wins. Another admission's later save does not.
+        save(nurse_service, 1, 10, 90, "nurse")
+        added = preview(doctor_service)
+        save(nurse_service, 2, 10, 100, "nurse")
+        assert preview(doctor_service)["token"] == added["token"]
+        with pytest.raises(UndoSelectionChanged):
+            undo(doctor_service, first["token"])
+        assert "10:00" in added["description"] and "90" in added["description"]
+        save(nurse_service, 1, 10, 91, "nurse")
+        edited = preview(doctor_service)
+        assert "91 → 90" in edited["description"]
+
+    barrier = threading.Barrier(2)
+
+    def confirm(role):
+        with closing(ClinicalConnection(path)) as db:
+            reopened = service(db, role)
+            assert preview(reopened)["token"] == edited["token"]
+            barrier.wait(timeout=5)
+            try:
+                undo(reopened, edited["token"])
+            except UndoSelectionChanged:
+                return "stale"
+            return "applied"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(confirm, ("doctor", "nurse"))) == ["applied", "stale"]
+
+    with closing(ClinicalConnection(path)) as db:
+        reopened = service(db, "doctor")
+        assert [row[0] for row in db.conn.execute(
+            f"SELECT {value_column} FROM {section} WHERE admission_id = 1 ORDER BY id"
+        )] == [80, 90]
+        fresh = preview(reopened)
+        assert fresh["token"][0] == added["token"][0] and fresh["token"] != added["token"]
+        undo(reopened, fresh["token"])
+        assert [tuple(row) for row in db.conn.execute(
+            f"SELECT admission_id, {value_column} FROM {section} ORDER BY id"
+        )] == [(1, 80), (2, 100)]
+        assert db.conn.execute(
+            "SELECT COUNT(*) FROM medical_audit_log WHERE action_type = 'undo' AND table_name = ?",
+            (section,),
+        ).fetchone()[0] == 2
+
+
+def test_shared_oral_undo_restores_manual_delete_before_earlier_edit(tmp_path):
+    path = tmp_path / "remcard.db"
+    _seed_database(path, order_count=0)
+    with closing(ClinicalConnection(path)) as db:
+        db._runtime_role = "doctor"
+        vitals = VitalService(VitalsDAO(db), PatientDAO(db))
+        nutrition = OralIntakeService(OralIntakeDAO(db), vitals)
+        prior = nutrition.create_fact(1, SHIFT, 100, actor="nurse")
+        latest = nutrition.update_fact(prior.id, SHIFT, 120, actor="doctor", expected_version=prior.version)
+        nutrition.delete_fact(latest.id, expected_version=latest.version)
+        table = "oral_intake_events"
+        removed = preview_card_entry_undo(db, 1, table)
+        assert removed["current"] is None
+        undo_card_entry(db, 1, table, removed["token"], "nurse")
+        edited = preview_card_entry_undo(db, 1, table)
+        assert "120 → 100" in edited["description"]
+        undo_card_entry(db, 1, table, edited["token"], "nurse")
+        assert db.conn.execute("SELECT id, amount_ml FROM oral_intake_events").fetchone()[:] == (prior.id, 100)
 
 
 def _seed_database(path: Path, *, order_count: int = 4) -> list[tuple[int, int]]:

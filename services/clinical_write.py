@@ -28,7 +28,7 @@ from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError
 
 _METHODS = {
     "facade": frozenset({
-        "add_vital", "add_vital_from_card", "undo_vital_change", "delete_last_vital",
+        "add_vital", "add_vital_from_card", "undo_vital_change", "undo_latest_vital", "delete_last_vital",
         "save_vital_settings", "create_empty_card", "create_plan_card",
         "set_nurse_order_mark", "cancel_nurse_order_mark",
         "set_doctor_order_mark", "cancel_doctor_order_mark", "mark_lab_order_completed",
@@ -45,9 +45,11 @@ _METHODS = {
         "upsert_diet_plan", "delete_diet_plan", "assign_diet_version", "delete_diet_version",
         "delete_oral_intake_event", "upsert_oral_intake_event", "apply_oral_intake_changes",
         "undo_oral_intake_changes", "clear_oral_intake_facts", "undo_last_oral_intake_action",
+        "undo_latest_oral_intake",
     }),
     "fluid": frozenset({
-        "upsert_hourly_output", "undo_hourly_output", "restore_hourly_output", "delete_fluid_by_id",
+        "upsert_hourly_output", "undo_hourly_output", "undo_latest_hourly_output",
+        "restore_hourly_output", "delete_fluid_by_id",
     }),
     "status": frozenset({
         "change_status", "change_status_with_outcome_details", "record_cpr_recovery",
@@ -71,6 +73,7 @@ _ADMISSION_METHODS = frozenset({
     "apply_oral_intake_changes", "undo_oral_intake_changes", "clear_oral_intake_facts",
     "undo_last_oral_intake_action", "change_status", "change_status_with_outcome_details",
     "record_cpr_recovery", "rollback_last_status", "upsert_hourly_output",
+    "undo_latest_vital", "undo_latest_hourly_output", "undo_latest_oral_intake",
 })
 _ENTITY_ADMISSION = {
     **dict.fromkeys(("set_nurse_order_mark", "cancel_nurse_order_mark", "set_doctor_order_mark", "cancel_doctor_order_mark"),
