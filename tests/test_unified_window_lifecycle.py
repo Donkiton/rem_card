@@ -158,16 +158,23 @@ def test_failed_admission_clears_pending_cancel_state(shell, monkeypatch):
 
 def test_initial_loading_precedes_role_chooser(shell, monkeypatch, tmp_path):
     from rem_card.app import runtime_paths
+    from rem_card.ui.shared.async_call import AsyncCallThread
+
+    announcement_workers = []
     monkeypatch.setattr(runtime_paths, 'is_compiled', lambda: False)
     monkeypatch.setattr(runtime_paths, 'resolve_baza_dir', lambda: str(tmp_path))
     monkeypatch.setattr(shell, '_configure_store', lambda: None)
     monkeypatch.setattr(shell, '_async', lambda *a: None)
+    monkeypatch.setattr(AsyncCallThread, 'start', lambda worker: announcement_workers.append(worker))
     monkeypatch.setattr(shell, 'refresh_access', lambda: None)
     monkeypatch.setattr(shell, '_check_updates', lambda: None)
     shell.stack.setCurrentWidget(shell.welcome)
     shell.initialize()
     assert shell.stack.currentWidget() is shell.loading
     shell._ready()
+    assert shell.stack.currentWidget() is shell.loading
+    worker, = announcement_workers
+    worker.succeeded.emit(None)
     assert shell.stack.currentWidget() is shell.welcome
 
 
