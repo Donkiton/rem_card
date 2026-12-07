@@ -430,8 +430,12 @@ def _rows_by_key(conn: sqlite3.Connection, table: ReleaseTable) -> dict[tuple[An
     result: dict[tuple[Any, ...], dict[str, Any]] = {}
     for raw_row in rows:
         row = dict(raw_row)
-        if table.name == "app_settings" and str(row.get("key") or "") in TECHNICAL_APP_SETTINGS:
-            continue
+        if table.name == "app_settings":
+            setting_key = str(row.get("key") or "")
+            if setting_key in TECHNICAL_APP_SETTINGS or (
+                row.get("scope") == "institution" and setting_key == "startup_announcement"
+            ):
+                continue
         key = _row_key(row, table.key_columns)
         if any(value is None or str(value) == "" for value in key):
             continue

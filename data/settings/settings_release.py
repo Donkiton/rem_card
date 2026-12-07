@@ -97,7 +97,10 @@ APP_SETTING_CATALOG_KEYS: dict[str, str] = {
 
 
 TECHNICAL_APP_SETTINGS = {"settings_import_report"}
-NON_DISTRIBUTABLE_APP_SETTINGS = frozenset({("institution", "identity")})
+NON_DISTRIBUTABLE_APP_SETTINGS = frozenset({
+    ("institution", "identity"),
+    ("institution", "startup_announcement"),
+})
 
 
 def _is_non_distributable_app_setting(row: sqlite3.Row | dict[str, Any]) -> bool:

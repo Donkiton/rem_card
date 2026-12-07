@@ -60,6 +60,32 @@ def action_buttons(widget: AdminMainWidget):
     return {entry["button"] for entry in widget.settings_action_cards}
 
 
+def test_doctor_can_open_startup_announcements_from_maintenance():
+    app = application()
+    previous = app.property("unified_entry")
+    app.setProperty("unified_entry", True)
+    try:
+        widget = AdminMainWidget(role="doctor")
+    finally:
+        app.setProperty("unified_entry", previous)
+    try:
+        opened = []
+
+        class Controller:
+            def edit_startup_announcement(self):
+                opened.append(True)
+
+        widget.unified_controller = Controller()
+        entry = next(entry for entry in widget.settings_action_cards
+                     if entry["button"].text() == "Объявления при запуске")
+        assert entry["card"].property("settingsCategory") == "maintenance"
+        entry["button"].click()
+        assert opened == [True]
+    finally:
+        widget.deleteLater()
+        app.processEvents()
+
+
 def test_admin_settings_use_persistent_grouped_navigation(monkeypatch):
     app = application()
     monkeypatch.setattr(runtime_paths, "is_compiled", lambda: False)

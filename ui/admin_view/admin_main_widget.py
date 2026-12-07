@@ -277,6 +277,14 @@ class AdminMainWidget(QWidget):
                 (path_button, "Путь к базе данных", "Подключение другой базы после перезапуска.", "путь база подключение"),
                 (maintenance_button, "Технические работы", "Предупредить рабочие места и закрыть входы в роли.", "техработы обслуживание доступ"),
             ])
+            if self.role in {"admin", "doctor"}:
+                announcement_button = QPushButton("Объявления при запуске", self)
+                announcement_button.clicked.connect(lambda: self._unified_action("edit_startup_announcement"))
+                maintenance_actions.append((
+                    announcement_button, "Объявления при запуске",
+                    "Настройте сообщение, которое увидят перед выбором роли.",
+                    "объявление оповещение уведомление запуск сообщение",
+                ))
 
         # Temporary doctor entry point; move authorization to administrator
         # when the unified launcher is introduced. The service has no role logic.

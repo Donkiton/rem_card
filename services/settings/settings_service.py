@@ -464,6 +464,7 @@ CATALOG_TABLES: dict[str, tuple[tuple[str, str], ...]] = {
     EMERGENCY_PASSWORD_CATALOG_KEY: (("app_settings", "key"),),
     OPERBLOCK_ICONS_KEY: (("operblock_icons", "icon_key"),),
     OPERBLOCK_SETTINGS_KEY: (("app_settings", "key"),),
+    "startup_announcement": (("app_settings", "key"),),
 }
 
 APP_SETTINGS_HASH_KEYS: dict[str, tuple[str, ...]] = {
@@ -474,6 +475,7 @@ APP_SETTINGS_HASH_KEYS: dict[str, tuple[str, ...]] = {
     STYLE_SETTINGS_KEY: ("style_settings",),
     EMERGENCY_PASSWORD_CATALOG_KEY: (EMERGENCY_PASSWORD_KEY,),
     OPERBLOCK_SETTINGS_KEY: OPERBLOCK_APP_SETTING_KEYS,
+    "startup_announcement": ("startup_announcement",),
 }
 
 PRESCRIPTION_DATASET_TABLES = {
