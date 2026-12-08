@@ -111,3 +111,106 @@ def test_handoff_failed_thread_start_allows_next_poll(monkeypatch):
     notifier.check()
     _pump_until(app, lambda: notifier._read_worker is None)
     notifier.close()
+
+
+def _managed_settings(state):
+    def contact_database(*_args):
+        pytest.fail("The GUI catalog called the settings database")
+
+    return SimpleNamespace(
+        startup_cache=SimpleNamespace(status="pending"),
+        cached_prescription_datasets=lambda: state.get("snapshot"),
+        get_catalog_version=contact_database,
+        load_prescription_datasets=contact_database,
+    )
+
+
+def test_order_search_fills_after_cache_warms_without_network(monkeypatch):
+    from rem_card.services import prescription_engine
+    from rem_card.ui.doctor_view import prescription_input_widget
+
+    app = QApplication.instance() or QApplication([])
+    state = {}
+    service = _managed_settings(state)
+    monkeypatch.setattr(prescription_engine, "get_settings_service", lambda: service)
+    engine = PrescriptionEngine()
+    monkeypatch.setattr(prescription_input_widget, "engine", engine)
+    widget = prescription_input_widget.PrescriptionInputWidget()
+    widget.input_field.setText("fixture")
+    widget.on_enter()
+    assert widget.input_field.text() == "fixture"
+    assert engine.catalog_loading and not widget.matches
+
+    state["snapshot"] = (1, {"drugs": {"fixture": {"latin": "fixture"}}, "templates": {}})
+    service.startup_cache.status = "verified"
+    _pump_until(app, lambda: [key for key, _ in widget.matches] == ["fixture"])
+    assert widget.input_field.text() == "fixture"
+    assert engine.catalog_status == "ready"
+    widget.close()
+
+
+def test_prescription_cache_discards_outdated_prepared_result_and_old_source(monkeypatch):
+    from rem_card.services import prescription_engine
+
+    state = {"snapshot": (1, {"drugs": {"old": {"latin": "old"}}})}
+    holder = [_managed_settings(state)]
+    monkeypatch.setattr(prescription_engine, "get_settings_service", lambda: holder[0])
+    engine = PrescriptionEngine()
+    original = engine.managed_catalog_revision()
+    state["snapshot"] = (2, {"drugs": {"intermediate": {"latin": "intermediate"}}})
+    prepared = engine.prepare_reload_if_changed(force_check=True)
+    state["snapshot"] = (3, {"drugs": {"latest": {"latin": "latest"}}})
+    assert not engine.apply_prepared_reload(prepared)
+    assert engine.ensure_catalog_ready()
+    assert set(engine.drugs) == {"latest"}
+
+    next_state = {}
+    holder[0] = _managed_settings(next_state)
+    assert original != engine.managed_catalog_revision()
+    assert not engine.ensure_catalog_ready()
+    assert not engine.drugs
+    next_state["snapshot"] = (1, {"drugs": {"other": {"latin": "other"}}})
+    assert engine.ensure_catalog_ready()
+    assert set(engine.drugs) == {"other"}
+
+
+def test_order_widget_rejects_result_from_older_catalog(monkeypatch):
+    from rem_card.services import prescription_engine
+    from rem_card.ui.doctor_view import prescription_input_widget
+
+    app = QApplication.instance() or QApplication([])
+    state = {"snapshot": (1, {"drugs": {"fixture": {"latin": "fixture"}}})}
+    service = _managed_settings(state)
+    monkeypatch.setattr(prescription_engine, "get_settings_service", lambda: service)
+    engine = PrescriptionEngine()
+    monkeypatch.setattr(prescription_input_widget, "engine", engine)
+    warnings = []
+    monkeypatch.setattr(prescription_input_widget.CustomMessageBox, "warning", lambda *_args: warnings.append(True))
+    widget = prescription_input_widget.PrescriptionInputWidget()
+    submitted = []
+    widget.prescription_generated.connect(submitted.append)
+    widget.input_field.setText("fixture")
+    revision = engine.managed_catalog_revision()
+    state["snapshot"] = (2, {"drugs": {"fixture": {"latin": "new fixture"}}})
+    widget.finish_prescription("old draft data", revision=revision)
+    assert warnings and not submitted
+    assert widget.input_field.text() == "fixture"
+    widget.close()
+    app.processEvents()
+
+
+def test_balance_waits_for_a_cold_managed_catalog_without_guessing_volumes(monkeypatch):
+    from datetime import datetime, timedelta
+    from rem_card.services import prescription_engine
+    from rem_card.services.balance_errors import IncompleteBalanceError
+
+    state = {}
+    service = _managed_settings(state)
+    monkeypatch.setattr(prescription_engine, "get_settings_service", lambda: service)
+    monkeypatch.setattr(balance_module, "engine", PrescriptionEngine())
+    now = datetime.now()
+    order = OrderDTO(drug_key="fixture", latin="fixture", dose_value=20, dose_unit="mg")
+    with pytest.raises(IncompleteBalanceError, match="Справочник лекарств"):
+        balance_module.BalanceCalculator.calculate([order], now, now + timedelta(hours=1))
+    state["snapshot"] = (1, {"drugs": {"fixture": {"latin": "fixture"}}, "templates": {}})
+    assert "current" in balance_module.BalanceCalculator.calculate([order], now, now + timedelta(hours=1))

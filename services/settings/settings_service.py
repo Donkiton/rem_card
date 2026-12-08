@@ -48,6 +48,8 @@ from rem_card.services.operblock_icon_defaults import (
 from rem_card.services.remcard_icon_defaults import REMCARD_ICON_DEFINITIONS
 from rem_card.services.shift_service import ShiftService
 
+from rem_card.services.settings.startup_cache import APP_SETTING_GROUPS, APP_SETTING_KEYS, startup_settings_cache_for
+
 
 DRUG_CATALOG_KEY = "drug_catalog"
 ORDER_TEMPLATES_KEY = "order_templates"
@@ -131,11 +133,69 @@ def _release_manifest_identity(snapshot_path: str) -> dict[str, str] | None:
     return {key: str(manifest.get(key) or "") for key in ("content_hash", "release_version", "release_commit")}
 
 
-def _read_complete_app_settings(db) -> tuple[list[dict], int]:
+def _enabled_named_catalog_rows(conn, table):
+    return conn.execute(
+        f"SELECT * FROM {table} WHERE enabled = 1 ORDER BY sort_order ASC, name ASC"
+    ).fetchall()
+
+
+def _read_enabled_order_templates(conn):
+    rows = conn.execute(
+        "SELECT template_key, params_json FROM order_templates "
+        "WHERE enabled = 1 ORDER BY sort_order ASC, template_key ASC"
+    )
+    templates = {}
+    for key, params in rows:
+        try:
+            payload = json.loads(params or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if isinstance(payload, dict):
+            templates[str(key)] = payload
+    return templates
+
+
+def read_startup_settings_group(conn, key):
+    """Read only the data whose revision was read in this transaction."""
+    if key == DRUG_CATALOG_KEY:
+        return {
+            ("dilutions" if name == "diluents" else name): SettingsService._dict_payload_rows(conn, table, "code")
+            for name, table in PRESCRIPTION_DATASET_TABLES.items() if name != "templates"
+        }
+    if key == ORDER_TEMPLATES_KEY:
+        return {"templates": _read_enabled_order_templates(conn)}
+    payload = {}
+    if key in APP_SETTING_KEYS:
+        keys = APP_SETTING_KEYS[key]
+        placeholders = ", ".join("?" for _ in keys)
+        values = {}
+        for scope, name, data in conn.execute(
+            f"SELECT scope, key, value_json FROM app_settings WHERE key IN ({placeholders})", keys
+        ):
+            try:
+                value = json.loads(data)
+            except (TypeError, ValueError):
+                continue
+            values.setdefault(str(scope), {})[str(name)] = value
+        payload["settings"] = values
+    table = {LAB_ANALYSIS_KEY: "lab_analysis_templates", DIET_TEMPLATES_KEY: "diet_templates"}.get(key)
+    if table is not None:
+        payload["rows"] = [dict(row) for row in _enabled_named_catalog_rows(conn, table)]
+    return payload
+
+
+def _read_app_setting_rows(conn, *, excluded_keys=()):
+    sql = "SELECT scope, key, value_json FROM app_settings"
+    if excluded_keys:
+        sql += " WHERE key NOT IN (" + ", ".join("?" for _ in excluded_keys) + ")"
+    return conn.execute(sql, tuple(excluded_keys)).fetchall()
+
+
+def _read_complete_app_settings(db, *, excluded_keys=()) -> tuple[list[dict], int]:
     with db.read_connection() as connection:
         connection.execute("BEGIN")
         change_id = int(connection.execute("SELECT COALESCE(MAX(id), 0) FROM settings_change_log").fetchone()[0])
-        rows = [dict(row) for row in connection.execute("SELECT scope, key, value_json FROM app_settings").fetchall()]
+        rows = [dict(row) for row in _read_app_setting_rows(connection, excluded_keys=excluded_keys)]
     return rows, change_id
 
 
@@ -675,6 +735,7 @@ class SettingsService:
         readonly: bool | None = None,
     ):
         self._runtime_context = context or runtime_context
+        self.use_startup_cache = self._runtime_context is None
         self.db = db or get_settings_database(
             context=context,
             runtime_context=runtime_context,
@@ -691,6 +752,7 @@ class SettingsService:
         self._snapshot_cache: dict[str, tuple[int, str, Any]] = {}
         self._value_cache_lock = threading.RLock()
         self._app_setting_cache: dict[tuple[str, str], Any] = {}
+        self._startup_app_setting_overrides: dict[tuple[str, str], tuple[int, Any]] = {}
         self._app_setting_cache_complete = False
         self._app_setting_cache_change_id: int | None = None
         self._app_setting_cache_epoch = 0
@@ -1017,13 +1079,25 @@ class SettingsService:
             return
         self._snapshot_cache.clear()
 
+    @property
+    def startup_cache(self):
+        if self.db.settings_readonly or not self.use_startup_cache:
+            return None
+        return startup_settings_cache_for(self.db.db_path)
+
+    def _startup_app_setting_keys(self):
+        cache = self.startup_cache
+        return tuple(key for key, group in APP_SETTING_GROUPS.items() if cache and cache.snapshot(group))
+
     def _prime_app_setting_cache(self) -> None:
-        rows, change_id = _read_complete_app_settings(self.db)
+        excluded_keys = self._startup_app_setting_keys()
+        rows, change_id = _read_complete_app_settings(self.db, excluded_keys=excluded_keys)
         self._install_app_setting_cache(rows, change_id=change_id)
 
     def _install_app_setting_cache(
         self, rows, *, change_id: int | None = None,
         expected_epoch: int | None = None, invalidate_catalogs: bool = False,
+        retire_startup_overrides: bool = False,
     ) -> bool:
         primed: dict[tuple[str, str], Any] = {}
         for row in rows:
@@ -1039,6 +1113,8 @@ class SettingsService:
             self._app_setting_cache_complete = True
             self._app_setting_cache_change_id = change_id
             self._app_setting_cache_epoch += 1
+            if retire_startup_overrides:
+                self._startup_app_setting_overrides.clear()
             if invalidate_catalogs:
                 self._snapshot_cache.clear()
                 self._diet_templates_cache = None
@@ -2700,7 +2776,11 @@ class SettingsService:
         self.ensure_ready()
         with self.db.read_connection() as conn:
             row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM settings_change_log").fetchone()
-        return int(row[0] or 0) if row else 0
+        change_id = int(row[0] or 0) if row else 0
+        cache = self.startup_cache
+        if cache is not None and threading.current_thread() is not threading.main_thread():
+            cache.refresh_if_changed(change_id)
+        return change_id
 
     def fetch_changes_since(self, last_change_id: int, *, refresh_app_settings: bool = False) -> list[dict[str, Any]]:
         self.ensure_ready()
@@ -2715,6 +2795,8 @@ class SettingsService:
     def _fetch_changes_with_app_cache(self, last_change_id, *, refresh_app_settings):
         with self._value_cache_lock:
             epoch = self._app_setting_cache_epoch
+        cache = self.startup_cache if refresh_app_settings else None
+        excluded_keys = self._startup_app_setting_keys() if cache is not None else ()
         with self.db.read_connection() as conn:
             if refresh_app_settings:
                 # The monitor reads both the changes and values from one SQLite
@@ -2731,14 +2813,27 @@ class SettingsService:
                 (int(last_change_id or 0),),
             ).fetchall()
             if refresh_app_settings:
-                app_rows = conn.execute("SELECT scope, key, value_json FROM app_settings").fetchall()
+                app_rows = _read_app_setting_rows(conn, excluded_keys=excluded_keys)
                 change_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM settings_change_log").fetchone()[0])
         if refresh_app_settings:
+            # The optional snapshot cannot hold back clinical change notifications.
+            verified = bool(cache is not None and rows and cache.refresh_if_changed(change_id))
             if not self._install_app_setting_cache(
                 app_rows, change_id=change_id, expected_epoch=epoch, invalidate_catalogs=True,
+                retire_startup_overrides=verified,
             ):
                 return None
         return [dict(row) for row in rows]
+
+    def cached_prescription_datasets(self):
+        cache = self.startup_cache
+        if cache is None:
+            return None
+        drugs, templates = cache.prescription_snapshots()
+        if drugs is None or templates is None:
+            return None
+        signature = (cache.source_path, drugs[0], templates[0])
+        return signature, {**drugs[1], **templates[1]}
 
     def load_prescription_datasets(self) -> dict[str, dict[str, Any]]:
         self.ensure_ready()
@@ -2791,22 +2886,7 @@ class SettingsService:
             return cached[2]
         record_metric("settings_cache_miss", 1, catalog_key=catalog_key)
         with self.db.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT template_key, params_json
-                FROM order_templates
-                WHERE enabled = 1
-                ORDER BY sort_order ASC, template_key ASC
-                """
-            ).fetchall()
-        templates: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            try:
-                payload = json.loads(row["params_json"] or "{}")
-            except Exception:
-                payload = {}
-            if isinstance(payload, dict):
-                templates[str(row["template_key"])] = payload
+            templates = _read_enabled_order_templates(conn)
         snapshot = OrderTemplatesSnapshot(
             catalog_key=catalog_key,
             version=version,
@@ -2818,7 +2898,8 @@ class SettingsService:
         self._snapshot_cache[catalog_key] = (version, content_hash, snapshot)
         return snapshot
 
-    def _dict_payload_rows(self, conn, table: str, key_column: str) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _dict_payload_rows(conn, table: str, key_column: str) -> dict[str, dict[str, Any]]:
         rows = conn.execute(
             f"""
             SELECT *
@@ -2914,22 +2995,30 @@ class SettingsService:
                 after={"order": list(order_keys or [])},
             )
 
-    def list_lab_materials(self) -> list[dict[str, Any]]:
-        default = [
+    @staticmethod
+    def _normalize_lab_materials(materials) -> list[dict[str, Any]]:
+        if isinstance(materials, list) and materials:
+            return copy.deepcopy(materials)
+        return [
             {"code": str(code), "label": str(label), "built_in": True, "version": 1}
             for code, label in LAB_MATERIAL_LABELS.items()
         ]
-        materials = self.get_app_setting("shared", "lab_materials", default=default)
-        return list(materials or default) if isinstance(materials, list) else default
 
-    def material_labels(self) -> dict[str, str]:
+    def list_lab_materials(self) -> list[dict[str, Any]]:
+        return self._normalize_lab_materials(self.get_app_setting("shared", "lab_materials"))
+
+    @staticmethod
+    def _lab_material_labels(materials) -> dict[str, str]:
         labels = dict(LAB_MATERIAL_LABELS)
-        for material in self.list_lab_materials():
+        for material in materials:
             code = str(material.get("code") or "").strip()
             label = str(material.get("label") or "").strip()
             if code and label:
                 labels[code] = label
         return labels
+
+    def material_labels(self) -> dict[str, str]:
+        return self._lab_material_labels(self.list_lab_materials())
 
     def list_lab_templates(self) -> list[dict[str, Any]]:
         snapshot = self.lab_analysis_snapshot()
@@ -2937,22 +3026,28 @@ class SettingsService:
 
     def lab_analysis_snapshot(self) -> LabAnalysisCatalogSnapshot:
         catalog_key = LAB_ANALYSIS_KEY
-        version, content_hash = self.get_catalog_version(catalog_key)
+        cache = self.startup_cache
+        persisted = cache.snapshot(catalog_key) if cache else None
+        if cache is not None and persisted is None:
+            return LabAnalysisCatalogSnapshot(
+                catalog_key=catalog_key, version=0, content_hash="", generated_at=now_text(),
+                items=(), materials=tuple(self.list_lab_materials()),
+            )
+        version, content_hash = persisted[0] if persisted else self.get_catalog_version(catalog_key)
         cached = self._snapshot_cache.get(catalog_key)
         if cached and cached[0] == version and cached[1] == content_hash:
             record_metric("settings_cache_hit", 1, catalog_key=catalog_key)
             return cached[2]
         record_metric("settings_cache_miss", 1, catalog_key=catalog_key)
-        labels = self.material_labels()
-        with self.db.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT *
-                FROM lab_analysis_templates
-                WHERE enabled = 1
-                ORDER BY sort_order ASC, name ASC
-                """
-            ).fetchall()
+        if persisted:
+            rows = persisted[1]["rows"]
+            values = persisted[1]["settings"].get("shared", {})
+            materials = self._normalize_lab_materials(values.get("lab_materials"))
+        else:
+            materials = self.list_lab_materials()
+            with self.db.read_connection() as conn:
+                rows = _enabled_named_catalog_rows(conn, "lab_analysis_templates")
+        labels = self._lab_material_labels(materials)
         items = []
         for row in rows:
             payload = self._row_payload_or_empty(row)
@@ -2984,7 +3079,7 @@ class SettingsService:
             content_hash=content_hash,
             generated_at=now_text(),
             items=tuple(items),
-            materials=tuple(self.list_lab_materials()),
+            materials=tuple(materials),
         )
         self._snapshot_cache[catalog_key] = (version, content_hash, snapshot)
         return snapshot
@@ -3215,19 +3310,19 @@ class SettingsService:
             self._bump_catalog_version(cursor, LAB_ANALYSIS_KEY, "lab_analysis_templates", None, "reorder", after={"order": list(ordered_template_ids or [])})
 
     def list_diet_templates(self) -> list[DietTemplateDTO]:
-        self.ensure_ready()
-        with self._value_cache_lock:
-            if self._diet_templates_cache is not None:
-                return list(self._diet_templates_cache)
-        with self.db.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT *
-                FROM diet_templates
-                WHERE enabled = 1
-                ORDER BY sort_order ASC, name ASC
-                """
-            ).fetchall()
+        cache = self.startup_cache
+        persisted = cache.snapshot(DIET_TEMPLATES_KEY) if cache else None
+        if persisted:
+            rows = persisted[1]["rows"]
+        elif cache is not None:
+            return []
+        else:
+            self.ensure_ready()
+            with self._value_cache_lock:
+                if self._diet_templates_cache is not None:
+                    return list(self._diet_templates_cache)
+            with self.db.read_connection() as conn:
+                rows = _enabled_named_catalog_rows(conn, "diet_templates")
         result: list[DietTemplateDTO] = []
         for row in rows:
             payload = self._row_payload_or_empty(row)
@@ -3245,8 +3340,9 @@ class SettingsService:
                     last_modified_by=str(payload.get("last_modified_by") or "doctor"),
                 )
             )
-        with self._value_cache_lock:
-            self._diet_templates_cache = list(result)
+        if not persisted:
+            with self._value_cache_lock:
+                self._diet_templates_cache = list(result)
         return result
 
     def get_diet_template(self, template_id: int) -> DietTemplateDTO:
@@ -3462,8 +3558,23 @@ class SettingsService:
             self._bump_catalog_version(cursor, DOCTORS_KEY, "doctors", None, "replace", before=before_rows, after={"doctors": normalized})
 
     def get_app_setting(self, scope: str, key: str, *, default: Any = None) -> Any:
-        self.ensure_ready()
         scope_key = (str(scope), str(key))
+        cache = self.startup_cache
+        group = APP_SETTING_GROUPS.get(scope_key[1])
+        if cache is not None and group is not None:
+            snapshot = cache.snapshot(group)
+            with self._value_cache_lock:
+                override = self._startup_app_setting_overrides.get(scope_key)
+                if override is not None:
+                    if snapshot is None or snapshot[0][0] < override[0]:
+                        return copy.deepcopy(override[1])
+                    self._startup_app_setting_overrides.pop(scope_key, None)
+                cached = self._app_setting_cache.get(scope_key, _APP_SETTING_MISSING)
+            if snapshot is None:
+                return default if cached is _APP_SETTING_MISSING else copy.deepcopy(cached)
+            values = snapshot[1]["settings"].get(scope_key[0], {})
+            return copy.deepcopy(values[scope_key[1]]) if scope_key[1] in values else default
+        self.ensure_ready()
         if scope_key[0] == OPERBLOCK_SETTINGS_SCOPE and scope_key[1] in OPERBLOCK_LEGACY_IMPORT_APP_SETTING_KEYS:
             self._ensure_operblock_settings_on_demand()
         with self._value_cache_lock:
@@ -3524,7 +3635,7 @@ class SettingsService:
             )
             if key == "background_settings":
                 self._sync_background_rows_in_tx(cursor, value)
-            self._bump_catalog_version(
+            version, _digest = self._bump_catalog_version(
                 cursor,
                 catalog_key,
                 entity_type,
@@ -3537,7 +3648,10 @@ class SettingsService:
                 invalidate_app_settings=False,
             )
         with self._value_cache_lock:
-            self._app_setting_cache[(str(scope), str(key))] = copy.deepcopy(value)
+            scope_key = (str(scope), str(key))
+            self._app_setting_cache[scope_key] = copy.deepcopy(value)
+            if self.startup_cache is not None and scope_key[1] in APP_SETTING_GROUPS:
+                self._startup_app_setting_overrides[scope_key] = (version, copy.deepcopy(value))
             self._app_setting_cache_epoch += 1
 
     def _select_app_setting(self, cursor, scope: str, key: str) -> dict[str, Any] | None:

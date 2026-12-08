@@ -1142,10 +1142,26 @@ class DraftManagementMixin:
     def on_prescription_input(self, text):
         if self._is_read_only(): return
         from rem_card.ui.doctor_view.components.order_input_handler import OrderInputHandler
+        from rem_card.services.prescription_engine import PrescriptionCatalogUnavailable, engine
 
         target_admission_id = self.admission_id
         target_shift_date = self.shift_date
-        new_order = OrderInputHandler.parse_input_to_dto(text, self.admission_id)
+        input_widget = getattr(self, "input_widget", None)
+        revision = getattr(input_widget, "active_submission_revision", None)
+        try:
+            new_order = OrderInputHandler.parse_input_to_dto(text, self.admission_id)
+        except PrescriptionCatalogUnavailable:
+            # The input widget keeps the typed draft visible while the managed
+            # startup cache is pending.  Do not manufacture a manual order
+            # from an empty catalog.
+            restore = getattr(input_widget, "restore_input", None)
+            if callable(restore):
+                restore(text)
+            return
+        if revision is not None and revision != engine.managed_catalog_revision():
+            input_widget.restore_input(text)
+            self._show_warning("Справочник изменился. Проверьте назначение перед добавлением.")
+            return
         new_order.id = self._allocate_local_order_id()
         new_order.is_committed = 0
         now = datetime.now()
@@ -1232,7 +1248,9 @@ class DraftManagementMixin:
         )
         from rem_card.services.prescription_engine import engine
 
-        engine.reload_if_changed(force_check=True)
+        if not engine.ensure_catalog_ready(force_check=True):
+            self._show_warning("Справочники назначений ещё загружаются. Повторите попытку через несколько секунд.")
+            return None
         drug_key = str(getattr(order, "drug_key", "") or "").strip()
         drug_data = engine.drugs.get(drug_key, {}) if drug_key else {}
         if drug_data.get("is_multicomp"):
@@ -1272,13 +1290,22 @@ class DraftManagementMixin:
             )
             return
 
+        from rem_card.ui.doctor_view.components.order_input_handler import OrderInputHandler
+        from rem_card.services.prescription_engine import PrescriptionCatalogUnavailable, engine
+
+        revision = engine.managed_catalog_revision()
         dialog = self._build_order_edit_dialog(order)
-        if not dialog.exec():
+        if dialog is None or not dialog.exec():
             return
 
-        from rem_card.ui.doctor_view.components.order_input_handler import OrderInputHandler
-
-        edited_order = OrderInputHandler.parse_input_to_dto(dialog.result_text, self.admission_id)
+        try:
+            edited_order = OrderInputHandler.parse_input_to_dto(dialog.result_text, self.admission_id)
+        except PrescriptionCatalogUnavailable:
+            self._show_warning("Справочники назначений ещё загружаются. Изменение не применено.")
+            return
+        if revision is not None and revision != engine.managed_catalog_revision():
+            self._show_warning("Справочник изменился. Откройте редактирование повторно.")
+            return
         edited_order.id = int(order_id)
         edited_order.is_committed = 0
         edited_order.status = OrderStatus.ACTIVE

@@ -435,6 +435,7 @@ def _finish_bootstrap(
         runtime_context=effective_context,
         readonly=bool(getattr(effective_context, "settings_readonly", False)),
     )
+    settings_service.use_startup_cache = role in {"doctor", "nurse"}
     # Retain deferred settings work even if a later bootstrap step fails.
     runtime_owner.settings_service = settings_service
     from rem_card.app import operblock_startup_metrics

@@ -245,6 +245,11 @@ class UnifiedWindow(QMainWindow):
         self._watcher.addPath(self.root)
         self._status_timer.start()
         self._configure_opblock_sync()
+        from rem_card.services.settings.startup_cache import activate_startup_settings_cache
+        from rem_card.ui.shared.workspace_background_manager import background_manager
+
+        activate_startup_settings_cache(self.root).start_refresh()
+        background_manager(self.root)
 
     def _configure_opblock_sync(self):
         """Attach the shell-lifetime completed-case delivery scheduler."""

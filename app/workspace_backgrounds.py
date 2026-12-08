@@ -5,11 +5,13 @@ import json
 import os
 import re
 import shutil
+import time
 import uuid
 from datetime import date
 from pathlib import Path
 
 from PIL import Image
+from rem_card.app.local_metrics import record_metric
 from rem_card.app.paths import get_icon_dir
 from rem_card.app.settings_media_cache import media_cache_root, settings_cache_namespace
 
@@ -49,9 +51,13 @@ def atomic_json(path, value):
 
 
 def read_catalog(path):
-    if Path(path).stat().st_size > 128 * 1024:
+    with Path(path).open('rb') as stream:
+        raw = stream.read(128 * 1024 + 1)
+    if len(raw) > 128 * 1024:
         raise ValueError('Каталог фонов слишком большой.')
-    value = json.loads(Path(path).read_text(encoding='utf-8'))
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError('Неизвестный формат каталога фонов.')
     entries = value.get('entries')
     if value.get('version') != 2 or not isinstance(entries, list) or len(entries) > 30:
         raise ValueError('Неизвестный формат каталога фонов.')
@@ -96,7 +102,8 @@ class BackgroundRepository:
         self.shared = Path(baza_dir) / 'settings' / 'backgrounds' / 'collections'
         namespace = settings_cache_namespace(str(Path(baza_dir) / 'settings' / 'remcard_settings.db'))
         self.local = Path(cache_dir or media_cache_root()) / namespace / 'workspace_v2'
-        self._verified = set()
+        self._proof_path = self.local / 'verified_assets.json'
+        self._invalid = set()
 
     def local_catalog(self):
         try:
@@ -108,8 +115,11 @@ class BackgroundRepository:
         if entry['id'] == 'builtin':
             return builtin_paths()
         paths = {mode: self.local / entry['id'] / entry[mode]['file'] for mode in ('light', 'dark')}
-        if all(path.is_file() and path.stat().st_size == entry[mode]['size'] for mode, path in paths.items()):
-            return {mode: str(path) for mode, path in paths.items()}
+        try:
+            if all(path not in self._invalid and path.stat().st_size == entry[mode]['size'] for mode, path in paths.items()):
+                return {mode: str(path) for mode, path in paths.items()}
+        except OSError:
+            pass
         return None
 
     def active(self, catalog=None, today=None):
@@ -132,56 +142,112 @@ class BackgroundRepository:
             pass
         return BUILTIN, builtin_paths()
 
-    def sync(self):
-        """Called only on a worker: network outages never block the GUI."""
+    def _asset_proofs(self):
         try:
-            catalog = read_catalog(self.shared / 'catalog.json')
-        except FileNotFoundError:
-            catalog = self.local_catalog()
-            return catalog, {e['id']: 'Только локально; общий каталог отсутствует' for e in catalog['entries']}
-        statuses = {}
-        for entry in catalog['entries']:
-            complete = True
-            for mode in ('light', 'dark'):
-                asset = entry[mode]
-                source = self.shared / entry['id'] / asset['file']
-                target = self.local / entry['id'] / asset['file']
-                available = source.is_file()
-                complete &= available
-                if target.is_file() and target.stat().st_size == asset['size']:
-                    if str(target) in self._verified or hashlib.sha256(target.read_bytes()).hexdigest() == asset['sha256']:
-                        self._verified.add(str(target))
+            with self._proof_path.open(encoding='utf-8') as stream:
+                raw = stream.read(32 * 1024 + 1)
+            proofs = json.loads(raw) if len(raw) <= 32 * 1024 else None
+            return proofs if isinstance(proofs, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _cached_asset_proof(self, target, asset, previous):
+        try:
+            info = target.stat()
+            identity = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, asset['sha256']]
+            if info.st_size == asset['size'] and (
+                previous == identity or hashlib.sha256(target.read_bytes()).hexdigest() == asset['sha256']
+            ):
+                self._invalid.discard(target)
+                return identity
+        except OSError:
+            pass
+        self._invalid.add(target)
+        return None
+
+    def _copy_asset(self, source, target, asset):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+        try:
+            with source.open('rb') as src, temp.open('wb') as dst:
+                # The read stays bounded even if the source changes while being copied.
+                raw = src.read(asset['size'] + 1)
+                if len(raw) != asset['size']:
+                    return 0
+                dst.write(raw)
+            if validate_image(temp) != {'sha256': asset['sha256'], 'size': asset['size']}:
+                return 0
+            os.replace(temp, target)
+            self._invalid.discard(target)
+            return len(raw)
+        except (OSError, ValueError):
+            return 0
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def sync(self, *, inspect_remote=False):
+        """Check the small catalog. Inspect individual sources only for repair or admin status."""
+        started = time.monotonic()
+        checks = copied_bytes = catalog_writes = 0
+        try:
+            try:
+                catalog = read_catalog(self.shared / 'catalog.json')
+            except OSError:
+                catalog = self.local_catalog()
+                return catalog, {e['id']: 'Только локально; общий каталог недоступен' for e in catalog['entries']}
+            previous = self.local_catalog()
+            previous_proofs = self._asset_proofs()
+            proofs = {}
+            statuses = {}
+            for entry in catalog['entries']:
+                complete = True
+                for mode in ('light', 'dark'):
+                    asset = entry[mode]
+                    source = self.shared / entry['id'] / asset['file']
+                    target = self.local / entry['id'] / asset['file']
+                    proof_key = target.relative_to(self.local).as_posix()
+                    proof = self._cached_asset_proof(target, asset, previous_proofs.get(proof_key))
+                    if proof is not None:
+                        proofs[proof_key] = proof
+                        if inspect_remote:
+                            checks += 1
+                            complete &= source.is_file()
                         continue
-                if not available:
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                temp = target.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+                    checks += 1
+                    size = self._copy_asset(source, target, asset)
+                    copied_bytes += size
+                    if size:
+                        proof = self._cached_asset_proof(target, asset, None)
+                        if proof is not None:
+                            proofs[proof_key] = proof
+                    complete &= bool(size)
+                statuses[entry['id']] = 'На сервере' if complete else (
+                    'Только локально' if self.pair(entry) else 'Файлы недоступны — используется «Фон»'
+                )
+            if proofs != previous_proofs:
                 try:
-                    if source.stat().st_size != asset['size']:
-                        raise ValueError('Размер сетевого файла изменён.')
-                    # Bound the transfer even if the shared file changes while read.
-                    with source.open('rb') as src, temp.open('wb') as dst:
-                        remaining = MAX_BYTES + 1
-                        while remaining:
-                            chunk = src.read(min(1024 * 1024, remaining))
-                            if not chunk:
-                                break
-                            dst.write(chunk)
-                            remaining -= len(chunk)
-                    if validate_image(temp) != {'sha256': asset['sha256'], 'size': asset['size']}:
-                        raise ValueError('Контрольная сумма фона не совпадает.')
-                    os.replace(temp, target)
-                    self._verified.add(str(target))
-                except (OSError, ValueError):
-                    complete = False
-                finally:
-                    temp.unlink(missing_ok=True)
-            statuses[entry['id']] = 'На сервере' if complete else 'Только локально' if self.pair(entry) else 'Файлы недоступны — используется «Фон»'
-        atomic_json(self.local / 'catalog.json', catalog)
-        selected, _paths = self.active(catalog)
-        if selected['id'] != 'builtin':
-            atomic_json(self.local / 'last_good.json', {'version': 2, 'default': selected['id'], 'entries': [selected]})
-        return catalog, statuses
+                    atomic_json(self._proof_path, proofs)
+                except OSError:
+                    pass  # The images are usable even if verification cannot be persisted.
+            if catalog != previous:
+                atomic_json(self.local / 'catalog.json', catalog)
+                catalog_writes = 1
+            selected, _paths = self.active(catalog)
+            if selected['id'] != 'builtin':
+                target = self.local / 'last_good.json'
+                last_good = {'version': 2, 'default': selected['id'], 'entries': [selected]}
+                try:
+                    current = read_catalog(target)
+                except (OSError, ValueError, KeyError, TypeError):
+                    current = None
+                if current != last_good:
+                    atomic_json(target, last_good)
+            return catalog, statuses
+        finally:
+            record_metric(
+                'workspace_background_sync_ms', round((time.monotonic() - started) * 1000, 3),
+                remote_asset_checks=checks, remote_asset_bytes=copied_bytes, catalog_writes=catalog_writes,
+            )
 
     def update(self, action, *, light=None, dark=None, name='', start='', end='', entry_id=None):
         """Publish immutable pairs first and switch catalog last, under a writer lock."""
@@ -242,4 +308,4 @@ class BackgroundRepository:
             atomic_json(self.shared / 'catalog.json', catalog)
         finally:
             lock.unlink(missing_ok=True)
-        return self.sync()
+        return self.sync(inspect_remote=True)
