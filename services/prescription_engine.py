@@ -1,7 +1,9 @@
+import copy
 import os
 import re
 import threading
 import time
+from collections.abc import Mapping
 from typing import Dict, Any, Tuple, List, Optional
 from datetime import datetime, timedelta
 
@@ -12,6 +14,10 @@ from rem_card.services.settings.settings_service import (
 )
 
 TEMPLATE_ORDER_KEY = "template_order"
+
+
+class PrescriptionCatalogUnavailable(RuntimeError):
+    """The managed runtime has not published a prescription catalog yet."""
 
 
 def _float_env(name: str, default: float, *, minimum: float) -> float:
@@ -36,6 +42,13 @@ class PrescriptionEngine:
         # Храним данные в памяти
         self._lock = threading.RLock()
         self._last_loaded_signature = None
+        self._catalog_available = False
+        # A global engine survives a settings-service reconfiguration.  Keep
+        # the source identity next to the signature so a new database can
+        # never inherit the previous database's catalog while its cache is
+        # still warming up.
+        self._catalog_source_token = None
+        self._managed_runtime = False
         self.drugs = {}
         self.groups = {}
         self.dilutions = {}
@@ -48,16 +61,177 @@ class PrescriptionEngine:
             minimum=0.0,
         )
         self._last_signature_check_mono = 0.0
+        # The managed normal runtime must never synchronously read the central
+        # settings DB while this global module is imported.  Legacy/fake
+        # services intentionally retain the historical eager behavior.
+        self._initialize_catalog()
+
+    def _runtime_snapshot(self):
+        """Return the settings service and its non-blocking cache identity."""
+        service = get_settings_service()
+        # ``startup_cache`` is the explicit mode boundary.  A service without
+        # an active cache is a legacy/direct API path and keeps synchronous
+        # compatibility; managed normal runtimes expose a cache manager even
+        # while it is still pending.
+        cache = getattr(service, "startup_cache", None)
+        return service, cache is not None, (service, cache)
+
+    def _sync_runtime_source(self, managed: bool, source_token) -> None:
+        with self._lock:
+            if source_token == getattr(self, "_catalog_source_token", None):
+                self._managed_runtime = managed
+                return
+            # Do not let a catalog from another normal DB, emergency session,
+            # or offline mode remain visible while the new source is
+            # unavailable.
+            self._catalog_source_token = source_token
+            self._managed_runtime = managed
+            self._last_loaded_signature = None
+            self._catalog_available = False
+            self.__dict__.update({name: {} for name, _ in self._DATASETS})
+
+    @staticmethod
+    def _valid_cached_payload(result):
+        if not isinstance(result, tuple) or len(result) != 2:
+            return None
+        signature, loaded = result
+        if signature is None or not isinstance(loaded, Mapping):
+            return None
+        for value in loaded.values():
+            if value is not None and not isinstance(value, Mapping):
+                return None
+        return signature, loaded
+
+    def _read_cached_datasets(self):
+        """Read the startup cache without opening or touching SQLite."""
+        with self._lock:
+            service, managed, source_token = self._runtime_snapshot()
+            self._sync_runtime_source(managed, source_token)
+            if not managed:
+                return False, None, source_token
+            return True, self._valid_cached_payload(service.cached_prescription_datasets()), source_token
+
+    def _apply_loaded(self, signature, loaded, *, source_token=None) -> bool:
+        if not isinstance(loaded, Mapping):
+            return False
+        # StartupSettingsCache exposes an immutable-to-callers snapshot.  A
+        # single deep copy at publication keeps the legacy direct dictionaries
+        # mutable without sharing nested payloads with the cache.
+        normalized = dict(loaded)
+        if "dilutions" not in normalized and "diluents" in normalized:
+            normalized["dilutions"] = normalized["diluents"]
+        with self._lock:
+            if source_token is not None:
+                service, managed, current_source = self._runtime_snapshot()
+                if not managed or source_token != current_source or source_token != self._catalog_source_token:
+                    return False
+                current = service.cached_prescription_datasets()
+                if current is None or current[0] != signature:
+                    return False
+            datasets = {
+                name: copy.deepcopy(dict(normalized[name])) if isinstance(normalized.get(name), Mapping) else {}
+                for name, _ in self._DATASETS
+            }
+            self.__dict__.update(datasets, _last_loaded_signature=signature, _catalog_available=True)
+        return True
+
+    def _initialize_catalog(self) -> None:
+        managed, cached, source_token = self._read_cached_datasets()
+        if managed:
+            if cached:
+                signature, loaded = cached
+                self._apply_loaded(signature, loaded, source_token=source_token)
+            return
         self.reload(force=True)
+
+    @property
+    def catalog_available(self) -> bool:
+        return bool(getattr(self, "_catalog_available", False))
+
+    @property
+    def catalog_loading(self) -> bool:
+        return bool(getattr(self, "_managed_runtime", False) and not self.catalog_available)
+
+    @property
+    def catalog_managed(self) -> bool:
+        return bool(getattr(self, "_managed_runtime", False))
+
+    @property
+    def catalog_status(self) -> str:
+        """Non-blocking readiness state for user-facing loading hints."""
+        if not getattr(self, "_managed_runtime", False):
+            return "ready" if self.catalog_available else "legacy"
+        try:
+            service, managed, _source_token = self._runtime_snapshot()
+            if not managed:
+                return "ready" if self.catalog_available else "legacy"
+            cache = getattr(service, "startup_cache", None)
+            status = str(getattr(cache, "status", "pending") or "pending").lower()
+        except Exception:
+            status = "pending"
+        if self.catalog_available and status == "unverified":
+            return "stale"
+        if self.catalog_available:
+            return "ready"
+        return status if status in {"pending", "unverified"} else "pending"
+
+    def managed_catalog_revision(self):
+        service, managed, source_token = self._runtime_snapshot()
+        if not managed:
+            return None
+        cached = service.cached_prescription_datasets()
+        return source_token, cached[0] if cached else None
+
+    def displayed_catalog_revision(self):
+        with self._lock:
+            if self._managed_runtime:
+                return self._catalog_source_token, self._last_loaded_signature
+            return None
+
+    def ensure_catalog_ready(self, *, sync_legacy: bool = True, force_check: bool = False) -> bool:
+        """Make the in-memory catalog usable without blocking managed UI."""
+        managed, cached, source_token = self._read_cached_datasets()
+        if managed:
+            if cached:
+                signature, loaded = cached
+                if signature != self._last_loaded_signature or not self.catalog_available:
+                    self._apply_loaded(signature, loaded, source_token=source_token)
+            return self.catalog_available
+        if not sync_legacy:
+            return self.catalog_available
+        self.reload_if_changed(force_check=force_check)
+        return self.catalog_available
 
     def reload(self, *, force: bool = True) -> bool:
         """Перезагрузка всех данных (сначала seed, потом накатываем overrides)"""
+        managed, cached, source_token = self._read_cached_datasets()
+        if managed:
+            if not cached:
+                return False
+            signature, loaded = cached
+            if not force and signature == self._last_loaded_signature:
+                return False
+            return self._apply_loaded(signature, loaded, source_token=source_token)
         with self._lock:
             self._last_signature_check_mono = time.monotonic()
             return self._reload_locked(force=force)
 
     def reload_if_changed(self, *, force_check: bool = False) -> bool:
         """Проверяет версии settings DB и перезагружает справочники, если они изменились."""
+        managed, cached, source_token = self._read_cached_datasets()
+        if managed:
+            with self._lock:
+                if not force_check and self._last_loaded_signature is not None:
+                    now_mono = time.monotonic()
+                    if (now_mono - self._last_signature_check_mono) < self._signature_check_interval_sec:
+                        return False
+                self._last_signature_check_mono = time.monotonic()
+                if not cached:
+                    return False
+                signature, loaded = cached
+                if signature == self._last_loaded_signature and self._catalog_available:
+                    return False
+            return self._apply_loaded(signature, loaded, source_token=source_token)
         with self._lock:
             if not force_check and self._last_loaded_signature is not None:
                 now_mono = time.monotonic()
@@ -78,65 +252,65 @@ class PrescriptionEngine:
         thread.  This keeps readers of the in-memory dictionaries from seeing
         a partially replaced catalog while a network settings read is running.
         """
+        service, managed, source_token = self._runtime_snapshot()
         with self._lock:
-            if not force_check and self._last_loaded_signature is not None:
-                now_mono = time.monotonic()
-                if (now_mono - self._last_signature_check_mono) < self._signature_check_interval_sec:
-                    return None
-            self._last_signature_check_mono = time.monotonic()
-
-            # A concurrent explicit reload can finish while the network read
-            # below is in flight.  Such a prepared payload must not roll the
-            # in-memory catalog backwards when it reaches the GUI thread.
+            baseline_source = self._catalog_source_token
             baseline_signature = self._last_loaded_signature
-
-        signature = self._current_signature()
-        with self._lock:
-            if not force_check and signature == self._last_loaded_signature:
+            now = time.monotonic()
+            if (source_token == baseline_source and not force_check and baseline_signature is not None
+                    and now - self._last_signature_check_mono < self._signature_check_interval_sec):
                 return None
-        loaded = self._load_all()
+            self._last_signature_check_mono = now
+
+        if managed:
+            cached = self._valid_cached_payload(service.cached_prescription_datasets())
+            if cached is None:
+                return None
+            signature, loaded = cached
+        else:
+            signature = self._current_signature(service)
+            if source_token == baseline_source and signature == baseline_signature and not force_check:
+                return None
+            loaded = service.load_prescription_datasets()
+        if source_token == baseline_source and signature == baseline_signature and not force_check:
+            return None
         return {
+            "baseline_source": baseline_source,
             "baseline_signature": baseline_signature,
+            "source_token": source_token,
             "signature": signature,
             "loaded": loaded,
         }
 
     def apply_prepared_reload(self, prepared) -> bool:
         """Apply a catalog read prepared by ``prepare_reload_if_changed``."""
-        if not prepared:
-            return False
-        loaded = prepared.get("loaded") if isinstance(prepared, dict) else None
-        signature = prepared.get("signature") if isinstance(prepared, dict) else None
-        if not isinstance(loaded, dict):
-            return False
-        # A foreground explicit catalog reload can still be using this lock
-        # while it reads settings.  Applying a background payload must never
-        # make the GUI wait for that network operation.
-        if not self._lock.acquire(blocking=False):
+        if not prepared or not self._lock.acquire(blocking=False):
             return False
         try:
-            if prepared.get("baseline_signature") != self._last_loaded_signature:
+            service, managed, current_source = self._runtime_snapshot()
+            if (prepared["source_token"] != current_source
+                    or prepared["baseline_source"] != self._catalog_source_token
+                    or prepared["baseline_signature"] != self._last_loaded_signature):
                 return False
-            for attr_name, _dict_name in self._DATASETS:
-                setattr(self, attr_name, loaded.get(attr_name, {}))
-            self._last_loaded_signature = signature
+            if managed:
+                cached = service.cached_prescription_datasets()
+                if cached is None or cached[0] != prepared["signature"]:
+                    return False
+            self._sync_runtime_source(managed, current_source)
+            token = current_source if managed else None
+            return self._apply_loaded(prepared["signature"], prepared["loaded"], source_token=token)
         finally:
             self._lock.release()
-        return True
 
     def _reload_locked(self, *, force: bool) -> bool:
         signature = self._current_signature()
         if not force and signature == self._last_loaded_signature:
             return False
 
-        loaded = self._load_all()
-        for attr_name, _dict_name in self._DATASETS:
-            setattr(self, attr_name, loaded.get(attr_name, {}))
-        self._last_loaded_signature = signature
-        return True
+        return self._apply_loaded(signature, self._load_all())
 
-    def _current_signature(self):
-        service = get_settings_service()
+    def _current_signature(self, service=None):
+        service = service if service is not None else get_settings_service()
         return (
             service.get_catalog_version(DRUG_CATALOG_KEY),
             service.get_catalog_version(ORDER_TEMPLATES_KEY),
@@ -166,6 +340,12 @@ class PrescriptionEngine:
 
     def _load_merged(self, name: str) -> Dict[str, Any]:
         """Возвращает справочник из центральной settings DB."""
+        if getattr(self, "_managed_runtime", False):
+            self.ensure_catalog_ready(sync_legacy=False)
+            attr_name = {
+                "diluents": "dilutions",
+            }.get(name, name)
+            return dict(getattr(self, attr_name, {}) or {})
         with self._lock:
             loaded = get_settings_service().load_prescription_datasets()
             attr_name = {
@@ -198,12 +378,12 @@ class PrescriptionEngine:
     def _save_and_update(self, attr_name: str, dict_name: str, key: str, data: Dict[str, Any]):
         with self._lock:
             self._save_override_locked(dict_name, key, data)
-            self._reload_locked(force=True)
+            self._refresh_after_catalog_write_locked()
 
     def _delete_and_reload(self, dict_name: str, key: str):
         with self._lock:
             self._delete_override_locked(dict_name, key)
-            self._reload_locked(force=True)
+            self._refresh_after_catalog_write_locked()
 
     def save_template_order(self, order_keys: List[str]):
         """Сохраняет пользовательский порядок клинических протоколов."""
@@ -219,10 +399,24 @@ class PrescriptionEngine:
                     valid_order.append(key)
                     seen.add(key)
 
-            get_settings_service().save_template_order(valid_order)
-            self.templates = self._ordered_templates(self.templates, valid_order)
-            self._last_loaded_signature = None
-            self._last_signature_check_mono = 0.0
+            service = get_settings_service()
+            service.save_template_order(valid_order)
+            if getattr(service, "startup_cache", None) is not None:
+                self._refresh_after_catalog_write_locked()
+            else:
+                self.templates = self._ordered_templates(self.templates, valid_order)
+                self._last_loaded_signature = None
+                self._last_signature_check_mono = 0.0
+
+    def _refresh_after_catalog_write_locked(self):
+        service, managed, _token = self._runtime_snapshot()
+        if managed:
+            # Administration already performs an explicit network write. Make
+            # its new version visible through the same coherent cache readers use.
+            if service.startup_cache.refresh():
+                self.reload(force=True)
+        else:
+            self._reload_locked(force=True)
 
     # --- CRUD operations for Admin Panel ---
     
@@ -233,7 +427,7 @@ class PrescriptionEngine:
         with self._lock:
             for key, data in items:
                 self._save_override_locked("drugs", key, data)
-            self._reload_locked(force=True)
+            self._refresh_after_catalog_write_locked()
         
     def delete_custom_drug(self, key: str):
         self._delete_and_reload("drugs", key)
@@ -257,7 +451,7 @@ class PrescriptionEngine:
         with self._lock:
             for key, data in items:
                 self._save_override_locked("templates", key, data)
-            self._reload_locked(force=True)
+            self._refresh_after_catalog_write_locked()
         
     def delete_custom_template(self, key: str):
         self._delete_and_reload("templates", key)
@@ -346,7 +540,8 @@ class PrescriptionEngine:
 
     def build_full_prescription(self, drug_key: str, data: Dict[str, Any]):
         """Формирует строку на основе данных из DrugAssignmentDialog"""
-        self.reload_if_changed()
+        if not self.ensure_catalog_ready():
+            raise PrescriptionCatalogUnavailable("Справочники назначений ещё загружаются")
         drug = self.drugs.get(drug_key, {})
         latin = drug.get("latin", drug_key)
         
@@ -401,6 +596,11 @@ class PrescriptionEngine:
 
     def build_prescription(self, text: str, dilution_choice: Optional[Dict] = None):
         """Формирует строку назначения для одиночного ввода"""
+        if not self.ensure_catalog_ready():
+            return {
+                "loading": True,
+                "error": "Справочники назначений ещё загружаются",
+            }
         # Сначала ищем препарат в исходном тексте с пробелами
         # Это важно, так как нормализация может склеить название и дозу "ceftriaxone1.0"
         
@@ -485,7 +685,8 @@ class PrescriptionEngine:
     
     def generate_schedule(self, template: Dict, start_time: datetime) -> List[Dict]:
         """Генерирует расписание по шаблону от времени start_time"""
-        self.reload_if_changed()
+        if not self.ensure_catalog_ready():
+            return []
         result = []
         
         for d in template.get("drugs", []):

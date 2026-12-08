@@ -1,4 +1,5 @@
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -618,7 +619,7 @@ def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed
     from rem_card.data.dto.procedures_dto import ProcedureDTO
     from rem_card.ui.procedures.procedures_panel import ProceduresPanel
 
-    with closing(sqlite3.connect(":memory:")) as conn:
+    with closing(sqlite3.connect(":memory:", check_same_thread=False)) as conn:
         conn.row_factory = sqlite3.Row
         ensure_unified_schema(conn)
         adapter = SimpleNamespace(fetch_all_remcard=lambda query, params: conn.execute(query, params).fetchall())
@@ -637,6 +638,9 @@ def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed
 
         panel = ProceduresPanel()
         panel.set_runtime_context(SimpleNamespace(list_procedures=dao.list_by_admission, cancel_procedure=cancel), 1)
+        deadline = time.monotonic() + 2.0
+        while panel.list_widget.displayed_revision(procedure_id) is None and time.monotonic() < deadline:
+            QTest.qWait(5)
         assert panel.list_widget.displayed_revision(procedure_id) == 0
 
         refreshed_revisions = []
@@ -649,6 +653,9 @@ def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed
                         conn.cursor(), ProcedureDTO(id=procedure_id, admission_id=1, revision=0, notes="Свежая версия"),
                     )
                 panel.refresh()
+                deadline = time.monotonic() + 2.0
+                while panel.list_widget.displayed_revision(procedure_id) != 1 and time.monotonic() < deadline:
+                    QTest.qWait(5)
                 refreshed_revisions.append(panel.list_widget.displayed_revision(procedure_id))
                 next(button for button in dialog.findChildren(QPushButton) if button.text() == "Да").click()
             finally:
