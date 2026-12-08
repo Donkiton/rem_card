@@ -741,7 +741,7 @@ class LocalReplicaSyncTest(unittest.TestCase):
             sqlite_errorcode=None,
             sqlite_errorname="",
             consecutive_failures=1,
-            retry_backoff_sec=15.0,
+            retry_backoff_sec=60.0,
             duration_ms=ANY,
         )
 
@@ -1841,17 +1841,36 @@ class LocalReplicaSyncTest(unittest.TestCase):
         self.assertTrue(lock_path.exists())
 
     def test_replica_failure_backoff_is_bounded_and_reported(self):
+        worker = _FailingWorkerClient()
         self.replica = LocalReplicaSync(
             central_db_path=str(self.central_path),
             local_db_path=str(self.local_path),
-            worker_client=_FailingWorkerClient(),
+            worker_client=worker,
         )
-
-        for expected in (15.0, 30.0, 60.0, 300.0, 300.0):
+        callback = Mock()
+        self.replica.set_failure_callback(callback)
+        with patch("rem_card.app.local_replica_sync.report_background_sync_failure") as owner_report:
+            for count, expected in enumerate((60.0, 60.0, 60.0, 300.0, 300.0), 1):
+                self.assertFalse(self.replica.sync_once())
+                health = self.replica.health_snapshot()
+                self.assertEqual(health["retry_backoff_sec"], expected)
+                self.assertGreater(health["retry_after_sec"], 0.0)
+                self.assertEqual(callback.call_count, int(count >= 3))
+                self.assertEqual(owner_report.call_count, int(count >= 3))
+        with patch.object(worker, "sync", side_effect=LocalReplicaWriterBusy()):
             self.assertFalse(self.replica.sync_once())
-            health = self.replica.health_snapshot()
-            self.assertEqual(health["retry_backoff_sec"], expected)
-            self.assertGreater(health["retry_after_sec"], 0.0)
+        self.assertEqual(self.replica.health_snapshot()["consecutive_failures"], 5)
+        self.assertEqual(self.replica.health_snapshot()["retry_backoff_sec"], 300.0)
+        self.assertEqual(callback.call_args.args[0]["consecutive_failures"], 3)
+        shutil.copyfile(self.central_path, self.local_path)
+        self.replica._ensure_local_conn()
+        with (
+            patch.object(worker, "sync", return_value={"status": "unchanged"}),
+            patch("rem_card.app.local_replica_sync.request_replica_crash_delivery") as deliver,
+        ):
+            self.assertTrue(self.replica.sync_once())
+        deliver.assert_called_once_with(str(self.central_path))
+        self.assertEqual(self.replica.health_snapshot()["consecutive_failures"], 0)
 
     def test_fast_refresh_requests_do_not_bypass_failure_backoff(self):
         self.replica = LocalReplicaSync(

@@ -359,6 +359,29 @@ def test_delivery_uses_explicit_database_root_on_entry_and_after_capture(tmp_pat
     assert deliveries == [expected_root, expected_root]
 
 
+def test_background_failure_queues_russian_diagnostic(tmp_path, monkeypatch):
+    outbox_root = tmp_path / "crash-spool"
+    monkeypatch.setenv("REMCARD_CRASH_OUTBOX_DIR", str(outbox_root))
+    deliveries = []
+    monkeypatch.setattr(health_module, "request_local_crash_delivery", deliveries.append)
+
+    health_module.report_background_sync_failure(
+        str(tmp_path / "baza" / "archiv" / "rao_journal.db"),
+        "LocalReplicaWorkerTimeout",
+        role=None,
+    )
+
+    payload_path = next((outbox_root / "outbox").glob("*.json"))
+    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    assert validate_crash_payload(payload) == (True, "ok")
+    assert payload["details"]["phase"] == "background_sync"
+    assert payload["details"]["error_class"] == "LocalReplicaWorkerTimeout"
+    assert payload["details"]["error"] == (
+        "Не удалось обновить локальную копию базы. Программа повторит попытку автоматически."
+    )
+    assert deliveries == [str(tmp_path / "baza")]
+
+
 def test_health_sidecar_path_is_distinct_from_replica_file(tmp_path):
     replica_path = tmp_path / "replica.db"
     assert build_local_replica_health_path(str(replica_path)) == str(

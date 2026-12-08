@@ -13,6 +13,9 @@ from typing import Any, Callable
 
 
 HEALTH_SCHEMA_VERSION = 1
+REPLICA_SYNC_FAILURE_MESSAGE = (
+    "Не удалось обновить локальную копию базы. Программа повторит попытку автоматически."
+)
 DEFAULT_STALE_AFTER_SEC = 24 * 60 * 60
 UNCHANGED_PERSIST_INTERVAL_SEC = 60
 _DELIVERY_LOCK = threading.Lock()
@@ -118,6 +121,28 @@ def request_local_crash_delivery(data_root: str) -> bool:
         daemon=True,
     ).start()
     return True
+
+
+def report_background_sync_failure(database_path: str, error_class: str, *, role: str | None) -> None:
+    from rem_card.services.crash_reports import capture_crash_event
+
+    report = capture_crash_event(
+        "local_replica_stale",
+        role=role,
+        details={
+            "failure_kind": "local_replica_sync_failed",
+            "phase": "background_sync",
+            "database_key": _database_key(database_path),
+            "error_class": error_class,
+            "error": REPLICA_SYNC_FAILURE_MESSAGE,
+        },
+    )
+    if report:
+        request_replica_crash_delivery(database_path)
+
+
+def request_replica_crash_delivery(database_path: str) -> bool:
+    return request_local_crash_delivery(os.path.dirname(os.path.dirname(os.path.abspath(database_path))))
 
 
 class LocalReplicaRoleHealth:
