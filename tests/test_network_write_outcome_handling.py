@@ -14,7 +14,7 @@ class _Signal:
     def __init__(self):
         self.values = []
 
-    def emit(self, value):
+    def emit(self, value=None):
         self.values.append(value)
 
 
@@ -37,6 +37,7 @@ def _failure_harness():
         _queue=_Queue(),
         _outage_signal_emitted=False,
         network_outage_detected=_Signal(),
+        local_replica_sync_failed=_Signal(),
         blocked_info=None,
     )
 
@@ -203,7 +204,7 @@ class NetworkWriteOutcomeHandlingTest(unittest.TestCase):
             DataService._handle_local_replica_sync_failure(
                 harness,
                 {
-                    "consecutive_failures": 2,
+                    "consecutive_failures": 3,
                     "last_sync_error": (
                         "Обновление локальной реплики превысило безопасный "
                         "тайм-аут 6.0 с."
@@ -215,6 +216,7 @@ class NetworkWriteOutcomeHandlingTest(unittest.TestCase):
         self.assertIsNone(harness.blocked_info)
         self.assertEqual(harness._last_failure_category, "")
         self.assertEqual(harness.network_outage_detected.values, [])
+        self.assertEqual(harness.local_replica_sync_failed.values, [None])
         metric.assert_called_once()
         self.assertEqual(
             metric.call_args.args[0],
@@ -233,13 +235,14 @@ class NetworkWriteOutcomeHandlingTest(unittest.TestCase):
         DataService._handle_local_replica_sync_failure(
             harness,
             {
-                "consecutive_failures": 3,
+                "consecutive_failures": 2,
                 "last_sync_error": "no such table: change_log",
                 "last_sync_error_class": "LocalReplicaWorkerError",
             },
         )
 
         self.assertIsNone(harness.blocked_info)
+        self.assertEqual(harness.local_replica_sync_failed.values, [])
 
 
 if __name__ == "__main__":

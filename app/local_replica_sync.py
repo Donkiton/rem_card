@@ -28,7 +28,11 @@ from rem_card.app.local_replica_worker import (
 from rem_card.app.sqlite_shared import configure_connection
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.write_operation_diagnostics import write_error_fields
-from rem_card.services.local_replica_health import LocalReplicaRoleHealth
+from rem_card.services.local_replica_health import (
+    LocalReplicaRoleHealth,
+    report_background_sync_failure,
+    request_replica_crash_delivery,
+)
 
 
 class _LocalReplicaStopping(RuntimeError):
@@ -79,7 +83,7 @@ def build_local_replica_path(
 class LocalReplicaSync:
     """Неблокирующая локальная read-only реплика сетевой SQLite."""
 
-    FAILURE_BACKOFF_SEC = (15.0, 30.0, 60.0, 300.0)
+    FAILURE_BACKOFF_SEC = (60.0, 60.0, 60.0, 300.0)
     SNAPSHOT_BLOCKED_WARNING_SEC = 60.0
     SNAPSHOT_BLOCKED_REPEAT_SEC = 300.0
 
@@ -381,14 +385,7 @@ class LocalReplicaSync:
                 self._current_backoff_sec = 0.0
                 self._next_retry_not_before = 0.0
                 self.last_state = state
-            if self._role_entry_health is not None:
-                try:
-                    self._role_entry_health.record_success(status)
-                except Exception as health_exc:
-                    self.logger.warning(
-                        "Local replica health success recording failed: %s",
-                        health_exc,
-                    )
+            self._record_health_after_success(status, recovered_after)
             record_metric(
                 "local_replica_sync_duration_ms",
                 round((time.perf_counter() - started) * 1000.0, 3),
@@ -437,9 +434,9 @@ class LocalReplicaSync:
                 if self.consecutive_failures <= 0:
                     self.last_sync_error = None
                     self.last_sync_error_class = type(exc).__name__
-                self._current_backoff_sec = self.sync_interval_sec
+                    self._current_backoff_sec = self.sync_interval_sec
                 self._next_retry_not_before = (
-                    time.monotonic() + self.sync_interval_sec
+                    time.monotonic() + self._current_backoff_sec
                 )
             record_metric(
                 "local_replica_sync_deferred",
@@ -509,18 +506,7 @@ class LocalReplicaSync:
                     self._current_backoff_sec,
                     exc,
                 )
-            if (
-                should_report
-                and failure_count >= 2
-                and failure_callback is not None
-            ):
-                try:
-                    failure_callback(self.health_snapshot())
-                except Exception as callback_exc:
-                    self.logger.warning(
-                        "Local replica failure callback failed: %s",
-                        callback_exc,
-                    )
+            self._notify_background_sync_failure(failure_count, failure_callback)
             if is_role_entry_attempt and self._role_entry_health is not None:
                 with self._lock:
                     local_copy_valid = self._local_conn is not None
@@ -548,6 +534,35 @@ class LocalReplicaSync:
                     self._reset_snapshot_blocked(outcome="stopped")
             finally:
                 self._sync_lock.release()
+
+    def _record_health_after_success(self, status: str, recovered_after: int) -> None:
+        if self._role_entry_health is not None:
+            try:
+                self._role_entry_health.record_success(status)
+            except Exception as exc:
+                self.logger.warning("Local replica health success recording failed: %s", exc)
+        if recovered_after >= 3:
+            try:
+                request_replica_crash_delivery(self.central_db_path)
+            except Exception as exc:
+                self.logger.warning("Local replica report delivery could not be scheduled: %s", exc)
+
+    def _notify_background_sync_failure(self, failure_count: int, failure_callback) -> None:
+        if failure_count != 3:
+            return
+        if failure_callback is not None:
+            try:
+                failure_callback(self.health_snapshot())
+            except Exception as exc:
+                self.logger.warning("Local replica failure callback failed: %s", exc)
+        try:
+            report_background_sync_failure(
+                self.central_db_path,
+                self.last_sync_error_class,
+                role=self._role_entry_health.role if self._role_entry_health is not None else None,
+            )
+        except Exception as exc:
+            self.logger.warning("Local replica failure reporting failed: %s", exc)
 
     def _reset_snapshot_blocked(self, *, outcome: str = "interrupted") -> None:
         if self._snapshot_blocked_since is not None:

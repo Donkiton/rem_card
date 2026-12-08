@@ -487,13 +487,28 @@ class MainWindow(QMainWindow):
             return {}
 
     def _connect_runtime_outage_signal(self):
-        data_service = getattr(getattr(self.container, "data_service", None), "network_outage_detected", None)
-        if data_service is None:
+        service = getattr(self.container, "data_service", None)
+        replica_failure = getattr(service, "local_replica_sync_failed", None)
+        if replica_failure is not None:
+            replica_failure.connect(
+                self._show_local_replica_sync_failure,
+                Qt.ConnectionType(Qt.QueuedConnection.value | Qt.UniqueConnection.value),
+            )
+        outage = getattr(service, "network_outage_detected", None)
+        if outage is None:
             return
         try:
-            data_service.connect(self._handle_runtime_network_outage, Qt.QueuedConnection)
+            outage.connect(self._handle_runtime_network_outage, Qt.QueuedConnection)
         except Exception as exc:
             logger.warning("Failed to connect runtime outage signal: %s", exc)
+
+    @Slot()
+    def _show_local_replica_sync_failure(self):
+        if self.sender() is not getattr(self.container, "data_service", None):
+            return
+        from rem_card.services.local_replica_health import REPLICA_SYNC_FAILURE_MESSAGE
+
+        self.statusBar().showMessage(REPLICA_SYNC_FAILURE_MESSAGE, 30_000)
 
     def _connect_restore_probe_signal(self):
         data_service = getattr(getattr(self.container, "data_service", None), "restore_probe_status", None)

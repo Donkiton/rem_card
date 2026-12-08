@@ -764,11 +764,16 @@ def test_restart_failure_cannot_reopen_role_with_cached_storage_paths(shell, mon
     assert not shell._update_requested
 
 
-def test_old_open_notification_cannot_cancel_new_countdown(shell):
+def test_old_open_notification_cannot_cancel_new_countdown(shell, monkeypatch):
+    from rem_card.ui import unified_window
+
+    now = 455.671
+    monkeypatch.setattr(unified_window, 'time', SimpleNamespace(monotonic=lambda: now))
     shell.container = object()
     shell._access_received(state('draining', 2, 'operation'))
     deadline = shell._maintenance_deadline
-    assert 59 < deadline - time.monotonic() <= 60
+    assert deadline == now + 60
+    now += 1
     shell._access_received(state('open', 1))
     assert shell._maintenance_deadline == deadline
     shell._access_received(state('draining', 2, 'operation'))
