@@ -78,6 +78,7 @@ class DataService(QObject):
     write_finished = Signal(str)
     changes_detected = Signal(dict)
     network_outage_detected = Signal(dict)
+    local_replica_sync_failed = Signal()
     restore_probe_status = Signal(dict)
     _success_callback_requested = Signal(object, object)
     _error_callback_requested = Signal(object, object)
@@ -421,7 +422,7 @@ class DataService(QObject):
             return
         payload = dict(snapshot or {})
         failure_count = int(payload.get("consecutive_failures") or 0)
-        if failure_count != 2:
+        if failure_count != 3:
             return
         # Локальная реплика — необязательный кэш чтения. Только прямая ошибка
         # центральной БД может переводить работающую программу в аварийный режим.
@@ -444,6 +445,7 @@ class DataService(QObject):
             failure_count,
             error or error_class or "unknown error",
         )
+        self.local_replica_sync_failed.emit()
 
     def get_data_version(self) -> int:
         return self.db.get_data_version()
