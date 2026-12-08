@@ -13,6 +13,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable, Optional
+from uuid import uuid4
 
 from rem_card.app.db_lifecycle import (
     DB_CYCLE_META_KEY,
@@ -85,10 +86,13 @@ from rem_card.app.sqlite_shared import (
     FileWriteLock,
     QueuedWriteDeadlineExceeded,
     NETWORK_SAFE_DB_PROFILE,
+    SQLiteBackupDeferred,
     SQLiteWriteController,
     SQLiteTransactionCleanupError,
     SQLiteBeginBusyError,
     backup_connection,
+    backup_meta_path,
+    backup_new_database_snapshot,
     configure_connection,
     find_latest_backup,
     list_backup_candidates,
@@ -759,7 +763,9 @@ class DatabaseManager:
             deferred_since.pop(str(task_type or "maintenance"), None)
 
     @contextmanager
-    def _central_io_lock_scope(self, operation: str, *, source: str = "db", deadline: float | None = None):
+    def _central_io_lock_scope(
+        self, operation: str, *, source: str = "db", deadline: float | None = None, blocking: bool = True,
+    ):
         with observe(operation, resource=getattr(self, "db_path", ""), mutex=self._central_io_lock,
                      stage="central_io_wait") as diagnostic:
             started = time.perf_counter()
@@ -767,12 +773,15 @@ class DatabaseManager:
             metadata = getattr(getattr(self, "_thread_state", None), "write_metadata", None) or {}
             if deadline is None:
                 deadline = metadata.get("write_deadline_monotonic")
-            acquired = (
-                lock.acquire(timeout=max(0.0, deadline - time.perf_counter()))
-                if isinstance(deadline, (int, float)) else lock.acquire()
-            )
-            if not acquired:
-                raise QueuedWriteDeadlineExceeded("Write budget exhausted waiting for central IO")
+            if blocking:
+                acquired = (
+                    lock.acquire(timeout=max(0.0, deadline - time.perf_counter()))
+                    if isinstance(deadline, (int, float)) else lock.acquire()
+                )
+                if not acquired:
+                    raise QueuedWriteDeadlineExceeded("Write budget exhausted waiting for central IO")
+            elif not lock.acquire(blocking=False):
+                raise SQLiteBackupDeferred("central_io_busy")
             diagnostic.stage("central_io_held")
             wait_ms = (time.perf_counter() - started) * 1000.0
             if wait_ms >= CENTRAL_IO_LOCK_WAIT_WARN_MS:
@@ -3382,32 +3391,50 @@ class DatabaseManager:
         backup_dir = getattr(self, "medical_backups_valid_dir", BACKUPS_VALID_DIR)
         invalid_dir = getattr(self, "medical_invalid_backups_dir", INVALID_BACKUPS_DIR)
         lock_path = getattr(self, "medical_db_lock_path", DB_LOCK_PATH)
-        os.makedirs(backup_dir, exist_ok=True)
+        periodic = prefix == "periodic"
+        operation = f"{prefix}_backup"
         db_name = os.path.splitext(os.path.basename(self.db_path))[0]
-        backup_name = f"{prefix}_{db_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+        backup_name = f"{prefix}_{db_name}_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:16]}.db"
         backup_path = os.path.join(backup_dir, backup_name)
+
+        def check_cancelled():
+            if periodic and self._closed:
+                raise SQLiteBackupDeferred("closed")
+
         try:
-            with maintenance_task(f"{prefix}_backup", source=str(source or "backup"), db_path=self.db_path):
-                with self._central_io_lock_scope(f"{prefix}_backup", source=str(source or "backup")):
-                    self._ensure_connection_after_quarantine()
-                    with self.write_controller.connection_guard(self._remcard_conn):
-                        backup_connection(
-                            self._remcard_conn,
-                            backup_path,
-                            invalid_dir=invalid_dir,
-                            logger=logger,
-                            lock_path=lock_path,
-                            source=f"{prefix}_backup",
-                        )
-            self._rotate_backups()
+            task_source = str(source or "backup")
+            with maintenance_task(operation, source=task_source, db_path=self.db_path):
+                backup_new_database_snapshot(
+                    self._named_backup_connection(operation, task_source, blocking=not periodic),
+                    backup_path,
+                    invalid_dir=invalid_dir,
+                    logger=logger,
+                    lock_path=lock_path,
+                    source=operation,
+                    check_cancelled=check_cancelled,
+                )
             self._last_backup_ts = time.time()
-            self._mark_heavy_maintenance_io(f"{prefix}_backup")
-            self._clear_maintenance_deferred(f"{prefix}_backup")
+            try:
+                self._rotate_backups()
+            except OSError as exc:
+                logger.warning("Failed to rotate runtime backups: %s", exc)
+            self._mark_heavy_maintenance_io(operation)
+            self._clear_maintenance_deferred(operation)
             logger.info("%s backup created (%s): %s", prefix.capitalize(), source, backup_path)
             return backup_path
+        except SQLiteBackupDeferred:
+            return None
         except Exception as exc:
             logger.warning("Failed to create %s backup (%s): %s", prefix, source, exc)
             return None
+
+    @contextmanager
+    def _named_backup_connection(self, operation: str, source: str, *, blocking: bool):
+        with self._central_io_lock_scope(operation, source=source, blocking=blocking):
+            self._ensure_connection_after_quarantine()
+            conn = self._remcard_conn
+            with self.write_controller.connection_guard(conn):
+                yield conn
 
     def create_validated_backup(self, prefix: str, source: str):
         return self._create_named_backup(prefix=prefix, source=source)
@@ -3455,15 +3482,13 @@ class DatabaseManager:
     def _run_pending_periodic_backup(self, source: str) -> None:
         finished = False
         try:
-            # Не ставим обслуживание впереди уже выполняющейся записи.
-            if self._central_io_lock.acquire(blocking=False):
-                try:
-                    if self._closed:
-                        finished = True
-                    else:
-                        finished = self._maybe_create_periodic_backup(source)
-                finally:
-                    self._central_io_lock.release()
+            if self._closed:
+                finished = True
+            elif self._central_io_lock.acquire(blocking=False):
+                # This is only an idle probe. The snapshot reacquires the lock
+                # without waiting and releases it before validation.
+                self._central_io_lock.release()
+                finished = self._maybe_create_periodic_backup(source)
         except Exception:
             logger.exception("Periodic backup attempt failed (%s)", source)
         finally:
@@ -3596,7 +3621,7 @@ class DatabaseManager:
     @staticmethod
     def _remove_backup_with_meta(db_path: str):
         os.remove(db_path)
-        meta_path = f"{db_path}.meta.json"
+        meta_path = backup_meta_path(db_path)
         if os.path.exists(meta_path):
             os.remove(meta_path)
 

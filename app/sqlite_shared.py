@@ -12,12 +12,12 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextlib import nullcontext
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Optional
+from typing import Any, Callable, ContextManager, Optional
 
 from rem_card.app.db_wait_diagnostics import observe, mark_stage, mark_retry, current_context, current_operation
 from rem_card.app.startup_diagnostics import measured
@@ -694,11 +694,11 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def _write_backup_meta(meta_path: str, backup_path: str, sha256: str):
+def _write_backup_meta(meta_path: str, backup_path: str, sha256: str, *, size_bytes: int):
     payload = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "backup_path": backup_path,
-        "size_bytes": os.path.getsize(backup_path),
+        "size_bytes": size_bytes,
         "sha256": sha256,
         "quick_check": "ok",
         "integrity_check": "ok",
@@ -718,7 +718,109 @@ def backup_meta_path(backup_path: str) -> str:
 
 
 class SQLiteBackupDeferred(RuntimeError):
-    """A background copy yielded before its snapshot was complete."""
+    """A background backup yielded before committing its snapshot."""
+
+
+@contextmanager
+def _backup_file_lock(lock_path, owner_id, source, lock_wait_sec, logger, check_cancelled):
+    if not lock_path:
+        yield
+        return
+
+    lock = FileWriteLock(lock_path, stale_timeout_sec=10 * 60, logger=logger)
+    lock_owner = owner_id or f"{socket.gethostname()}:{os.getpid()}:sqlite_backup"
+    deadline = time.monotonic() + max(1.0, lock_wait_sec)
+    while True:
+        check_cancelled()
+        if lock.acquire(lock_owner, source):
+            break
+        if time.monotonic() >= deadline:
+            raise sqlite3.OperationalError(f"Could not acquire db lock for backup: {lock_path}")
+        time.sleep(0.25)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def _backup_phase(phase: str, source: str):
+    started = time.perf_counter()
+    result = "error"
+    try:
+        yield
+        result = "ok"
+    except SQLiteBackupDeferred:
+        result = "deferred"
+        raise
+    finally:
+        record_metric(f"backup_{phase}_duration_ms", round((time.perf_counter() - started) * 1000, 3),
+                      source=source, result=result)
+
+
+def _remove_backup_candidate(path: str, logger: logging.Logger):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("Failed to clean up backup staging file %s: %s", path, exc)
+
+
+def _publish_new_validated_backup(candidate, backup_path, meta_path, sha256, check_cancelled, logger):
+    # Recovery scans for .db files. Publish the .db only after its sidecar is ready.
+    if os.path.lexists(backup_path) or os.path.lexists(meta_path):
+        raise FileExistsError(f"Backup destination already exists: {backup_path}")
+    meta_candidate = f"{candidate}.meta"
+    metadata_publishing = False
+    try:
+        _write_backup_meta(meta_candidate, backup_path, sha256, size_bytes=os.path.getsize(candidate))
+        check_cancelled()
+        metadata_publishing = True
+        os.replace(meta_candidate, meta_path)
+        check_cancelled()
+        os.replace(candidate, backup_path)
+    except BaseException:
+        # A failed SMB response can follow a successful rename. Keep the
+        # already-complete pair in that case, and discard metadata otherwise.
+        if metadata_publishing:
+            try:
+                os.stat(backup_path)
+            except FileNotFoundError:
+                _remove_backup_candidate(meta_path, logger)
+            except OSError as exc:
+                logger.warning("Could not check backup publication at %s: %s", backup_path, exc)
+        raise
+    finally:
+        _remove_backup_candidate(meta_candidate, logger)
+
+
+def backup_new_database_snapshot(
+    connection_scope: ContextManager[sqlite3.Connection],
+    backup_path: str,
+    *,
+    invalid_dir: str,
+    logger: logging.Logger,
+    lock_path: str,
+    source: str,
+    check_cancelled: Callable[[], None],
+) -> str:
+    """Capture under the source guards, then publish to a unique destination."""
+
+    @contextmanager
+    def locked_source():
+        with connection_scope as conn, _backup_file_lock(lock_path, None, source, 60.0, logger, check_cancelled):
+            check_cancelled()
+            yield conn
+
+    def progress(_status, _remaining, _total):
+        check_cancelled()
+
+    return _backup_snapshot(
+        locked_source(), backup_path, invalid_dir=invalid_dir, logger=logger, validate=True,
+        source=source, pages=-1, progress=progress, check_cancelled=check_cancelled,
+        new_destination=True,
+    )
 
 
 def backup_connection(
@@ -736,68 +838,69 @@ def backup_connection(
     progress: Optional[Callable[[int, int, int], None]] = None,
 ):
     logger = logger or logging.getLogger(__name__)
+
+    def check_cancelled():
+        pass
+
+    with _backup_file_lock(lock_path, owner_id, source, lock_wait_sec, logger, check_cancelled):
+        return _backup_snapshot(
+            nullcontext(conn), backup_path, invalid_dir=invalid_dir, logger=logger, validate=validate,
+            source=source, pages=pages, progress=progress, check_cancelled=check_cancelled,
+            new_destination=False,
+        )
+
+
+def _backup_snapshot(
+    connection_scope, backup_path, *, invalid_dir, logger, validate, source, pages, progress,
+    check_cancelled, new_destination,
+) -> str:
     started = time.perf_counter()
     backup_result = "error"
-    lock = None
-    if lock_path:
-        lock = FileWriteLock(lock_path, stale_timeout_sec=10 * 60, logger=logger)
-        lock_owner = owner_id or f"{socket.gethostname()}:{os.getpid()}:sqlite_backup"
-        deadline = time.time() + max(1.0, lock_wait_sec)
-        while not lock.acquire(lock_owner, source):
-            if time.time() >= deadline:
-                raise sqlite3.OperationalError(f"Could not acquire db lock for backup: {lock_path}")
-            time.sleep(0.25)
-
+    temp_path = None
     try:
-        backup_dir = os.path.dirname(backup_path)
+        check_cancelled()
+        backup_dir = os.path.dirname(os.path.abspath(backup_path))
         os.makedirs(backup_dir, exist_ok=True)
-        temp_path = os.path.join(
-            backup_dir,
-            f".backup_{random.getrandbits(32):08x}.tmp",
-        )
-        backup_conn = sqlite3.connect(temp_path)
-        try:
-            with backup_conn:
+        candidate_path = os.path.join(backup_dir, f".backup_{uuid.uuid4().hex[:16]}.tmp")
+        # Match the access mode of a file created by SQLite, subject to the umask.
+        fd = os.open(candidate_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        temp_path = candidate_path
+        os.close(fd)
+        with _backup_phase("copy", source), connection_scope as conn:
+            with closing(sqlite3.connect(temp_path)) as backup_conn:
                 conn.backup(backup_conn, pages=pages, progress=progress)
-        except Exception:
-            try:
-                backup_conn.close()
-            except Exception:
-                pass
-            try:
-                os.remove(temp_path)
-            except Exception:
-                pass
-            raise
-        finally:
-            try:
-                backup_conn.close()
-            except Exception:
-                pass
 
+        check_cancelled()
         sha256 = ""
         if validate:
-            ok, reason = validate_sqlite_file(temp_path)
-            if not ok:
-                invalid_path = _move_invalid_backup(temp_path, invalid_dir, reason)
-                logger.warning(
-                    "SQLite backup validation failed for %s: %s%s",
-                    backup_path,
-                    reason,
-                    f" | moved to {invalid_path}" if invalid_path else "",
-                )
-                _write_backup_audit(
-                    "backup_invalid",
-                    backup_path,
-                    {"reason": reason, "invalid_path": invalid_path},
-                )
-                raise sqlite3.DatabaseError(f"backup validation failed: {reason}")
-            sha256 = _sha256_file(temp_path)
+            with _backup_phase("validation", source):
+                ok, reason = validate_sqlite_file(temp_path)
+                if not ok:
+                    invalid_path = _move_invalid_backup(temp_path, invalid_dir, reason)
+                    logger.warning(
+                        "SQLite backup validation failed for %s: %s%s",
+                        backup_path,
+                        reason,
+                        f" | moved to {invalid_path}" if invalid_path else "",
+                    )
+                    _write_backup_audit(
+                        "backup_invalid",
+                        backup_path,
+                        {"reason": reason, "invalid_path": invalid_path},
+                    )
+                    raise sqlite3.DatabaseError(f"backup validation failed: {reason}")
+                check_cancelled()
+                sha256 = _sha256_file(temp_path)
 
-        os.replace(temp_path, backup_path)
+        check_cancelled()
         meta_path = backup_meta_path(backup_path)
-        if validate:
-            _write_backup_meta(meta_path, backup_path, sha256)
+        with _backup_phase("publication", source):
+            if new_destination:
+                _publish_new_validated_backup(temp_path, backup_path, meta_path, sha256, check_cancelled, logger)
+            else:
+                os.replace(temp_path, backup_path)
+                if validate:
+                    _write_backup_meta(meta_path, backup_path, sha256, size_bytes=os.path.getsize(backup_path))
         _write_backup_audit(
             "backup_validated",
             backup_path,
@@ -814,6 +917,8 @@ def backup_connection(
         backup_result = "deferred"
         raise
     finally:
+        if temp_path:
+            _remove_backup_candidate(temp_path, logger)
         record_metric(
             "backup_duration_ms",
             round((time.perf_counter() - started) * 1000.0, 3),
@@ -823,8 +928,6 @@ def backup_connection(
             force_flush=True,
         )
         record_metric("backup_result", backup_result, source=source, backup_path=backup_path, force_flush=True)
-        if lock:
-            lock.release()
 
 
 def restore_database(db_path: str, backup_path: str):

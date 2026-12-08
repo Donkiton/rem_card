@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from unittest.mock import Mock
 
 import pytest
 
-from rem_card.data.dao import db_manager as dbm
+from rem_card.app import sqlite_shared
 from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
+from rem_card.data.dao import db_manager as dbm
 
 
 class ManualTimer:
@@ -190,6 +192,120 @@ def test_backup_failure_retries_without_affecting_saved_data(manager, failure):
     manager._periodic_backup_timer.fire()
     assert manager._periodic_backup_timer is None
     assert manager._create_named_backup.call_count == 2
+
+
+def test_runtime_backup_reports_copy_validation_and_publication(manager, monkeypatch):
+    metrics = Mock()
+    monkeypatch.setattr(sqlite_shared, "record_metric", metrics)
+    assert manager._create_named_backup("periodic", "test")
+    phases = [call for call in metrics.call_args_list if call.args[0] in {
+        "backup_copy_duration_ms", "backup_validation_duration_ms", "backup_publication_duration_ms",
+    }]
+    assert [call.args[0] for call in phases] == [
+        "backup_copy_duration_ms", "backup_validation_duration_ms", "backup_publication_duration_ms",
+    ]
+    assert all(call.kwargs == {"source": "periodic_backup", "result": "ok"} for call in phases)
+
+
+@pytest.mark.parametrize("failure", [
+    "copy", "cancel_copy", "validation", "checksum", "metadata", "metadata_rename", "publish",
+])
+def test_failed_backup_preserves_previous_restorable_copy(manager, tmp_path, monkeypatch, failure):
+    manager._remcard_conn.execute("INSERT INTO entries VALUES ('previous')")
+    previous_backup = manager._create_named_backup("periodic", "test")
+    assert previous_backup
+    backup_dir = tmp_path / "backups"
+    previous_files = {file.name: file.read_bytes() for file in backup_dir.iterdir()}
+    manager._remcard_conn.execute("INSERT INTO entries VALUES ('new')")
+    manager._rotate_backups.reset_mock()
+    metadata_before_commit = []
+
+    if failure in {"copy", "cancel_copy"}:
+        original_scope = manager._named_backup_connection
+
+        class InterruptedCopy:
+            def __init__(self, source):
+                self.source = source
+
+            def backup(self, target, *, pages, progress):
+                self.source.backup(target, pages=pages, progress=progress)
+                if failure == "cancel_copy":
+                    raise sqlite_shared.SQLiteBackupDeferred("test cancel")
+                raise sqlite3.OperationalError("test copy failure")
+
+        @contextmanager
+        def interrupted_scope(*args, **kwargs):
+            with original_scope(*args, **kwargs) as conn:
+                yield InterruptedCopy(conn)
+
+        monkeypatch.setattr(manager, "_named_backup_connection", interrupted_scope)
+    elif failure == "validation":
+        validate = sqlite_shared.validate_sqlite_file
+        monkeypatch.setattr(sqlite_shared, "validate_sqlite_file", lambda path: (
+            (False, "test invalid snapshot") if path.endswith(".tmp") else validate(path)
+        ))
+    elif failure == "checksum":
+        monkeypatch.setattr(sqlite_shared, "_sha256_file", Mock(side_effect=OSError("test read failure")))
+    elif failure == "metadata":
+        monkeypatch.setattr(sqlite_shared, "_write_backup_meta", Mock(side_effect=OSError("test metadata failure")))
+    else:
+        original_replace = sqlite_shared.os.replace
+
+        def fail_publication(src, dst):
+            if dst.endswith(".meta.json") and failure == "metadata_rename":
+                original_replace(src, dst)
+                raise OSError("test lost metadata rename acknowledgement")
+            if dst.startswith(str(backup_dir)) and dst.endswith(".db") and failure == "publish":
+                meta_path = sqlite_shared.backup_meta_path(dst)
+                with open(meta_path, encoding="utf-8") as metadata:
+                    metadata_before_commit.append(json.load(metadata)["backup_path"] == dst)
+                raise OSError("test database rename failure")
+            original_replace(src, dst)
+
+        monkeypatch.setattr(sqlite_shared.os, "replace", fail_publication)
+
+    last_backup_ts = manager._last_backup_ts
+    assert manager._create_named_backup("periodic", "test") is None
+    assert manager._last_backup_ts == last_backup_ts
+    manager._rotate_backups.assert_not_called()
+    lock = sqlite_shared.FileWriteLock(manager.medical_db_lock_path)
+    assert lock.acquire("write-after-failure", "test")
+    assert lock.release()
+    assert {file.name: file.read_bytes() for file in backup_dir.iterdir()} == previous_files
+    if failure == "validation":
+        assert len(list((tmp_path / "invalid").glob("invalid_*.tmp"))) == 1
+    if failure == "publish":
+        assert metadata_before_commit == [True]
+
+    restored = tmp_path / "restored.db"
+    sqlite_shared.restore_database(str(restored), previous_backup)
+    with closing(sqlite3.connect(restored)) as connection:
+        assert connection.execute("SELECT value FROM entries").fetchall() == [("previous",)]
+
+
+def test_close_during_validation_cancels_publication(manager, tmp_path, monkeypatch):
+    validation_started = threading.Event()
+    release_validation = threading.Event()
+    validate = sqlite_shared.validate_sqlite_file
+
+    def wait_in_validation(path):
+        validation_started.set()
+        assert release_validation.wait(5)
+        return validate(path)
+
+    monkeypatch.setattr(sqlite_shared, "validate_sqlite_file", wait_in_validation)
+    manager._request_periodic_backup()
+    worker = threading.Thread(target=manager._periodic_backup_timer.fire)
+    worker.start()
+    try:
+        assert validation_started.wait(5)
+        assert manager.close(timeout_sec=0.5)
+    finally:
+        release_validation.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert list((tmp_path / "backups").iterdir()) == []
+    assert manager._periodic_backup_timer is None
 
 
 def test_close_cancels_pending_backup_and_late_callback(manager):
