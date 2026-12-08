@@ -1,9 +1,10 @@
 from __future__ import annotations
 from rem_card.ui.styles.theme_runtime import set_widget_style
 
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QFrame,
@@ -19,12 +20,21 @@ from rem_card.services.clinical_write import clinical_write
 from rem_card.ui.procedures.procedure_editor_dialog import ProcedureEditorDialog
 from rem_card.ui.procedures.procedure_pdf_worker import ProcedurePdfWorker
 from rem_card.ui.procedures.procedures_list_widget import ProceduresListWidget
+from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.clinical_write_dialog import (
     refresh_clinical_write_context, show_clinical_write_failure, submit_clinical_write,
 )
 from rem_card.ui.shared.pdf_opener import open_pdf_file
 from rem_card.ui.styles.component_styles import build_procedure_create_button_style
+
+
+@dataclass(frozen=True)
+class _ProceduresRefreshRequest:
+    service: object
+    admission_id: int
+    generation: int
+    context_key: tuple[int, int]
 
 
 class ProceduresPanel(QWidget):
@@ -34,6 +44,12 @@ class ProceduresPanel(QWidget):
         self.admission_id = None
         self._pdf_worker = None
         self._write_pending = False
+        self._refresh_worker = None
+        self._refresh_request = None
+        self._pending_refresh = None
+        self._refresh_generation = 0
+        self._display_context_key = None
+        self._is_closing = False
         self._build_ui()
 
     def _build_ui(self):
@@ -138,20 +154,139 @@ class ProceduresPanel(QWidget):
             self.admission_id = admission_id
         self.refresh()
 
-    def refresh(self):
+    def refresh(self, *, invalidate=False):
+        """Refresh procedures without blocking the Qt event loop.
+
+        ``list_procedures`` also refreshes automatic transfusion statuses and
+        can therefore perform a write.  Keep the complete facade call in the
+        worker instead of moving only the final SELECT off the GUI thread.
+        A single successor request is retained while a call is in flight;
+        this keeps refreshes after edits while coalescing rapid notifications.
+        """
+        if self._is_closing:
+            return
         self._resolve_runtime_context()
-        if not self.remcard_service or not self.admission_id:
+        context = self._normalized_context()
+        if context is None:
+            self._refresh_generation += 1
+            self._pending_refresh = None
+            self._display_context_key = None
             self.list_widget.set_procedures([])
+            self.list_widget.setEnabled(False)
             self._set_status("")
             return
 
+        service, admission_id = context
+        context_key = (id(service), admission_id)
+        active = self._refresh_request
+        if (not invalidate and active is not None and active.context_key == context_key
+                and active.generation == self._refresh_generation):
+            # Keep one follow-up to pick up concurrent edits. The current read
+            # can still render the same card while notifications keep arriving.
+            if self._pending_refresh is None:
+                self._pending_refresh = active
+            self.list_widget.setEnabled(False)
+            self._set_status("Загрузка процедур...")
+            return
+        self._refresh_generation += 1
+        request = _ProceduresRefreshRequest(service, admission_id, self._refresh_generation, context_key)
+        if self._display_context_key != context_key:
+            # Never leave actions for the previous patient enabled while a
+            # switch is waiting for its own list to arrive.
+            self._display_context_key = None
+            self.list_widget.set_procedures([])
+        self.list_widget.setEnabled(False)
+        self._pending_refresh = request
+        self._set_status("Загрузка процедур...")
+        self._start_refresh_worker()
+
+    def _normalized_context(self):
+        service = self.remcard_service
+        if not service or not self.admission_id:
+            return None
         try:
-            procedures = self.remcard_service.list_procedures(int(self.admission_id))
-            self.list_widget.set_procedures(procedures)
-            self._set_status("")
+            admission_id = int(self.admission_id)
+        except (TypeError, ValueError):
+            return None
+        if not admission_id:
+            return None
+        return service, admission_id
+
+    def _start_refresh_worker(self):
+        if self._is_closing or self._refresh_worker is not None:
+            return
+        request = self._pending_refresh
+        if request is None:
+            return
+        self._pending_refresh = None
+        self._refresh_request = request
+        worker = AsyncCallThread(request.service.list_procedures, request.admission_id)
+        self._refresh_worker = worker
+        worker.succeeded.connect(self._on_refresh_loaded)
+        worker.failed.connect(self._on_refresh_failed)
+        worker.finished.connect(self._on_refresh_finished)
+        self.destroyed.connect(worker.quit)
+        try:
+            worker.start()
         except Exception as exc:
+            # AsyncCallThread normally reports failures through ``failed``;
+            # retain a safe path for a thread-start failure as well.
+            self._on_refresh_failed(exc)
+            self._on_refresh_finished()
+
+    def _request_is_current(self, request) -> bool:
+        if self._is_closing or request is None:
+            return False
+        self._resolve_runtime_context()
+        current = self._normalized_context()
+        return bool(
+            current is not None
+            and request.generation == self._refresh_generation
+            and request.context_key == (id(current[0]), current[1])
+            and request.service is current[0]
+        )
+
+    def _queue_context_refresh_if_needed(self, request):
+        if self._is_closing or request is None or request.generation != self._refresh_generation:
+            return
+        # A parent can switch the admission without calling this panel's
+        # setter.  Reconcile that change once the old read finishes.
+        current = self._normalized_context()
+        if current is None:
+            self.refresh()
+            return
+        if request.service is not current[0] or request.admission_id != current[1]:
+            self.refresh()
+
+    @Slot(object)
+    def _on_refresh_loaded(self, procedures):
+        request = self._refresh_request
+        if not self._request_is_current(request):
+            self._queue_context_refresh_if_needed(request)
+            return
+        self.list_widget.set_procedures(procedures)
+        self._display_context_key = request.context_key
+        settled = self._pending_refresh is None
+        self.list_widget.setEnabled(settled)
+        if settled:
+            self._set_status("")
+
+    @Slot(object)
+    def _on_refresh_failed(self, exc):
+        request = self._refresh_request
+        if not self._request_is_current(request):
+            self._queue_context_refresh_if_needed(request)
+            return
+        if self._pending_refresh is None:
+            self.list_widget.setEnabled(False)
             self._set_status("Ошибка загрузки процедур.")
             CustomMessageBox.warning(self, "Процедуры", str(exc))
+
+    @Slot()
+    def _on_refresh_finished(self):
+        self._refresh_worker = None
+        self._refresh_request = None
+        self._start_refresh_worker()
 
     def _resolve_runtime_context(self):
         widget = self.parentWidget()
@@ -178,7 +313,7 @@ class ProceduresPanel(QWidget):
         self._open_editor(procedure_id=None, procedure_type=ProcedureType.TRANSFUSION.value)
 
     def _open_procedure(self, procedure_id: int):
-        if not self._ensure_context():
+        if not self._is_current_action(procedure_id):
             return
         self._open_editor(procedure_id=procedure_id, procedure_type=ProcedureType.CVC.value)
 
@@ -195,9 +330,11 @@ class ProceduresPanel(QWidget):
         except Exception as exc:
             CustomMessageBox.warning(self, "Процедуры", str(exc))
         finally:
-            self.refresh()
+            self.refresh(invalidate=True)
 
     def _print_protocol_from_list(self, procedure_id: int):
+        if not self._is_current_action(procedure_id):
+            return
         try:
             bundle = self.remcard_service.get_procedure_bundle(int(procedure_id))
             procedure_type = bundle.procedure.procedure_type if bundle else ProcedureType.CVC.value
@@ -244,7 +381,7 @@ class ProceduresPanel(QWidget):
         self._pdf_worker = None
 
     def _cancel_procedure(self, procedure_id: int):
-        if self._write_pending or not self._ensure_context():
+        if self._write_pending or not self._is_current_action(procedure_id):
             return
         service, admission_id = self.remcard_service, self.admission_id
         procedure_id = int(procedure_id)
@@ -294,7 +431,7 @@ class ProceduresPanel(QWidget):
     def _finish_cancel_success(self):
         self._write_pending = False
         self._set_status("Процедура отменена.")
-        self.refresh()
+        self.refresh(invalidate=True)
 
     def _finish_cancel_error(self, exc: Exception):
         self._write_pending = False
@@ -304,7 +441,31 @@ class ProceduresPanel(QWidget):
 
     def _ensure_context(self) -> bool:
         self._resolve_runtime_context()
-        if self.remcard_service and self.admission_id:
+        if self._normalized_context() is not None:
             return True
         CustomMessageBox.warning(self, "Процедуры", "Сначала выберите пациента.")
         return False
+
+    def _is_current_action(self, procedure_id: int) -> bool:
+        if not self._ensure_context():
+            return False
+        context = self._normalized_context()
+        if (
+            self._is_closing
+            or context is None
+            or self._display_context_key != (id(context[0]), context[1])
+            or not self.list_widget.isEnabled()
+        ):
+            return False
+        try:
+            return self.list_widget.displayed_revision(int(procedure_id)) is not None
+        except (TypeError, ValueError):
+            return False
+
+    def closeEvent(self, event):
+        self._is_closing = True
+        self._pending_refresh = None
+        worker = self._refresh_worker
+        if worker is not None and worker.isRunning():
+            worker.quit()
+        super().closeEvent(event)

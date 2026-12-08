@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import pytest
 from PIL import Image
+from rem_card.app import workspace_backgrounds
 from rem_card.app.workspace_backgrounds import BackgroundRepository, read_catalog, validate_image, builtin_paths
 
 @pytest.fixture
@@ -19,7 +20,8 @@ def repository(tmp_path):
     return BackgroundRepository(tmp_path/'shared',tmp_path/'cache')
 
 def publish(repository,pair,**kwargs):
-    return repository.update('publish',light=pair[0],dark=pair[1],name='Тестовый фон',**kwargs)
+    kwargs.setdefault('name', 'Тестовый фон')
+    return repository.update('publish',light=pair[0],dark=pair[1],**kwargs)
 
 def test_pair_publishes_without_sqlite_and_downloads_once(repository,pair,monkeypatch):
     catalog,status=publish(repository,pair)
@@ -38,7 +40,7 @@ def test_missing_server_preserves_local_pair_new_pc_falls_back(repository,pair,t
     entry=catalog['entries'][0]
     for mode in ('light','dark'):
         (repository.shared/entry['id']/entry[mode]['file']).unlink()
-    _,status=repository.sync()
+    _,status=repository.sync(inspect_remote=True)
     assert status[entry['id']]=='Только локально'
     assert repository.active()[0]['id']==entry['id']
     fresh=BackgroundRepository(repository.shared.parents[2],tmp_path/'new-cache')
@@ -97,3 +99,86 @@ def test_swapped_themes_are_rejected_before_publication(repository,pair):
     with pytest.raises(ValueError,match='перепутаны'):
         publish(repository,list(reversed(pair)))
     assert not (repository.shared/'catalog.json').exists()
+
+
+@pytest.fixture
+def sync_metrics(monkeypatch):
+    measurements = []
+    monkeypatch.setattr(workspace_backgrounds, 'record_metric', lambda _name, _value, **data: measurements.append(data))
+    return measurements
+
+
+def test_restart_checks_catalog_without_remote_asset_probes(repository, pair, sync_metrics, monkeypatch):
+    publish(repository, pair)
+    receiver = BackgroundRepository(repository.shared.parents[2], repository.local.parents[1])
+    assert receiver.local == repository.local
+    original = Path.open
+    shared_reads = []
+    cached_image_reads = []
+
+    def checked_open(path, *args, **kwargs):
+        if path.is_relative_to(repository.shared):
+            shared_reads.append(path.name)
+        if path.is_relative_to(repository.local) and path.suffix in {'.png', '.jpg'}:
+            cached_image_reads.append(path.name)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', checked_open)
+    receiver.sync()
+    assert shared_reads == ['catalog.json']
+    assert not cached_image_reads
+    assert sync_metrics[-1] == {'remote_asset_checks': 0, 'remote_asset_bytes': 0, 'catalog_writes': 0}
+
+
+def test_changed_catalog_reads_only_new_pair(repository, pair, sync_metrics):
+    publish(repository, pair)
+    receiver = BackgroundRepository(repository.shared.parents[2], repository.local / 'receiver')
+    receiver.sync()
+    second_catalog, _ = publish(repository, pair, name='Второй фон')
+    receiver.sync()
+    assert receiver.local_catalog() == second_catalog
+    metrics = sync_metrics[-1]
+    assert metrics['remote_asset_checks'] == 2
+    assert metrics['remote_asset_bytes'] > 0
+    assert metrics['catalog_writes'] == 1
+
+
+def test_invalid_or_missing_cached_asset_is_repopulated_atomically(repository, pair, sync_metrics):
+    catalog, _ = publish(repository, pair)
+    entry = catalog['entries'][0]
+    light = repository.local / entry['id'] / entry['light']['file']
+    dark = repository.local / entry['id'] / entry['dark']['file']
+    light.write_bytes(b'x' * light.stat().st_size)
+    dark.unlink()
+    repository.sync()
+    assert light.read_bytes() == (repository.shared / entry['id'] / entry['light']['file']).read_bytes()
+    assert dark.read_bytes() == (repository.shared / entry['id'] / entry['dark']['file']).read_bytes()
+    assert sync_metrics[-1]['remote_asset_checks'] == 2
+    assert sync_metrics[-1]['catalog_writes'] == 0
+
+
+def test_offline_sync_keeps_local_catalog(repository, pair, sync_metrics, monkeypatch):
+    publish(repository, pair)
+    before = repository.local_catalog()
+    original = Path.open
+
+    def offline(path, *args, **kwargs):
+        if path.is_relative_to(repository.shared):
+            raise OSError('offline')
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', offline)
+    catalog, statuses = repository.sync()
+    assert catalog == before
+    assert all(value.startswith('Только локально') for value in statuses.values())
+    assert sync_metrics[-1]['remote_asset_checks'] == 0
+
+
+def test_local_date_switches_active_entry_without_remote_sync(repository,pair):
+    publish(repository, pair, name='Постоянный')
+    catalog, _ = publish(repository, pair, name='Праздничный', start='2026-12-30', end='2027-01-02')
+    entry = catalog['entries'][-1]
+    selected, _paths = repository.active(today=date(2026, 12, 31))
+    assert selected['id'] == entry['id']
+    selected, _paths = repository.active(today=date(2027, 1, 3))
+    assert selected['id'] == catalog['default']

@@ -9,9 +9,10 @@ from rem_card.app.runtime_paths import resolve_baza_dir
 class WorkspaceBackgroundManager(QObject):
     changed = Signal()
     completed = Signal(object)
-    def __init__(self, parent):
+    def __init__(self, parent, baza_dir):
         super().__init__(parent)
-        self.repository = BackgroundRepository(resolve_baza_dir())
+        self.baza_dir = baza_dir
+        self.repository = BackgroundRepository(baza_dir)
         self.catalog = self.repository.local_catalog()
         self.statuses = {}
         self.busy = False
@@ -19,13 +20,20 @@ class WorkspaceBackgroundManager(QObject):
         self.completed.connect(self._complete)
         self.timer = QTimer(self)
         self.timer.setInterval(60000)
-        self.timer.timeout.connect(self.refresh)
+        self.timer.timeout.connect(self._local_date_tick)
         self.timer.start()
-        QTimer.singleShot(1500, self.refresh)
+        QTimer.singleShot(0, self, self._sync_on_startup)
+
+    def _sync_on_startup(self):
+        if self.timer.isActive():
+            self.run(self.repository.sync)
+
+    def _local_date_tick(self):
+        self.changed.emit()
 
     def refresh(self):
-        self.changed.emit()  # re-evaluate the local date, also while offline
-        self.run(self.repository.sync)
+        self.changed.emit()
+        self.run(lambda: self.repository.sync(inspect_remote=True))
 
     def run(self, operation):
         if self.busy:
@@ -52,10 +60,13 @@ class WorkspaceBackgroundManager(QObject):
         self.changed.emit()
 
 
-def background_manager():
+def background_manager(baza_dir=None):
     app = QApplication.instance()
     manager = getattr(app, '_workspace_background_manager', None)
-    if manager is None:
-        manager = WorkspaceBackgroundManager(app)
+    if manager is None or (baza_dir is not None and manager.baza_dir != baza_dir):
+        if manager is not None:
+            manager.timer.stop()
+            manager.deleteLater()
+        manager = WorkspaceBackgroundManager(app, baza_dir or resolve_baza_dir())
         app._workspace_background_manager = manager
     return manager

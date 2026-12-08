@@ -4,6 +4,7 @@ import threading
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 from rem_card.data.dto.remcard_dto import OrderDTO, OrderStatus
+from rem_card.services.balance_errors import IncompleteBalanceError
 from rem_card.services.prescription_engine import engine
 
 class BalanceCalculator:
@@ -182,15 +183,11 @@ class BalanceCalculator:
         
         return infusion_vol, preparat_vol, category
 
-    @classmethod
-    def _maybe_reload_engine(cls):
-        """Compatibility hook kept intentionally free of settings IO.
-
-        ``calculate`` is called by Qt timers and signals.  Its catalog refresh
-        is prepared by the view in ``AsyncCallThread`` and atomically applied
-        before the next calculation.
-        """
-        return False
+    @staticmethod
+    def _require_catalog():
+        """Avoid a partial balance while the active settings cache has no catalog."""
+        if engine.managed_catalog_revision() is not None and not engine.ensure_catalog_ready(sync_legacy=False):
+            raise IncompleteBalanceError("Справочник лекарств ещё загружается. Баланс будет доступен после загрузки.")
 
     @classmethod
     def engine_reload_due(cls) -> bool:
@@ -253,7 +250,8 @@ class BalanceCalculator:
 
         daily_limit = cls._resolve_terminal_limit(end_of_card, transfer_time, outcome_time)
 
-        cls._maybe_reload_engine()
+        if orders or committed_orders:
+            cls._require_catalog()
 
         # ``orders`` is the effective plan shown by the doctor, including a local
         # draft.  When ``committed_orders`` is supplied, it is an immutable DB
@@ -383,7 +381,8 @@ class BalanceCalculator:
         if period_end <= start_time:
             return hourly
 
-        cls._maybe_reload_engine()
+        if orders:
+            cls._require_catalog()
 
         for order in orders or []:
             status_val = getattr(getattr(order, "status", None), "value", getattr(order, "status", None))

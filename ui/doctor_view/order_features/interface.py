@@ -641,7 +641,11 @@ class OrdersInterfaceMixin:
             t_key = dlg.selected_template_key
             if not t_key: return
             
-            from rem_card.services.prescription_engine import engine
+            from rem_card.services.prescription_engine import PrescriptionCatalogUnavailable, engine
+            revision = getattr(dlg, "catalog_revision", None)
+            if revision is not None and revision != engine.managed_catalog_revision():
+                self._show_warning("Справочник изменился. Откройте шаблоны повторно.")
+                return
             template = engine.templates.get(t_key)
             if not template: return
             template_type = str(template.get("template_type", "simple")).strip().lower()
@@ -654,12 +658,16 @@ class OrdersInterfaceMixin:
             now = datetime.now()
             start, end = self.service.get_day_period(self.shift_date)
             base_time = now if start <= now < end else start
-            orders_to_add = build_orders_from_template(
-                template=template,
-                engine=engine,
-                admission_id=self.admission_id,
-                base_time=base_time,
-            )
+            try:
+                orders_to_add = build_orders_from_template(
+                    template=template,
+                    engine=engine,
+                    admission_id=self.admission_id,
+                    base_time=base_time,
+                )
+            except PrescriptionCatalogUnavailable:
+                self._show_warning("Справочник временно недоступен. Повторите загрузку шаблона.")
+                return
             if not orders_to_add:
                 self._show_warning("В выбранном шаблоне нет назначений для добавления.")
                 return
@@ -670,6 +678,9 @@ class OrdersInterfaceMixin:
                 if reply != CustomMessageBox.Yes: return
                 replace_existing = True
 
+            if revision is not None and revision != engine.managed_catalog_revision():
+                self._show_warning("Справочник изменился. Откройте шаблоны повторно.")
+                return
             if not self._insert_local_orders_batch(orders_to_add, replace_existing=replace_existing):
                 return
             if legacy_complex_mode:

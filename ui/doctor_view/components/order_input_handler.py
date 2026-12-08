@@ -1,15 +1,20 @@
 import re
 from datetime import datetime
 from rem_card.data.dto.remcard_dto import OrderDTO, OrderType, ScheduleEngine
-from rem_card.services.prescription_engine import engine
+from rem_card.services.prescription_engine import engine, PrescriptionCatalogUnavailable
 
 class OrderInputHandler:
     """Логика парсинга текстового ввода назначений в объекты OrderDTO."""
     
     @staticmethod
     def parse_input_to_dto(text: str, admission_id: int) -> OrderDTO:
-        engine.reload_if_changed(force_check=True)
+        # Manual entries do not need a catalog.  Every catalog-backed path must
+        # stop while the managed startup cache is pending, otherwise an empty
+        # in-memory dictionary would turn valid input into a wrong draft.
         explicit_key_match = re.search(r'\[KEY:(.*?)\]', text)
+        if not OrderInputHandler._is_manual_input(text) or explicit_key_match:
+            if not engine.ensure_catalog_ready(force_check=True):
+                raise PrescriptionCatalogUnavailable("Справочники назначений ещё загружаются")
         multicomp = OrderInputHandler._parse_multicomp(text, admission_id, explicit_key_match)
         if multicomp is not None:
             return multicomp
