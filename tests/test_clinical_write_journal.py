@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -311,6 +312,87 @@ def _isolated_shared_db(tmp_path, monkeypatch, *, role):
     finally:
         assert data.shutdown(timeout=5, application_exit=True)
         assert db.close(timeout_sec=5)
+
+
+def test_periodic_backup_validation_does_not_delay_queued_hourly_balance(tmp_path, monkeypatch):
+    from rem_card.app import sqlite_shared
+    from rem_card.app.daily_backup_scheduler import DAILY_BACKUP_ENV
+    from rem_card.data.dao import db_manager as db_module
+    from rem_card.data.dao.fluids_dao import FluidsDAO
+    from rem_card.services.fluid_service import FluidService
+    from rem_card.services.shift_service import ShiftService
+
+    monkeypatch.setenv(DAILY_BACKUP_ENV, "0")
+    monkeypatch.setenv("REMCARD_BACKGROUND_INTEGRITY_ENABLED", "0")
+    monkeypatch.setenv("REMCARD_STARTUP_QUICKCHECK_BACKGROUND_ENABLED", "0")
+    monkeypatch.setattr(db_module, "RUNTIME_AUTO_BACKUPS_ENABLED", False)
+    shift = datetime(2026, 11, 6, 8)
+    with _isolated_shared_db(tmp_path, monkeypatch, role="nurse") as (db, data):
+        with db.remcard_transaction(source="synthetic_balance_fixture") as cursor:
+            cursor.execute("INSERT INTO patients (id, full_name) VALUES (1, 'Synthetic')")
+            cursor.execute("INSERT INTO admissions (id, patient_id, bed_number, history_number, admission_datetime) "
+                           "VALUES (1, 1, 1, 'Synthetic', ?)", (shift.isoformat(),))
+            cursor.execute("INSERT INTO fluids (id, admission_id, datetime, urine, revision) "
+                           "VALUES (1, 1, ?, 20, 0)", (shift.replace(hour=9).isoformat(),))
+
+        fluid = FluidService(FluidsDAO(db), SimpleNamespace(shift_service=ShiftService()), data)
+        facade = SimpleNamespace(fluid_service=fluid)
+        data.configure_clinical_writes(facade, "nurse", journal_path=tmp_path / "local" / "pending.db")
+        command = clinical_write(
+            fluid, "upsert_hourly_output", 1, shift, 9, "urine", 120,
+            is_sum=True, expected_revision=0, expected_fluid_id=1, target="fluid",
+        )
+        checking, release, completed = threading.Event(), threading.Event(), threading.Event()
+        results = []
+        validate = sqlite_shared.validate_sqlite_file
+
+        def pause_validation(path):
+            if threading.current_thread() is db._periodic_backup_timer:
+                checking.set()
+                assert release.wait(15), "test did not release backup validation"
+            return validate(path)
+
+        def finish(state, result):
+            results.append((state, result))
+            completed.set()
+
+        monkeypatch.setattr(sqlite_shared, "validate_sqlite_file", pause_validation)
+        monkeypatch.setattr(db_module, "RUNTIME_AUTO_BACKUPS_ENABLED", True)
+        monkeypatch.setattr(db_module, "PERIODIC_BACKUP_RETRY_SEC", 0.01)
+        monkeypatch.setattr(db_module, "should_defer_background_io", lambda **kwargs: (False, "", None))
+        db._last_backup_ts = 0.0
+        db._last_write_activity_ts = 0.0
+        backup_dir = Path(db.medical_backups_valid_dir)
+        db._request_periodic_backup(source="synthetic_balance_fixture")
+        try:
+            assert checking.wait(5), "scheduled backup never reached validation"
+            assert data.enqueue_write("balance_output:1", command, on_settled=finish)
+            assert data._wait_for_write_submissions(5)
+            assert command.is_journaled
+            assert completed.wait(5), "central confirmation is waiting for backup validation"
+            (state, result), = results
+            assert state == "committed", result
+            assert result["new_value"] == 140.0
+            assert not Path(db.medical_db_lock_path).exists()
+            assert not list(backup_dir.glob("periodic_*.db"))
+            with closing(sqlite3.connect(db.db_path)) as central:
+                assert central.execute("SELECT urine, revision FROM fluids").fetchall() == [(140.0, 1)]
+                assert central.execute("SELECT operation_id FROM runtime_write_receipts").fetchall() == [
+                    (command.operation_id,),
+                ]
+        finally:
+            worker = db._periodic_backup_timer
+            release.set()
+            if worker is not None:
+                worker.join(timeout=5)
+            monkeypatch.setattr(db_module, "RUNTIME_AUTO_BACKUPS_ENABLED", False)
+
+        assert db._periodic_backup_timer is None
+        assert data._clinical_writes.journal.read() == []
+        snapshot, = backup_dir.glob("periodic_*.db")
+        with closing(sqlite3.connect(snapshot)) as backup:
+            assert backup.execute("SELECT urine, revision FROM fluids").fetchall() == [(20.0, 0)]
+            assert backup.execute("SELECT operation_id FROM runtime_write_receipts").fetchall() == []
 
 
 @pytest.fixture
