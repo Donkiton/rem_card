@@ -33,6 +33,8 @@ Data-folder setup is built into the application. Shared maintenance mode coordin
 
 The chart combines orders and completion records, vital signs and graphs, fluid intake and output, ventilation, procedures, laboratory tests and clinical events. Current, previous-day and planned charts have separate entry points; patient history is available in the archive. Medication, diluent and administration-route catalogs, templates and shift schedules support prescribing.
 
+After selecting Save, the doctor can leave the chart once the local journal has accepted all submitted orders and there are no newer edits. The order sheet becomes editable again when the write finishes. Other workstations see the orders after the shared database confirms the save and the chart refreshes.
+
 In the **Diet** («Диета») tab, the doctor sets the nutrition plan and applies editable templates, while the nurse records actual consumption. Refusal can be recorded as **0 ml**. Nutritional intake contributes to fluid balance; users can undo their own changes in sequence. Record-version checks prevent overwriting another user's changes.
 
 Procedure documents cover central venous catheterization, lumbar puncture and blood transfusion, alongside PDF reports for patient charts and surgical cases.
@@ -55,7 +57,7 @@ Metric definitions and the scope of technical verification are described in the 
 
 ### Operating rooms, settings and diagnostics
 
-Emergency and planned OR workspaces record the surgical team, anesthesia, stages, observations, medications and quick orders. Transfer from the ICU is linked to patient movement and OR admission. A separate, limited local OR mode is available during network problems; its data follows a dedicated transfer procedure when connectivity returns.
+Emergency and planned OR workspaces record the surgical team, anesthesia, stages, observations, medications and quick orders. Transfer from the ICU is linked to patient movement and OR admission. The case is recorded on the local PC even when the network is available. Resume an unfinished case on that PC. Releasing the table queues the closed case for background transfer to the shared archive. If the network is unavailable, the case stays on the PC until delivery can resume.
 
 The settings center combines reference catalogs, OR parameters, nutrition templates, the laboratory test catalog, printing, themes, backgrounds and database maintenance. User support requests can include diagnostic logs. Technical logs have rotation, retention periods and a storage budget; frequent routine metrics become minute summaries, while repeated errors become compact contextual records. The medical change audit is stored separately from technical logs and synchronization notifications.
 

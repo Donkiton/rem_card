@@ -1,7 +1,7 @@
 {
   "generated_at": "2026-09-23T09:52:30Z",
   "generated_from_commit": "c4f7f3e520048e70bce21422d5e67fe2638922e3",
-  "maintenance_note": "2026-09-28: уточнены точки входа, оперблок, карта врача, назначения и импорты DAO. 2026-11-30: исправлены ссылки на символы карты пациента и процесса репликации. Базовый снимок соответствует коммиту генерации.",
+  "maintenance_note": "2026-09-28: уточнены точки входа, оперблок, карта врача, назначения и импорты DAO. 2026-11-30: исправлены ссылки на символы карты пациента и процесса репликации. Базовый снимок соответствует коммиту генерации. 2026-12-12: по коду 5.2.2 (56d5bd8) уточнены клинические команды, повторный вход, чтение на втором ПК, оперблок и ссылки на зависимости.",
   "scope": [
     "run_*.py",
     "app/",
@@ -159,11 +159,13 @@
       "tests": [
         "tests/test_administration_dialog_form_restore.py",
         "tests/test_orders_widget_local_draft.py",
-        "tests/test_orders_close_guard.py"
+        "tests/test_orders_close_guard.py",
+        "tests/test_orders_widget_local_draft.py"
       ],
       "constraints": [
         "Интерфейс обновляется по сообщениям DataService только для затронутых госпитализаций.",
-        "Карта и назначения собираются из функциональных примесей; подтверждённые назначения передают основу баланса через committedOrdersBalanceReady."
+        "Карта и назначения собираются из функциональных примесей; подтверждённые назначения передают основу баланса через committedOrdersBalanceReady.",
+        "После приёма всех сохранений в журнал врач может покинуть карту, если новых правок нет. До завершения записи этот лист защищён от редактирования."
       ],
       "evidence": [
         {
@@ -185,6 +187,10 @@
         {
           "path": "ui/doctor_view/order_features/draft_management.py",
           "symbol": "finalize_card"
+        },
+        {
+          "path": "ui/doctor_view/order_features/draft_management.py",
+          "symbol": "can_leave_journaled_draft"
         }
       ]
     },
@@ -307,7 +313,7 @@
         "tests/test_order_service_cvp_quick_order.py"
       ],
       "constraints": [
-        "При наличии DataService записи проходят через него; прямой вызов DatabaseManager используется как резервный путь.",
+        "В сетевой карте врача и медсестры фасад передаёт клинические команды в DataService.",
         "Инвалидация кэша подписана на классифицированные сообщения об изменениях."
       ],
       "evidence": [
@@ -345,7 +351,7 @@
         "tests/test_rao_operblock_handoff.py"
       ],
       "constraints": [
-        "Изменения выполняются через DatabaseManager.run_write_operation.",
+        "Для активного протокола DatabaseManager.run_write_operation работает с локальной БД этого ПК.",
         "Конфликты ревизий и занятости порождают специализированные доменные ошибки."
       ],
       "evidence": [
@@ -360,6 +366,10 @@
         {
           "path": "services/operblock/stages.py",
           "symbol": "start_anesthesia"
+        },
+        {
+          "path": "services/operblock/case_lifecycle.py",
+          "symbol": "close_operation_case"
         }
       ]
     },
@@ -440,7 +450,7 @@
       "type": "queue",
       "boundary": "application",
       "path": "services/data_service.py",
-      "role": "Сериализует записи из интерфейса, классифицирует изменения БД, отправляет сигналы обновления, обрабатывает потерю сети и выполняет обслуживающие обратные вызовы.",
+      "role": "Координирует приём команд в локальный журнал и выполнение записей в очереди. По change_log уведомляет рабочие места об изменениях, обрабатывает потерю сети.",
       "entrypoints": [
         "services/data_service.py#DataService"
       ],
@@ -451,7 +461,7 @@
       ],
       "constraints": [
         "После потери сети новые записи отклоняются.",
-        "Успешная запись запрашивает немедленное классифицированное обновление."
+        "Порядок подачи сохраняется. Центральное выполнение ждёт успешного приёма команды в журнал."
       ],
       "evidence": [
         {
@@ -465,6 +475,14 @@
         {
           "path": "services/data_service.py",
           "symbol": "changes_detected"
+        },
+        {
+          "path": "services/data_service.py",
+          "symbol": "configure_clinical_writes"
+        },
+        {
+          "path": "services/data_service.py",
+          "symbol": "recover_clinical_writes"
         }
       ]
     },
@@ -510,7 +528,7 @@
       "type": "database",
       "boundary": "persistence",
       "path": "data/dao/db_manager.py",
-      "role": "Управляет соединениями единой медицинской SQLite, инициализацией схемы, политикой транзакций и блокировок, резервными копиями, проверками целостности, журналом изменений, локальным чтением и сетевой записью.",
+      "role": "Управляет соединениями SQLite в выбранной среде, схемой, блокировками, транзакциями, резервными копиями, журналом изменений и выбором источника чтения.",
       "entrypoints": [
         "data/dao/db_manager.py#DatabaseManager"
       ],
@@ -536,6 +554,54 @@
         {
           "path": "data/dao/db_manager.py",
           "symbol": "fetch_all_remcard"
+        },
+        {
+          "path": "data/dao/db_manager.py",
+          "symbol": "snapshot_read_scope"
+        },
+        {
+          "path": "data/dao/db_manager.py",
+          "symbol": "_should_read_from_local"
+        }
+      ]
+    },
+    {
+      "id": "clinical_journal",
+      "label": "Журнал клинических команд",
+      "type": "queue",
+      "boundary": "persistence",
+      "path": "app/clinical_write_journal.py",
+      "role": "ClinicalWriteJournal хранит команды врача и медсестры в clinical-writes/pending.db. ClinicalWriteCoordinator применяет их в общей БД и сверяет квитанции при следующем входе.",
+      "entrypoints": [
+        "app/clinical_write_journal.py#ClinicalWriteJournal",
+        "services/clinical_write.py#ClinicalWriteCoordinator",
+        "services/clinical_write.py#ClinicalWrite"
+      ],
+      "tests": [
+        "tests/test_clinical_write_journal.py",
+        "tests/test_clinical_recovery_queue.py",
+        "tests/test_status_clinical_recovery.py"
+      ],
+      "constraints": [
+        "Локальный приём позволяет восстановить команду. Общую запись подтверждает COMMIT изменения и квитанции в одной транзакции.",
+        "При неизвестном результате сначала сверяется operation_id. При повторе сохраняются исходный ID, время и ожидаемая версия."
+      ],
+      "evidence": [
+        {
+          "path": "app/clinical_write_journal.py",
+          "symbol": "ClinicalWriteJournal"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.prepare"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator._execute"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.recover"
         }
       ]
     },
@@ -545,7 +611,7 @@
       "type": "queue",
       "boundary": "persistence",
       "path": "app/sqlite_shared.py",
-      "role": "Объединяет внутрипроцессную LocalWriteQueue, межпроцессный контроллер записи SQLite, изолированный сетевой процесс и необязательное повторное применение устойчивого SQL-outbox.",
+      "role": "LocalWriteQueue выполняет задачи по порядку. SQLiteWriteController управляет блокировкой и транзакцией. Отдельно реализованы сетевой процесс и опциональная очередь SQL.",
       "entrypoints": [
         "app/sqlite_shared.py#LocalWriteQueue",
         "app/sqlite_shared.py#SQLiteWriteController",
@@ -559,7 +625,7 @@
       ],
       "constraints": [
         "Записи из очереди выполняются одним рабочим потоком.",
-        "В outbox сохраняются только безопасные для повторения SQL-операторы.",
+        "DurableSqlOutbox по умолчанию выключен. Для клинических команд используется ClinicalWriteJournal.",
         "Интерактивные записи операционного блока имеют ограниченное ожидание блокировки."
       ],
       "evidence": [
@@ -587,7 +653,7 @@
       "type": "resilience",
       "boundary": "persistence",
       "path": "app/local_replica_sync.py",
-      "role": "Поддерживает локальную SQLite-реплику только для чтения через отдельный worker и Backup API. Контролирует готовность и свежесть, учитывает блокировку снимка и повторяет синхронизацию после временных ошибок.",
+      "role": "Фоновый процесс создаёт полную копию общей БД через SQLite Backup API или применяет изменения к отдельной локальной копии. Проверенная версия атомарно заменяет прежнюю.",
       "entrypoints": [
         "app/local_replica_sync.py#LocalReplicaSync",
         "app/local_replica_worker.py#_worker_main"
@@ -618,20 +684,60 @@
       ]
     },
     {
+      "id": "operblock_local",
+      "label": "Локальная БД оперблока",
+      "type": "database",
+      "boundary": "persistence",
+      "path": "app/operblock_local_sync.py",
+      "role": "В плановой и экстренной операционных рабочий протокол хранится в operblock_local.db. После освобождения стола фоновый процесс отправляет завершённый случай в общий архив.",
+      "entrypoints": [
+        "app/db_runtime_context.py#build_operblock_offline_runtime_context",
+        "app/operblock_local_sync.py#OperBlockLocalSyncScheduler",
+        "app/operblock_offline_migration.py#run_pending_operblock_offline_migration"
+      ],
+      "tests": [
+        "tests/test_local_operblock_startup.py",
+        "tests/test_operblock_local_sync.py",
+        "tests/test_operblock_offline_migration.py",
+        "tests/test_operblock_local_storage.py"
+      ],
+      "constraints": [
+        "Незавершённый случай открывается на том же ПК. Для приёма пациента из очереди РАО нужна связь с общей базой.",
+        "При потере ответа повторная отправка сверяет UUID и содержимое случая с квитанцией."
+      ],
+      "evidence": [
+        {
+          "path": "app/db_runtime_context.py",
+          "symbol": "build_operblock_offline_runtime_context"
+        },
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "completed_pending_count"
+        },
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "_export_worker"
+        },
+        {
+          "path": "app/operblock_offline_migration.py",
+          "symbol": "verify_local_case_receipt"
+        }
+      ]
+    },
+    {
       "id": "emergency_runtime",
-      "label": "Аварийная и автономная среда",
+      "label": "Аварийная сессия РАО",
       "type": "resilience",
       "boundary": "persistence",
       "path": "app/emergency_store.py",
-      "role": "Создаёт и возобновляет локальные аварийные снимки медицинской БД и настроек, резервные копии, автономное хранилище операционного блока, метаданные, проверку и подготовку объединения.",
+      "role": "Готовит локальную аварийную БД врача и медсестры из проверенной копии. Возобновляет сессию и подготавливает перенос выбранных госпитализаций.",
       "entrypoints": [
         "app/emergency_store.py#EmergencyLocalStore",
         "app/emergency_startup.py#start_or_resume_emergency_session"
       ],
       "tests": [
         "tests/test_emergency_storage_retention.py",
-        "tests/test_single_instance_offline_startup.py",
-        "tests/test_operblock_offline_shadow_startup.py"
+        "tests/test_single_instance_offline_startup.py"
       ],
       "constraints": [
         "Вход требует пригодной локальной копии и проверки её возраста; пустая медицинская база вместо копии не создаётся.",
@@ -645,10 +751,6 @@
         {
           "path": "app/emergency_startup.py",
           "symbol": "start_or_resume_emergency_session"
-        },
-        {
-          "path": "app/operblock_offline_store.py",
-          "symbol": "start_or_resume_operblock_offline_session"
         }
       ]
     },
@@ -708,19 +810,19 @@
       "evidence": [
         {
           "path": "requirements.txt",
-          "symbol": "PySide6==6.11.2"
+          "symbol": "PySide6==6.12.0"
         },
         {
           "path": "requirements.txt",
-          "symbol": "reportlab==5.0.1"
+          "symbol": "reportlab==5.1.2"
         },
         {
           "path": "requirements.txt",
-          "symbol": "pandas==3.0.5"
+          "symbol": "pandas==3.1.2"
         },
         {
           "path": "requirements.txt",
-          "symbol": "pywin32==312"
+          "symbol": "pywin32==312; platform_system == \"Windows\""
         }
       ]
     },
@@ -747,6 +849,14 @@
         {
           "path": "ui/unified_window.py",
           "symbol": "UnifiedWindow"
+        },
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_recover_interrupted_writes"
+        },
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_configure_opblock_sync"
         }
       ]
     },
@@ -795,6 +905,10 @@
         {
           "path": "app/unified_preflight.py",
           "symbol": "prepare_admitted_runtime_context"
+        },
+        {
+          "path": "app/unified_preflight.py",
+          "symbol": "prepare_local_operblock_runtime_context"
         }
       ]
     },
@@ -957,12 +1071,16 @@
       "from": "doctor_ui",
       "to": "clinical_services",
       "type": "calls",
-      "label": "загружает клинические снимки",
+      "label": "загружает снимки и передаёт назначения на сохранение",
       "status": "evidenced",
       "evidence": [
         {
           "path": "ui/doctor_view/doctor_main_widget.py",
           "symbol": "_refresh_w1a"
+        },
+        {
+          "path": "ui/doctor_view/order_features/draft_management.py",
+          "symbol": "finalize_card"
         }
       ]
     },
@@ -1009,12 +1127,20 @@
       "from": "clinical_ui",
       "to": "clinical_services",
       "type": "calls",
-      "label": "сохраняет клинический ввод",
+      "label": "передаёт клиническую команду через фасад",
       "status": "evidenced",
       "evidence": [
         {
           "path": "ui/rem_card_sectors/lab_analysis_dialog.py",
           "symbol": "_save"
+        },
+        {
+          "path": "ui/shared/clinical_write_dialog.py",
+          "symbol": "submit_clinical_write"
+        },
+        {
+          "path": "ui/rem_card_sectors/sector_anal.py",
+          "symbol": "_submit_clinical_write"
         }
       ]
     },
@@ -1162,27 +1288,35 @@
     },
     {
       "from": "operblock_domain",
-      "to": "medical_db",
+      "to": "operblock_local",
       "type": "reads",
-      "label": "загружает столы и временные шкалы",
+      "label": "загружает столы и временные шкалы в локальной БД",
       "status": "evidenced",
       "evidence": [
         {
           "path": "services/operblock/board.py",
           "symbol": "build_operblock_board_snapshot"
+        },
+        {
+          "path": "app/db_runtime_context.py",
+          "symbol": "build_operblock_offline_runtime_context"
         }
       ]
     },
     {
       "from": "operblock_domain",
-      "to": "medical_db",
+      "to": "operblock_local",
       "type": "writes",
-      "label": "фиксирует транзакцию протокола",
+      "label": "фиксирует транзакцию протокола в локальной БД",
       "status": "evidenced",
       "evidence": [
         {
           "path": "services/operblock/case_lifecycle.py",
           "symbol": "create_operation_case"
+        },
+        {
+          "path": "app/db_runtime_context.py",
+          "symbol": "build_operblock_offline_runtime_context"
         }
       ]
     },
@@ -1229,16 +1363,16 @@
       "from": "medical_db",
       "to": "write_queue",
       "type": "calls",
-      "label": "использует worker/outbox-конвейер",
+      "label": "управляет транзакциями через контроллер записи",
       "status": "evidenced",
       "evidence": [
         {
           "path": "data/dao/db_manager.py",
-          "symbol": "_network_write_worker_client"
+          "symbol": "run_write_operation"
         },
         {
-          "path": "data/dao/db_manager.py",
-          "symbol": "_enqueue_outbox_fallback"
+          "path": "app/sqlite_shared.py",
+          "symbol": "SQLiteWriteController"
         }
       ]
     },
@@ -1246,12 +1380,16 @@
       "from": "medical_db",
       "to": "local_replica",
       "type": "calls",
-      "label": "запускает и обновляет реплику",
+      "label": "обновляет реплику и выбирает её для чтения при достаточной свежести",
       "status": "evidenced",
       "evidence": [
         {
           "path": "data/dao/db_manager.py",
           "symbol": "_start_local_replica_sync"
+        },
+        {
+          "path": "data/dao/db_manager.py",
+          "symbol": "snapshot_read_scope"
         }
       ]
     },
@@ -1402,7 +1540,7 @@
       "from": "unified_preflight",
       "to": "emergency_runtime",
       "type": "calls",
-      "label": "подготавливает локальную среду",
+      "label": "готовит аварийную сессию РАО",
       "status": "evidenced",
       "evidence": [
         {
@@ -1462,6 +1600,116 @@
           "symbol": "SessionShutdown"
         }
       ]
+    },
+    {
+      "from": "data_change_bus",
+      "to": "clinical_journal",
+      "type": "calls",
+      "label": "передаёт команды на локальное хранение и запускает сверку при входе",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "services/data_service.py",
+          "symbol": "enqueue_write"
+        },
+        {
+          "path": "services/data_service.py",
+          "symbol": "recover_clinical_writes"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.prepare"
+        }
+      ]
+    },
+    {
+      "from": "clinical_journal",
+      "to": "medical_db",
+      "type": "calls",
+      "label": "сверяет квитанцию по operation_id и фиксирует новую команду вместе с квитанцией",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator._execute"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator._run_against_current_database"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "_ClinicalRecoveryProbe.receipt"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.recover"
+        }
+      ]
+    },
+    {
+      "from": "unified_shell",
+      "to": "data_change_bus",
+      "type": "calls",
+      "label": "при входе в сетевую роль запрашивает сверку незавершённых команд",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_recover_interrupted_writes"
+        }
+      ]
+    },
+    {
+      "from": "unified_preflight",
+      "to": "operblock_local",
+      "type": "calls",
+      "label": "подготавливает локальную БД операционной",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "app/unified_preflight.py",
+          "symbol": "prepare_local_operblock_runtime_context"
+        }
+      ]
+    },
+    {
+      "from": "unified_shell",
+      "to": "operblock_local",
+      "type": "calls",
+      "label": "запускает фоновую отправку закрытых случаев",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_configure_opblock_sync"
+        },
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "OperBlockLocalSyncScheduler"
+        }
+      ]
+    },
+    {
+      "from": "operblock_local",
+      "to": "medical_db",
+      "type": "writes",
+      "label": "передаёт закрытый случай в общий архив с проверкой квитанции",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "_export_worker"
+        },
+        {
+          "path": "app/operblock_local_destination.py",
+          "symbol": "open_central_for_operblock"
+        },
+        {
+          "path": "app/operblock_offline_migration.py",
+          "symbol": "_migrate_frozen_local_case"
+        }
+      ]
     }
   ],
   "flows": [
@@ -1479,47 +1727,74 @@
       "outcome": "После допуска SessionLease и фоновых проверок оболочка показывает встроенное рабочее место. Отмена входа завершает проверку и освобождает ресурсы."
     },
     {
+      "id": "order_save",
+      "name": "Сохранение назначений врача",
+      "trigger": "Врач нажимает «Сохранить» в листе назначений сетевой карты.",
+      "steps": [
+        "doctor_ui",
+        "clinical_services",
+        "data_change_bus",
+        "clinical_journal",
+        "medical_db"
+      ],
+      "outcome": "После приёма всех отправленных команд в журнал врач может выйти из карты, если не было новых правок. В фоне общая БД фиксирует изменение и квитанцию. После COMMIT журнал освобождается от выполненной команды."
+    },
+    {
       "id": "clinical_write",
-      "name": "Клиническая запись медсестры и обновление",
-      "trigger": "Медсестра изменяет лабораторное назначение или другое поле общей карты пациента.",
+      "name": "Отметка медсестры в карте",
+      "trigger": "Медсестра отмечает выполнение лабораторного назначения в сетевой карте.",
       "steps": [
         "nurse_ui",
         "clinical_ui",
         "clinical_services",
         "data_change_bus",
+        "clinical_journal",
         "medical_db"
       ],
-      "outcome": "Запись выполняется транзакционно, после чего DataService планирует классифицированное обновление затронутых экранов."
+      "outcome": "После приёма в локальный журнал команда выполняется в общей базе с проверкой версии. Изменение и квитанция фиксируются вместе. Другие рабочие места обнаруживают изменение через change_log."
+    },
+    {
+      "id": "clinical_recovery",
+      "name": "Сверка записей после сбоя",
+      "trigger": "Врач или медсестра снова входит в сетевую роль с того же ПК и профиля Windows.",
+      "steps": [
+        "unified_shell",
+        "data_change_bus",
+        "clinical_journal",
+        "medical_db"
+      ],
+      "outcome": "Квитанция подтверждает запись без дубля. Неизвестный результат требует новой сверки. При подтверждённой временной ошибке можно повторить ту же команду, при конфликте нужно обновить карту."
     },
     {
       "id": "operblock_protocol",
-      "name": "Действие в протоколе операционного блока",
-      "trigger": "Пользователь операционного блока запускает этап случая, записывает показатель или изменяет препарат либо инфузию.",
+      "name": "Ведение и отправка операции",
+      "trigger": "В плановой или экстренной операционной оформляют протокол на этом ПК и освобождают стол.",
       "steps": [
         "operblock_ui",
         "operblock_domain",
-        "medical_db",
-        "local_replica"
+        "operblock_local",
+        "medical_db"
       ],
-      "outcome": "Транзакция с проверкой конфликтов фиксируется в медицинской БД, а локальная реплика получает запрос на ускоренную синхронизацию."
+      "outcome": "Активный случай хранится на этом ПК. Закрытый случай передаётся в общий архив в фоне. При потере ответа повторная отправка проверяет квитанцию и содержимое случая."
     },
     {
       "id": "local_first_refresh",
-      "name": "Обнаружение изменений между клиентами и локальное чтение",
-      "trigger": "Фоновый монитор выполняет опрос по таймеру или после успешной записи.",
+      "name": "Обновление карты на втором ПК",
+      "trigger": "Монитор обнаруживает в change_log изменения после центрального COMMIT.",
       "steps": [
         "data_change_bus",
+        "nurse_ui",
+        "clinical_services",
+        "dao",
         "medical_db",
-        "local_replica",
-        "data_change_bus",
-        "nurse_ui"
+        "local_replica"
       ],
-      "outcome": "Изменения с учётом курсора классифицируются, а интерфейс медсестры применяет адресное или частичное обновление без перестроения несвязанных представлений."
+      "outcome": "Медсестра получает обновление затронутой карты. Для чтения подходит реплика с требуемой версией. Если она отстаёт, данные поступают из общей БД."
     },
     {
       "id": "emergency_fallback",
       "name": "Переход от потери сети к аварийной среде",
-      "trigger": "Центральная база недоступна; пользователь выбирает доступный локальный режим.",
+      "trigger": "Врач или медсестра выбирает аварийный режим РАО при недоступности общей БД.",
       "steps": [
         "unified_shell",
         "unified_preflight",
@@ -1539,6 +1814,6 @@
       "outcome": "SessionShutdown дожидается завершения принятых записей и фоновых ресурсов, затем оболочка освобождает SessionLease и возвращает выбор ролей."
     }
   ],
-  "product_version": "5.1.0",
-  "scope_note": "Обзор основных компонентов единого приложения по исходникам указанного коммита; скриншоты README сделаны в сборке 5.1.0."
+  "product_version": "5.2.2",
+  "scope_note": "Исходный снимок от 23.09.2026 с точечными обновлениями. Версия продукта относится к последней сверке потоков данных. Скриншоты README сделаны в сборке 5.1.0."
 }

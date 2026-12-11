@@ -8,7 +8,16 @@
 
 Ниже — подробные технические регламенты и исторические материалы, преимущественно на русском.
 
-Поставка RemCard 5.1 включает `RemCard.exe` с четырьмя ролями и `RemCardUpdater.exe`. [Интерактивная карта архитектуры](https://donkiton.github.io/rem_card/codemap/codemap.html) показывает единый вход, допуск сессий, фоновую проверку базы и основные потоки данных.
+В RemCard 5.2 один `RemCard.exe` обслуживает четыре роли. Для обновлений используется `RemCardUpdater.exe`.
+[Интерактивная карта](codemap/codemap.html) показывает пути чтения, записи и передачи данных между рабочими местами.
+
+## Где хранятся изменения
+
+| Рабочее место | Как сохраняются данные | Подробнее |
+| --- | --- | --- |
+| Врач и медсестра в сети | Локальная реплика ускоряет чтение. Отдельный журнал принимает команды. Общая БД подтверждает запись в фоне. | [Синхронизация](source_of_truth_and_sync_contract.md) · [Выход и восстановление](exit_recovery.md) |
+| Врач и медсестра в аварийном режиме | Работа идёт в локальной аварийной БД. Перенос в общую базу требует отдельного подтверждения. | [Аварийный режим](emergency_runbook.md) |
+| Плановый и экстренный оперблок | Операцию ведут на этом ПК. После освобождения стола завершённый случай передаётся в общую БД в фоне. | [Хранение и отправка случаев](operblock-local-first.md) |
 
 ## Действующие регламенты
 
@@ -23,8 +32,7 @@
 - `updater_test_report_2026-07-14.md` - результаты regression, PyInstaller и compiled smoke.
 - `updater_visible_chat_2026-07-14.md` - стенограмма видимой переписки и журнал решений по задаче.
 - `settings_db.md` - центральная settings DB, release snapshot и legacy import настроек.
-- `db_safety_contract.md` - инварианты сетевой SQLite-БД, backup, миграции, recovery.
-- `source_of_truth_and_sync_contract.md` - источник истины, путь записи, local replica, snapshots, cache и доставка изменений на второй компьютер.
+- [Безопасность БД](db_safety_contract.md) — правила записи, резервного копирования, миграций и восстановления.
 - [testing.md](testing.md) - единый runner локальных проверок и CI, группы core/ui/quality/regression, изоляция и проверка полноты отчётов.
 - [analytics_clinical_contract.md](analytics_clinical_contract.md) - периоды, источники, определения показателей, когорты и детализация аналитики РАО и оперблока.
 - [analytics_implementation_matrix.md](analytics_implementation_matrix.md) - состав реализованной аналитики и результаты проверок на момент её внедрения.
@@ -35,7 +43,7 @@
 - `metric_aggregation.md` - минутные сводки штатных метрик, сохранение аномалий, временная диагностика и независимый откат второго этапа.
 - `compact_text_logging.md` - компактные текстовые INFO, breadcrumbs, повторные ошибки, hang-дампы и независимый откат третьего этапа.
 - `architecture_guardrails.md` и `code_quality.md` - статические safety/quality gates.
-- `operational_acceptance.md` - базовая приемка и дополнительные gates по аварийному режиму/оперблоку.
+- [Эксплуатационная приёмка](operational_acceptance.md) — проверки записи, восстановления после сбоя, аварийного режима и отправки случаев оперблока.
 - `emergency_runbook.md` и `emergency_mode_smoke_checklist.md` - аварийный режим и ручной smoke.
 - `backup_restore_drill.md`, `network_stress_test_plan.md`, `performance_a_baseline.md` - проверки эксплуатации и производительности.
 - `operblock_ui_standards.md` - UI-стандарты оперблока.

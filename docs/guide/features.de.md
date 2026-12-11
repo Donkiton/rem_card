@@ -33,6 +33,8 @@ Die Auswahl des Datenordners ist in die Anwendung integriert. Ein gemeinsamer Wa
 
 Die Patientenkurve umfasst Anordnungen und deren Durchführung, Vitalparameter und Diagramme, Flüssigkeitseinfuhr und -ausfuhr, Beatmung, Eingriffe, Laboruntersuchungen und klinische Ereignisse. Der Zugriff auf die aktuelle Kurve, die Kurve des Vortags und die vorausgeplante Kurve ist getrennt; die Patientenhistorie ist über das Archiv zugänglich. Für Anordnungen stehen Stammdaten für Medikamente, Lösungsmittel und Applikationswege sowie Vorlagen und ein Schichtzeitplan zur Verfügung.
 
+Nach dem Speichern kann der Arzt die Kurve verlassen, sobald das lokale Journal alle übermittelten Änderungen angenommen hat und keine neueren Bearbeitungen vorliegen. Das Anordnungsblatt ist nach Abschluss des Schreibvorgangs wieder bearbeitbar. Andere Arbeitsplätze sehen die Anordnungen nach Bestätigung durch die gemeinsame Datenbank und Aktualisierung der Kurve.
+
 Auf der Registerkarte **„Ernährung“ («Диета»)** legt das ärztliche Personal den Ernährungsplan fest und wendet bearbeitbare Vorlagen an; die Pflege dokumentiert die tatsächliche Aufnahme. Eine verweigerte Zufuhr lässt sich als **0 ml** speichern. Dokumentierte Ernährungsmengen fließen in die Flüssigkeitsbilanz ein; eigene Änderungen können schrittweise rückgängig gemacht werden. Eine Prüfung der Datensatzversion verhindert, dass Änderungen anderer Benutzer überschrieben werden.
 
 Dokumente für Eingriffe, darunter zentralvenöse Katheter, Lumbalpunktionen und Bluttransfusionen, sowie PDF-Berichte zur Patientenkurve und zum OP-Fall stehen zur Verfügung.
@@ -55,7 +57,7 @@ Definitionen der Kennzahlen und Grenzen der technischen Prüfung sind im [Analys
 
 ### OP, Einstellungen und Diagnose
 
-Die Arbeitsplätze für Notfall- und elektive Operationen dokumentieren den OP-Fall: Team, Anästhesieverfahren, Phasen, Messwerte, Medikamente und Schnellanordnungen. Die Übergabe von der Intensivstation ist mit der Patientenverlegung und der Aufnahme im OP verknüpft. Bei Netzwerkproblemen steht ein gesonderter, eingeschränkter lokaler OP-Modus zur Verfügung; seine Daten werden nach Wiederherstellung der Verbindung in einem speziellen Verfahren übertragen.
+Die Arbeitsplätze für Notfall- und elektive Operationen dokumentieren den OP-Fall: Team, Anästhesieverfahren, Phasen, Messwerte, Medikamente und Schnellanordnungen. Die Übergabe von der Intensivstation ist mit der Patientenverlegung und der Aufnahme im OP verknüpft. Das Protokoll wird auch bei bestehender Netzwerkverbindung auf dem jeweiligen PC geführt. Offene Fälle werden dort fortgesetzt. Nach Freigabe des OP-Tisches überträgt RemCard den abgeschlossenen Fall im Hintergrund ins gemeinsame Archiv. Bei einem Netzausfall bleibt der Fall bis zum nächsten Übertragungsversuch auf dem PC.
 
 Die Einstellungszentrale vereint Stammdaten, OP-Parameter, Ernährungsvorlagen, Laborkatalog, Druck, Designs, Hintergründe und Datenbankwartung. Benutzeranfragen können Diagnoseprotokolle enthalten. Für technische Protokolle gelten Rotation, Aufbewahrungsfristen und ein Größenbudget; häufige reguläre Messwerte werden zu Minutenzusammenfassungen verdichtet, wiederholte Fehler zu kompakten Einträgen mit Kontext. Das medizinische Änderungsprotokoll wird getrennt von technischen Protokollen und Synchronisierungsmeldungen gespeichert.
 

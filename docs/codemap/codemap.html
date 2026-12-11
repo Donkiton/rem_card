@@ -2,20 +2,20 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RemCard 5.1 · интерактивная карта кода</title>
+<title>RemCard 5.2 · интерактивная карта кода</title>
 <style>
 :root{color-scheme:dark;--bg:#070b14;--panel:#0d1626;--line:#2a3955;--text:#edf3fb;--muted:#91a1ba;--up:#fb7185;--down:#5eead4;--flow:#fbbf24}*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:13px/1.45 "Segoe UI",system-ui,sans-serif;overflow:hidden}body{display:grid;grid-template-rows:auto auto minmax(0,1fr)}header{display:flex;gap:20px;align-items:flex-start;padding:15px 19px 11px;background:linear-gradient(#111a2c,#0a111e);border-bottom:1px solid #1e2b43}h1{font-size:20px;margin:0 0 5px}.meta{color:var(--muted);font-size:12px}.meta code{color:#cbd5e1}.stats{margin-left:auto;display:flex;gap:7px}.pill{padding:4px 9px;border:1px solid #344663;border-radius:999px;color:#bdcbe0;background:#111b2d}.toolbar{display:flex;gap:7px;align-items:center;padding:8px 11px;background:#0b1220;border-bottom:1px solid #1e2b43;overflow-x:auto}.toolbar input,.toolbar select,.toolbar button{height:32px;border:1px solid #334564;border-radius:7px;background:#111b2d;color:var(--text);padding:0 10px}.toolbar input{width:235px}.toolbar button{cursor:pointer;font-weight:600}.toolbar button:hover{background:#182640}.types{display:flex;gap:5px}.types button{--c:#94a3b8}.types button:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--c)}.types button.off{opacity:.35;text-decoration:line-through}.work{display:grid;grid-template-columns:minmax(0,1fr) 330px;min-height:0}.stage{position:relative;min-width:0;min-height:0;overflow:hidden;background:radial-gradient(circle at 50% 18%,#14233e,#090f1b 50%,#070b14)}svg{display:block;width:100%;height:100%;touch-action:none;cursor:grab}svg.pan{cursor:grabbing}.hint{position:absolute;left:11px;bottom:9px;padding:5px 8px;border:1px solid #263650;border-radius:7px;background:#08101ddd;color:#7184a0;pointer-events:none}aside{overflow:auto;padding:15px;border-left:1px solid #253550;background:linear-gradient(#0e1727,#09101c)}aside h2{font-size:17px;margin:0 0 3px}aside h3{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:#8193ae;margin:15px 0 6px}aside p{margin:0;color:#c7d3e4}aside ul{padding-left:18px;margin:4px 0;color:#bac8da}aside code{color:#7dd3fc;word-break:break-word}.empty{text-align:center;color:var(--muted);padding:28px 6px}.kind{display:inline-block;margin:6px 0 11px;padding:2px 8px;border:1px solid #405474;border-radius:999px}.ev{margin:5px 0;padding:7px 8px;border:1px solid #263853;border-radius:6px;background:#091321}.flow-card{margin:6px 0;padding:7px 9px;border-left:3px solid var(--flow);background:#181a22}.flow-card b{display:block;color:#fde68a}.legend{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-top:12px;text-align:left;font-size:11px}.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}.boundary{fill:#0b1424;stroke:#324360;stroke-width:1.2;stroke-dasharray:7 5}.boundary-title{fill:#8294af;font-size:12px;font-weight:700;letter-spacing:.1em}.edge{fill:none;stroke:#52627e;stroke-width:1.4;opacity:.52;marker-end:url(#arrow)}.edge.dim{opacity:.06}.edge.up{stroke:var(--up);stroke-width:2.5;opacity:1}.edge.down{stroke:var(--down);stroke-width:2.5;opacity:1}.edge.flow{stroke:var(--flow);stroke-width:3;opacity:1}.edge.hide,.node.hide{display:none}.hit{fill:none;stroke:transparent;stroke-width:12;cursor:pointer}.node{cursor:pointer;filter:drop-shadow(0 6px 9px #0008)}.node.dim{opacity:.14}.node .card{fill:#121d30;stroke:var(--c);stroke-width:1.5;rx:10}.node .band{fill:var(--c);opacity:.18;rx:10}.node .badge{fill:var(--c);font-size:9px;font-weight:700}.node .title{fill:#f4f7fb;font-size:13px;font-weight:700}.node .path{fill:#94a6c0;font-size:10px}.node .tests{fill:#687b98;font-size:9px}.node.selected .card{stroke:#fff;stroke-width:3}.node.upstream .card{stroke:var(--up);stroke-width:2.7}.node.downstream .card{stroke:var(--down);stroke-width:2.7}.node.in-flow .card{stroke:var(--flow);stroke-width:3}.node.search .card{stroke:#c084fc;stroke-width:3}@media(max-width:850px){.work{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,0.7fr)}aside{position:static;min-height:0;border-left:0;border-top:1px solid #253550}.stats{display:none}.hint{font-size:10px}.toolbar select{max-width:220px}}
 </style>
 </head>
 <body>
-<header><div><h1>RemCard 5.1 · интерактивная карта кода</h1><div class="meta">Сформировано <code id="generated"></code> из коммита <code id="commit"></code> · точки входа актуализированы 28.09.2026</div></div><div class="stats"><span class="pill" id="nc"></span><span class="pill" id="ec"></span><span class="pill" id="fc"></span><span class="pill">только подтверждённые связи</span></div></header>
+<header><div><h1>RemCard 5.2 · интерактивная карта кода</h1><div class="meta">Базовый снимок <code id="generated"></code> из коммита <code id="commit"></code> · потоки данных сверены с 5.2.2 от 08.12.2026</div></div><div class="stats"><span class="pill" id="nc"></span><span class="pill" id="ec"></span><span class="pill" id="fc"></span><span class="pill">только подтверждённые связи</span></div></header>
 <div class="toolbar"><input id="search" type="search" placeholder="Поиск модуля, пути или роли…"><select id="flow"><option value="">Все потоки</option></select><button id="fit">Вписать</button><button id="zin" title="Увеличить">＋</button><button id="zout" title="Уменьшить">−</button><button id="reset">Сбросить</button><div class="types" id="types"></div></div>
 <main class="work"><section class="stage"><svg id="map" viewBox="0 0 1320 860" aria-label="Интерактивный граф архитектуры"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0 0L0 6L7 3z" fill="#7487a6"/></marker></defs><g id="view"><g id="bounds"></g><g id="edges"></g><g id="nodes"></g></g></svg><div class="hint">Колесо: масштаб · фон: перемещение · модуль: перетаскивание · щелчок: трассировка зависимостей</div></section><aside id="details"></aside></main>
 <script id="codemap-data" type="application/json">
 {
   "generated_at": "2026-09-23T09:52:30Z",
   "generated_from_commit": "c4f7f3e520048e70bce21422d5e67fe2638922e3",
-  "maintenance_note": "2026-09-28: уточнены точки входа, оперблок, карта врача, назначения и импорты DAO. 2026-11-30: исправлены ссылки на символы карты пациента и процесса репликации. Базовый снимок соответствует коммиту генерации.",
+  "maintenance_note": "2026-09-28: уточнены точки входа, оперблок, карта врача, назначения и импорты DAO. 2026-11-30: исправлены ссылки на символы карты пациента и процесса репликации. Базовый снимок соответствует коммиту генерации. 2026-12-12: по коду 5.2.2 (56d5bd8) уточнены клинические команды, повторный вход, чтение на втором ПК, оперблок и ссылки на зависимости.",
   "scope": [
     "run_*.py",
     "app/",
@@ -173,11 +173,13 @@
       "tests": [
         "tests/test_administration_dialog_form_restore.py",
         "tests/test_orders_widget_local_draft.py",
-        "tests/test_orders_close_guard.py"
+        "tests/test_orders_close_guard.py",
+        "tests/test_orders_widget_local_draft.py"
       ],
       "constraints": [
         "Интерфейс обновляется по сообщениям DataService только для затронутых госпитализаций.",
-        "Карта и назначения собираются из функциональных примесей; подтверждённые назначения передают основу баланса через committedOrdersBalanceReady."
+        "Карта и назначения собираются из функциональных примесей; подтверждённые назначения передают основу баланса через committedOrdersBalanceReady.",
+        "После приёма всех сохранений в журнал врач может покинуть карту, если новых правок нет. До завершения записи этот лист защищён от редактирования."
       ],
       "evidence": [
         {
@@ -199,6 +201,10 @@
         {
           "path": "ui/doctor_view/order_features/draft_management.py",
           "symbol": "finalize_card"
+        },
+        {
+          "path": "ui/doctor_view/order_features/draft_management.py",
+          "symbol": "can_leave_journaled_draft"
         }
       ]
     },
@@ -321,7 +327,7 @@
         "tests/test_order_service_cvp_quick_order.py"
       ],
       "constraints": [
-        "При наличии DataService записи проходят через него; прямой вызов DatabaseManager используется как резервный путь.",
+        "В сетевой карте врача и медсестры фасад передаёт клинические команды в DataService.",
         "Инвалидация кэша подписана на классифицированные сообщения об изменениях."
       ],
       "evidence": [
@@ -359,7 +365,7 @@
         "tests/test_rao_operblock_handoff.py"
       ],
       "constraints": [
-        "Изменения выполняются через DatabaseManager.run_write_operation.",
+        "Для активного протокола DatabaseManager.run_write_operation работает с локальной БД этого ПК.",
         "Конфликты ревизий и занятости порождают специализированные доменные ошибки."
       ],
       "evidence": [
@@ -374,6 +380,10 @@
         {
           "path": "services/operblock/stages.py",
           "symbol": "start_anesthesia"
+        },
+        {
+          "path": "services/operblock/case_lifecycle.py",
+          "symbol": "close_operation_case"
         }
       ]
     },
@@ -454,7 +464,7 @@
       "type": "queue",
       "boundary": "application",
       "path": "services/data_service.py",
-      "role": "Сериализует записи из интерфейса, классифицирует изменения БД, отправляет сигналы обновления, обрабатывает потерю сети и выполняет обслуживающие обратные вызовы.",
+      "role": "Координирует приём команд в локальный журнал и выполнение записей в очереди. По change_log уведомляет рабочие места об изменениях, обрабатывает потерю сети.",
       "entrypoints": [
         "services/data_service.py#DataService"
       ],
@@ -465,7 +475,7 @@
       ],
       "constraints": [
         "После потери сети новые записи отклоняются.",
-        "Успешная запись запрашивает немедленное классифицированное обновление."
+        "Порядок подачи сохраняется. Центральное выполнение ждёт успешного приёма команды в журнал."
       ],
       "evidence": [
         {
@@ -479,6 +489,14 @@
         {
           "path": "services/data_service.py",
           "symbol": "changes_detected"
+        },
+        {
+          "path": "services/data_service.py",
+          "symbol": "configure_clinical_writes"
+        },
+        {
+          "path": "services/data_service.py",
+          "symbol": "recover_clinical_writes"
         }
       ]
     },
@@ -524,7 +542,7 @@
       "type": "database",
       "boundary": "persistence",
       "path": "data/dao/db_manager.py",
-      "role": "Управляет соединениями единой медицинской SQLite, инициализацией схемы, политикой транзакций и блокировок, резервными копиями, проверками целостности, журналом изменений, локальным чтением и сетевой записью.",
+      "role": "Управляет соединениями SQLite в выбранной среде, схемой, блокировками, транзакциями, резервными копиями, журналом изменений и выбором источника чтения.",
       "entrypoints": [
         "data/dao/db_manager.py#DatabaseManager"
       ],
@@ -550,6 +568,54 @@
         {
           "path": "data/dao/db_manager.py",
           "symbol": "fetch_all_remcard"
+        },
+        {
+          "path": "data/dao/db_manager.py",
+          "symbol": "snapshot_read_scope"
+        },
+        {
+          "path": "data/dao/db_manager.py",
+          "symbol": "_should_read_from_local"
+        }
+      ]
+    },
+    {
+      "id": "clinical_journal",
+      "label": "Журнал клинических команд",
+      "type": "queue",
+      "boundary": "persistence",
+      "path": "app/clinical_write_journal.py",
+      "role": "ClinicalWriteJournal хранит команды врача и медсестры в clinical-writes/pending.db. ClinicalWriteCoordinator применяет их в общей БД и сверяет квитанции при следующем входе.",
+      "entrypoints": [
+        "app/clinical_write_journal.py#ClinicalWriteJournal",
+        "services/clinical_write.py#ClinicalWriteCoordinator",
+        "services/clinical_write.py#ClinicalWrite"
+      ],
+      "tests": [
+        "tests/test_clinical_write_journal.py",
+        "tests/test_clinical_recovery_queue.py",
+        "tests/test_status_clinical_recovery.py"
+      ],
+      "constraints": [
+        "Локальный приём позволяет восстановить команду. Общую запись подтверждает COMMIT изменения и квитанции в одной транзакции.",
+        "При неизвестном результате сначала сверяется operation_id. При повторе сохраняются исходный ID, время и ожидаемая версия."
+      ],
+      "evidence": [
+        {
+          "path": "app/clinical_write_journal.py",
+          "symbol": "ClinicalWriteJournal"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.prepare"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator._execute"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.recover"
         }
       ]
     },
@@ -559,7 +625,7 @@
       "type": "queue",
       "boundary": "persistence",
       "path": "app/sqlite_shared.py",
-      "role": "Объединяет внутрипроцессную LocalWriteQueue, межпроцессный контроллер записи SQLite, изолированный сетевой процесс и необязательное повторное применение устойчивого SQL-outbox.",
+      "role": "LocalWriteQueue выполняет задачи по порядку. SQLiteWriteController управляет блокировкой и транзакцией. Отдельно реализованы сетевой процесс и опциональная очередь SQL.",
       "entrypoints": [
         "app/sqlite_shared.py#LocalWriteQueue",
         "app/sqlite_shared.py#SQLiteWriteController",
@@ -573,7 +639,7 @@
       ],
       "constraints": [
         "Записи из очереди выполняются одним рабочим потоком.",
-        "В outbox сохраняются только безопасные для повторения SQL-операторы.",
+        "DurableSqlOutbox по умолчанию выключен. Для клинических команд используется ClinicalWriteJournal.",
         "Интерактивные записи операционного блока имеют ограниченное ожидание блокировки."
       ],
       "evidence": [
@@ -601,7 +667,7 @@
       "type": "resilience",
       "boundary": "persistence",
       "path": "app/local_replica_sync.py",
-      "role": "Поддерживает локальную SQLite-реплику только для чтения через отдельный worker и Backup API. Контролирует готовность и свежесть, учитывает блокировку снимка и повторяет синхронизацию после временных ошибок.",
+      "role": "Фоновый процесс создаёт полную копию общей БД через SQLite Backup API или применяет изменения к отдельной локальной копии. Проверенная версия атомарно заменяет прежнюю.",
       "entrypoints": [
         "app/local_replica_sync.py#LocalReplicaSync",
         "app/local_replica_worker.py#_worker_main"
@@ -632,20 +698,60 @@
       ]
     },
     {
+      "id": "operblock_local",
+      "label": "Локальная БД оперблока",
+      "type": "database",
+      "boundary": "persistence",
+      "path": "app/operblock_local_sync.py",
+      "role": "В плановой и экстренной операционных рабочий протокол хранится в operblock_local.db. После освобождения стола фоновый процесс отправляет завершённый случай в общий архив.",
+      "entrypoints": [
+        "app/db_runtime_context.py#build_operblock_offline_runtime_context",
+        "app/operblock_local_sync.py#OperBlockLocalSyncScheduler",
+        "app/operblock_offline_migration.py#run_pending_operblock_offline_migration"
+      ],
+      "tests": [
+        "tests/test_local_operblock_startup.py",
+        "tests/test_operblock_local_sync.py",
+        "tests/test_operblock_offline_migration.py",
+        "tests/test_operblock_local_storage.py"
+      ],
+      "constraints": [
+        "Незавершённый случай открывается на том же ПК. Для приёма пациента из очереди РАО нужна связь с общей базой.",
+        "При потере ответа повторная отправка сверяет UUID и содержимое случая с квитанцией."
+      ],
+      "evidence": [
+        {
+          "path": "app/db_runtime_context.py",
+          "symbol": "build_operblock_offline_runtime_context"
+        },
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "completed_pending_count"
+        },
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "_export_worker"
+        },
+        {
+          "path": "app/operblock_offline_migration.py",
+          "symbol": "verify_local_case_receipt"
+        }
+      ]
+    },
+    {
       "id": "emergency_runtime",
-      "label": "Аварийная и автономная среда",
+      "label": "Аварийная сессия РАО",
       "type": "resilience",
       "boundary": "persistence",
       "path": "app/emergency_store.py",
-      "role": "Создаёт и возобновляет локальные аварийные снимки медицинской БД и настроек, резервные копии, автономное хранилище операционного блока, метаданные, проверку и подготовку объединения.",
+      "role": "Готовит локальную аварийную БД врача и медсестры из проверенной копии. Возобновляет сессию и подготавливает перенос выбранных госпитализаций.",
       "entrypoints": [
         "app/emergency_store.py#EmergencyLocalStore",
         "app/emergency_startup.py#start_or_resume_emergency_session"
       ],
       "tests": [
         "tests/test_emergency_storage_retention.py",
-        "tests/test_single_instance_offline_startup.py",
-        "tests/test_operblock_offline_shadow_startup.py"
+        "tests/test_single_instance_offline_startup.py"
       ],
       "constraints": [
         "Вход требует пригодной локальной копии и проверки её возраста; пустая медицинская база вместо копии не создаётся.",
@@ -659,10 +765,6 @@
         {
           "path": "app/emergency_startup.py",
           "symbol": "start_or_resume_emergency_session"
-        },
-        {
-          "path": "app/operblock_offline_store.py",
-          "symbol": "start_or_resume_operblock_offline_session"
         }
       ]
     },
@@ -722,19 +824,19 @@
       "evidence": [
         {
           "path": "requirements.txt",
-          "symbol": "PySide6==6.11.2"
+          "symbol": "PySide6==6.12.0"
         },
         {
           "path": "requirements.txt",
-          "symbol": "reportlab==5.0.1"
+          "symbol": "reportlab==5.1.2"
         },
         {
           "path": "requirements.txt",
-          "symbol": "pandas==3.0.5"
+          "symbol": "pandas==3.1.2"
         },
         {
           "path": "requirements.txt",
-          "symbol": "pywin32==312"
+          "symbol": "pywin32==312; platform_system == \"Windows\""
         }
       ]
     },
@@ -761,6 +863,14 @@
         {
           "path": "ui/unified_window.py",
           "symbol": "UnifiedWindow"
+        },
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_recover_interrupted_writes"
+        },
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_configure_opblock_sync"
         }
       ]
     },
@@ -809,6 +919,10 @@
         {
           "path": "app/unified_preflight.py",
           "symbol": "prepare_admitted_runtime_context"
+        },
+        {
+          "path": "app/unified_preflight.py",
+          "symbol": "prepare_local_operblock_runtime_context"
         }
       ]
     },
@@ -971,12 +1085,16 @@
       "from": "doctor_ui",
       "to": "clinical_services",
       "type": "calls",
-      "label": "загружает клинические снимки",
+      "label": "загружает снимки и передаёт назначения на сохранение",
       "status": "evidenced",
       "evidence": [
         {
           "path": "ui/doctor_view/doctor_main_widget.py",
           "symbol": "_refresh_w1a"
+        },
+        {
+          "path": "ui/doctor_view/order_features/draft_management.py",
+          "symbol": "finalize_card"
         }
       ]
     },
@@ -1023,12 +1141,20 @@
       "from": "clinical_ui",
       "to": "clinical_services",
       "type": "calls",
-      "label": "сохраняет клинический ввод",
+      "label": "передаёт клиническую команду через фасад",
       "status": "evidenced",
       "evidence": [
         {
           "path": "ui/rem_card_sectors/lab_analysis_dialog.py",
           "symbol": "_save"
+        },
+        {
+          "path": "ui/shared/clinical_write_dialog.py",
+          "symbol": "submit_clinical_write"
+        },
+        {
+          "path": "ui/rem_card_sectors/sector_anal.py",
+          "symbol": "_submit_clinical_write"
         }
       ]
     },
@@ -1176,27 +1302,35 @@
     },
     {
       "from": "operblock_domain",
-      "to": "medical_db",
+      "to": "operblock_local",
       "type": "reads",
-      "label": "загружает столы и временные шкалы",
+      "label": "загружает столы и временные шкалы в локальной БД",
       "status": "evidenced",
       "evidence": [
         {
           "path": "services/operblock/board.py",
           "symbol": "build_operblock_board_snapshot"
+        },
+        {
+          "path": "app/db_runtime_context.py",
+          "symbol": "build_operblock_offline_runtime_context"
         }
       ]
     },
     {
       "from": "operblock_domain",
-      "to": "medical_db",
+      "to": "operblock_local",
       "type": "writes",
-      "label": "фиксирует транзакцию протокола",
+      "label": "фиксирует транзакцию протокола в локальной БД",
       "status": "evidenced",
       "evidence": [
         {
           "path": "services/operblock/case_lifecycle.py",
           "symbol": "create_operation_case"
+        },
+        {
+          "path": "app/db_runtime_context.py",
+          "symbol": "build_operblock_offline_runtime_context"
         }
       ]
     },
@@ -1243,16 +1377,16 @@
       "from": "medical_db",
       "to": "write_queue",
       "type": "calls",
-      "label": "использует worker/outbox-конвейер",
+      "label": "управляет транзакциями через контроллер записи",
       "status": "evidenced",
       "evidence": [
         {
           "path": "data/dao/db_manager.py",
-          "symbol": "_network_write_worker_client"
+          "symbol": "run_write_operation"
         },
         {
-          "path": "data/dao/db_manager.py",
-          "symbol": "_enqueue_outbox_fallback"
+          "path": "app/sqlite_shared.py",
+          "symbol": "SQLiteWriteController"
         }
       ]
     },
@@ -1260,12 +1394,16 @@
       "from": "medical_db",
       "to": "local_replica",
       "type": "calls",
-      "label": "запускает и обновляет реплику",
+      "label": "обновляет реплику и выбирает её для чтения при достаточной свежести",
       "status": "evidenced",
       "evidence": [
         {
           "path": "data/dao/db_manager.py",
           "symbol": "_start_local_replica_sync"
+        },
+        {
+          "path": "data/dao/db_manager.py",
+          "symbol": "snapshot_read_scope"
         }
       ]
     },
@@ -1416,7 +1554,7 @@
       "from": "unified_preflight",
       "to": "emergency_runtime",
       "type": "calls",
-      "label": "подготавливает локальную среду",
+      "label": "готовит аварийную сессию РАО",
       "status": "evidenced",
       "evidence": [
         {
@@ -1476,6 +1614,116 @@
           "symbol": "SessionShutdown"
         }
       ]
+    },
+    {
+      "from": "data_change_bus",
+      "to": "clinical_journal",
+      "type": "calls",
+      "label": "передаёт команды на локальное хранение и запускает сверку при входе",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "services/data_service.py",
+          "symbol": "enqueue_write"
+        },
+        {
+          "path": "services/data_service.py",
+          "symbol": "recover_clinical_writes"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.prepare"
+        }
+      ]
+    },
+    {
+      "from": "clinical_journal",
+      "to": "medical_db",
+      "type": "calls",
+      "label": "сверяет квитанцию по operation_id и фиксирует новую команду вместе с квитанцией",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator._execute"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator._run_against_current_database"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "_ClinicalRecoveryProbe.receipt"
+        },
+        {
+          "path": "services/clinical_write.py",
+          "symbol": "ClinicalWriteCoordinator.recover"
+        }
+      ]
+    },
+    {
+      "from": "unified_shell",
+      "to": "data_change_bus",
+      "type": "calls",
+      "label": "при входе в сетевую роль запрашивает сверку незавершённых команд",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_recover_interrupted_writes"
+        }
+      ]
+    },
+    {
+      "from": "unified_preflight",
+      "to": "operblock_local",
+      "type": "calls",
+      "label": "подготавливает локальную БД операционной",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "app/unified_preflight.py",
+          "symbol": "prepare_local_operblock_runtime_context"
+        }
+      ]
+    },
+    {
+      "from": "unified_shell",
+      "to": "operblock_local",
+      "type": "calls",
+      "label": "запускает фоновую отправку закрытых случаев",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "ui/unified_window.py",
+          "symbol": "_configure_opblock_sync"
+        },
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "OperBlockLocalSyncScheduler"
+        }
+      ]
+    },
+    {
+      "from": "operblock_local",
+      "to": "medical_db",
+      "type": "writes",
+      "label": "передаёт закрытый случай в общий архив с проверкой квитанции",
+      "status": "evidenced",
+      "evidence": [
+        {
+          "path": "app/operblock_local_sync.py",
+          "symbol": "_export_worker"
+        },
+        {
+          "path": "app/operblock_local_destination.py",
+          "symbol": "open_central_for_operblock"
+        },
+        {
+          "path": "app/operblock_offline_migration.py",
+          "symbol": "_migrate_frozen_local_case"
+        }
+      ]
     }
   ],
   "flows": [
@@ -1493,47 +1741,74 @@
       "outcome": "После допуска SessionLease и фоновых проверок оболочка показывает встроенное рабочее место. Отмена входа завершает проверку и освобождает ресурсы."
     },
     {
+      "id": "order_save",
+      "name": "Сохранение назначений врача",
+      "trigger": "Врач нажимает «Сохранить» в листе назначений сетевой карты.",
+      "steps": [
+        "doctor_ui",
+        "clinical_services",
+        "data_change_bus",
+        "clinical_journal",
+        "medical_db"
+      ],
+      "outcome": "После приёма всех отправленных команд в журнал врач может выйти из карты, если не было новых правок. В фоне общая БД фиксирует изменение и квитанцию. После COMMIT журнал освобождается от выполненной команды."
+    },
+    {
       "id": "clinical_write",
-      "name": "Клиническая запись медсестры и обновление",
-      "trigger": "Медсестра изменяет лабораторное назначение или другое поле общей карты пациента.",
+      "name": "Отметка медсестры в карте",
+      "trigger": "Медсестра отмечает выполнение лабораторного назначения в сетевой карте.",
       "steps": [
         "nurse_ui",
         "clinical_ui",
         "clinical_services",
         "data_change_bus",
+        "clinical_journal",
         "medical_db"
       ],
-      "outcome": "Запись выполняется транзакционно, после чего DataService планирует классифицированное обновление затронутых экранов."
+      "outcome": "После приёма в локальный журнал команда выполняется в общей базе с проверкой версии. Изменение и квитанция фиксируются вместе. Другие рабочие места обнаруживают изменение через change_log."
+    },
+    {
+      "id": "clinical_recovery",
+      "name": "Сверка записей после сбоя",
+      "trigger": "Врач или медсестра снова входит в сетевую роль с того же ПК и профиля Windows.",
+      "steps": [
+        "unified_shell",
+        "data_change_bus",
+        "clinical_journal",
+        "medical_db"
+      ],
+      "outcome": "Квитанция подтверждает запись без дубля. Неизвестный результат требует новой сверки. При подтверждённой временной ошибке можно повторить ту же команду, при конфликте нужно обновить карту."
     },
     {
       "id": "operblock_protocol",
-      "name": "Действие в протоколе операционного блока",
-      "trigger": "Пользователь операционного блока запускает этап случая, записывает показатель или изменяет препарат либо инфузию.",
+      "name": "Ведение и отправка операции",
+      "trigger": "В плановой или экстренной операционной оформляют протокол на этом ПК и освобождают стол.",
       "steps": [
         "operblock_ui",
         "operblock_domain",
-        "medical_db",
-        "local_replica"
+        "operblock_local",
+        "medical_db"
       ],
-      "outcome": "Транзакция с проверкой конфликтов фиксируется в медицинской БД, а локальная реплика получает запрос на ускоренную синхронизацию."
+      "outcome": "Активный случай хранится на этом ПК. Закрытый случай передаётся в общий архив в фоне. При потере ответа повторная отправка проверяет квитанцию и содержимое случая."
     },
     {
       "id": "local_first_refresh",
-      "name": "Обнаружение изменений между клиентами и локальное чтение",
-      "trigger": "Фоновый монитор выполняет опрос по таймеру или после успешной записи.",
+      "name": "Обновление карты на втором ПК",
+      "trigger": "Монитор обнаруживает в change_log изменения после центрального COMMIT.",
       "steps": [
         "data_change_bus",
+        "nurse_ui",
+        "clinical_services",
+        "dao",
         "medical_db",
-        "local_replica",
-        "data_change_bus",
-        "nurse_ui"
+        "local_replica"
       ],
-      "outcome": "Изменения с учётом курсора классифицируются, а интерфейс медсестры применяет адресное или частичное обновление без перестроения несвязанных представлений."
+      "outcome": "Медсестра получает обновление затронутой карты. Для чтения подходит реплика с требуемой версией. Если она отстаёт, данные поступают из общей БД."
     },
     {
       "id": "emergency_fallback",
       "name": "Переход от потери сети к аварийной среде",
-      "trigger": "Центральная база недоступна; пользователь выбирает доступный локальный режим.",
+      "trigger": "Врач или медсестра выбирает аварийный режим РАО при недоступности общей БД.",
       "steps": [
         "unified_shell",
         "unified_preflight",
@@ -1553,8 +1828,8 @@
       "outcome": "SessionShutdown дожидается завершения принятых записей и фоновых ресурсов, затем оболочка освобождает SessionLease и возвращает выбор ролей."
     }
   ],
-  "product_version": "5.1.0",
-  "scope_note": "Обзор основных компонентов единого приложения по исходникам указанного коммита; скриншоты README сделаны в сборке 5.1.0."
+  "product_version": "5.2.2",
+  "scope_note": "Исходный снимок от 23.09.2026 с точечными обновлениями. Версия продукта относится к последней сверке потоков данных. Скриншоты README сделаны в сборке 5.1.0."
 }
 </script>
 <script>
@@ -1565,6 +1840,8 @@ var colors={entry:"#a78bfa",orchestration:"#60a5fa",ui:"#22d3ee",service:"#34d39
 var typeRu={entry:"запуск",orchestration:"оркестрация",ui:"интерфейс",service:"сервис",data:"данные",queue:"очередь",database:"база данных",resilience:"устойчивость",external:"внешнее"},edgeRu={imports:"импортирует",calls:"вызывает",reads:"читает",writes:"записывает",publishes:"публикует",subscribes:"подписывается"};
 var bOrder=["client","application","persistence","external"],bTitle={client:"КЛИЕНТ / НАСТОЛЬНЫЙ ИНТЕРФЕЙС",application:"СЕРВИСЫ ПРИЛОЖЕНИЯ",persistence:"SQLITE / ЛОКАЛЬНАЯ УСТОЙЧИВОСТЬ",external:"ВНЕШНЕЕ / РЕЛИЗ"},bShort={client:"клиент",application:"приложение",persistence:"хранение",external:"внешнее"},bx={client:25,application:350,persistence:710,external:1068},bw={client:275,application:310,persistence:310,external:225};
 var svg=document.getElementById("map"),view=document.getElementById("view"),nl=document.getElementById("nodes"),elayer=document.getElementById("edges"),bl=document.getElementById("bounds"),details=document.getElementById("details"),pos=new Map(),nels=new Map(),eels=[],hidden=new Set(),selected=null,flowId=null,query="",tr={x:0,y:0,k:1},pan=null,drag=null,W=205,H=80;
+var forms=new Intl.PluralRules("ru");
+function countLabel(value,one,few,many){var form=forms.select(value);return value+" "+(form==="one"?one:form==="few"?few:many)}
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
 function se(tag,a,p){var x=document.createElementNS("http://www.w3.org/2000/svg",tag);Object.keys(a||{}).forEach(function(k){x.setAttribute(k,a[k])});if(p)p.appendChild(x);return x}
 function adjacent(id){var a=[];d.edges.forEach(function(e){if(e.from===id)a.push(e.to);if(e.to===id)a.push(e.from)});return a}
@@ -1573,7 +1850,7 @@ function path(e){var a=pos.get(e.from),b=pos.get(e.to),ax=a.x+W,ay=a.y+H/2,cx=b.
 function redraw(){eels.forEach(function(o){var p=path(o.e);o.line.setAttribute("d",p);o.hit.setAttribute("d",p)})}
 function fitText(el,value,maxWidth){var s=String(value);el.textContent=s;if(el.getComputedTextLength()<=maxWidth)return;s=s.trim();while(s.length>1){s=s.slice(0,-1).trimEnd();el.textContent=s+"…";if(el.getComputedTextLength()<=maxWidth)return}el.textContent="…"}
 function renderTitle(el,label){var words=String(label).trim().split(/\s+/),first="",split=0,maxWidth=W-20;for(var i=0;i<words.length;i++){var candidate=first?first+" "+words[i]:words[i];el.textContent=candidate;if(first&&el.getComputedTextLength()>maxWidth)break;first=candidate;split=i+1}var rest=words.slice(split).join(" "),lines=rest?[first,rest]:[first];el.textContent="";lines.forEach(function(line,index){var span=se("tspan",{x:10,y:lines.length===1?43:(index===0?35:51)},el);fitText(span,line,maxWidth)})}
-function draw(){bOrder.forEach(function(b){se("rect",{class:"boundary",x:bx[b],y:22,width:bw[b],height:806,rx:14},bl);var t=se("text",{class:"boundary-title",x:bx[b]+13,y:44},bl);t.textContent=bTitle[b]});d.edges.forEach(function(e){var g=se("g",{},elayer),line=se("path",{class:"edge",d:path(e)},g),hit=se("path",{class:"hit",d:path(e)},g);hit.onclick=function(ev){ev.stopPropagation();selected=null;flowId=null;document.getElementById("flow").value="";showEdge(e);state()};eels.push({e:e,line:line,hit:hit})});d.nodes.forEach(function(n){var p=pos.get(n.id),g=se("g",{class:"node","data-id":n.id,transform:"translate("+p.x+" "+p.y+")",style:"--c:"+colors[n.type]},nl);se("rect",{class:"card",width:W,height:H},g);se("rect",{class:"band",width:W,height:19},g);var b=se("text",{class:"badge",x:10,y:13},g);b.textContent=(typeRu[n.type]||n.type).toUpperCase();var tc=se("text",{class:"tests",x:W-10,y:13,"text-anchor":"end"},g);tc.textContent=(n.tests||[]).length+" тестов";var t=se("text",{class:"title",x:10},g);renderTitle(t,n.label);var q=se("text",{class:"path",x:10,y:69},g);q.textContent=n.path.length>34?n.path.slice(0,33)+"…":n.path;g.onpointerdown=function(ev){ev.stopPropagation();g.setPointerCapture(ev.pointerId);drag={id:n.id,x:ev.clientX,y:ev.clientY,p:{x:pos.get(n.id).x,y:pos.get(n.id).y},m:false}};g.onpointermove=function(ev){if(!drag||drag.id!==n.id)return;var dx=(ev.clientX-drag.x)/tr.k,dy=(ev.clientY-drag.y)/tr.k;if(Math.abs(dx)+Math.abs(dy)>3)drag.m=true;var np={x:drag.p.x+dx,y:drag.p.y+dy};pos.set(n.id,np);g.setAttribute("transform","translate("+np.x+" "+np.y+")");redraw()};g.onpointerup=function(){if(!drag)return;var moved=drag.m;drag=null;if(!moved){selected=n.id;flowId=null;document.getElementById("flow").value="";showNode(n);state()}};nels.set(n.id,g)})}
+function draw(){bOrder.forEach(function(b){se("rect",{class:"boundary",x:bx[b],y:22,width:bw[b],height:806,rx:14},bl);var t=se("text",{class:"boundary-title",x:bx[b]+13,y:44},bl);t.textContent=bTitle[b]});d.edges.forEach(function(e){var g=se("g",{},elayer),line=se("path",{class:"edge",d:path(e)},g),hit=se("path",{class:"hit",d:path(e)},g);hit.onclick=function(ev){ev.stopPropagation();selected=null;flowId=null;document.getElementById("flow").value="";showEdge(e);state()};eels.push({e:e,line:line,hit:hit})});d.nodes.forEach(function(n){var p=pos.get(n.id),g=se("g",{class:"node","data-id":n.id,transform:"translate("+p.x+" "+p.y+")",style:"--c:"+colors[n.type]},nl);se("rect",{class:"card",width:W,height:H},g);se("rect",{class:"band",width:W,height:19},g);var b=se("text",{class:"badge",x:10,y:13},g);b.textContent=(typeRu[n.type]||n.type).toUpperCase();var tc=se("text",{class:"tests",x:W-10,y:13,"text-anchor":"end"},g);tc.textContent=countLabel((n.tests||[]).length,"тест","теста","тестов");var t=se("text",{class:"title",x:10},g);renderTitle(t,n.label);var q=se("text",{class:"path",x:10,y:69},g);q.textContent=n.path.length>34?n.path.slice(0,33)+"…":n.path;g.onpointerdown=function(ev){ev.stopPropagation();g.setPointerCapture(ev.pointerId);drag={id:n.id,x:ev.clientX,y:ev.clientY,p:{x:pos.get(n.id).x,y:pos.get(n.id).y},m:false}};g.onpointermove=function(ev){if(!drag||drag.id!==n.id)return;var dx=(ev.clientX-drag.x)/tr.k,dy=(ev.clientY-drag.y)/tr.k;if(Math.abs(dx)+Math.abs(dy)>3)drag.m=true;var np={x:drag.p.x+dx,y:drag.p.y+dy};pos.set(n.id,np);g.setAttribute("transform","translate("+np.x+" "+np.y+")");redraw()};g.onpointerup=function(){if(!drag)return;var moved=drag.m;drag=null;if(!moved){selected=n.id;flowId=null;document.getElementById("flow").value="";showNode(n);state()}};nels.set(n.id,g)})}
 function reach(id,rev){var seen=new Set(),stack=[id];while(stack.length){var cur=stack.pop();d.edges.forEach(function(e){var n=rev?(e.to===cur?e.from:null):(e.from===cur?e.to:null);if(n&&n!==id&&!seen.has(n)){seen.add(n);stack.push(n)}})}return seen}
 function flowEdge(e,f){for(var i=0;i<f.steps.length-1;i++)if(f.steps[i]===e.from&&f.steps[i+1]===e.to)return true;return false}
 function state(){var up=selected?reach(selected,true):new Set(),down=selected?reach(selected,false):new Set(),f=flowId?d.flows.find(function(x){return x.id===flowId}):null,fn=new Set(f?f.steps:[]);d.nodes.forEach(function(n){var g=nels.get(n.id),hay=(n.label+" "+n.path+" "+n.role+" "+n.id).toLowerCase(),match=!query||hay.indexOf(query)>=0;g.setAttribute("class","node");g.classList.toggle("hide",hidden.has(n.type));g.classList.toggle("selected",selected===n.id);g.classList.toggle("upstream",up.has(n.id));g.classList.toggle("downstream",down.has(n.id));g.classList.toggle("in-flow",fn.has(n.id));g.classList.toggle("search",!!query&&match);g.classList.toggle("dim",(!match&&!!query)||(selected&&selected!==n.id&&!up.has(n.id)&&!down.has(n.id))||(f&&!fn.has(n.id)))});eels.forEach(function(o){var e=o.e,hide=hidden.has(map.get(e.from).type)||hidden.has(map.get(e.to).type);o.line.setAttribute("class","edge");o.line.classList.toggle("hide",hide);o.hit.style.display=hide?"none":"";if(f){o.line.classList.add(flowEdge(e,f)?"flow":"dim")}else if(selected){if(e.to===selected||up.has(e.from)&&up.has(e.to))o.line.classList.add("up");else if(e.from===selected||down.has(e.from)&&down.has(e.to))o.line.classList.add("down");else o.line.classList.add("dim")}})}
@@ -1587,7 +1864,7 @@ function controls(){var types=document.getElementById("types");Object.keys(color
 function apply(){view.setAttribute("transform","translate("+tr.x+" "+tr.y+") scale("+tr.k+")")}function zoom(q,x,y){var old=tr.k,n=Math.max(.35,Math.min(2.5,old*q));tr.x=x-(x-tr.x)*n/old;tr.y=y-(y-tr.y)*n/old;tr.k=n;apply()}function fit(){tr={x:0,y:0,k:1};apply()}
 svg.onwheel=function(ev){ev.preventDefault();var r=svg.getBoundingClientRect();zoom(ev.deltaY<0?1.12:.89,ev.clientX-r.left,ev.clientY-r.top)};svg.onpointerdown=function(ev){if(ev.target.closest&&ev.target.closest(".node"))return;svg.setPointerCapture(ev.pointerId);pan={x:ev.clientX,y:ev.clientY,tx:tr.x,ty:tr.y};svg.classList.add("pan")};svg.onpointermove=function(ev){if(!pan)return;tr.x=pan.tx+ev.clientX-pan.x;tr.y=pan.ty+ev.clientY-pan.y;apply()};svg.onpointerup=function(){pan=null;svg.classList.remove("pan")};
 document.getElementById("search").oninput=function(ev){query=ev.target.value.trim().toLowerCase();state()};document.getElementById("zin").onclick=function(){zoom(1.2,svg.clientWidth/2,svg.clientHeight/2)};document.getElementById("zout").onclick=function(){zoom(.83,svg.clientWidth/2,svg.clientHeight/2)};document.getElementById("fit").onclick=fit;document.getElementById("reset").onclick=function(){selected=null;flowId=null;query="";hidden.clear();document.getElementById("search").value="";document.getElementById("flow").value="";document.querySelectorAll(".types button").forEach(function(b){b.classList.remove("off")});layout();nels.forEach(function(g,id){var p=pos.get(id);g.setAttribute("transform","translate("+p.x+" "+p.y+")")});redraw();fit();empty();state()};
-document.getElementById("generated").textContent=d.generated_at;document.getElementById("commit").textContent=d.generated_from_commit.slice(0,12);document.getElementById("nc").textContent=d.nodes.length+" модулей";document.getElementById("ec").textContent=d.edges.length+" связей";document.getElementById("fc").textContent=d.flows.length+" потоков";
+document.getElementById("generated").textContent=d.generated_at;document.getElementById("commit").textContent=d.generated_from_commit.slice(0,12);document.getElementById("nc").textContent=countLabel(d.nodes.length,"модуль","модуля","модулей");document.getElementById("ec").textContent=countLabel(d.edges.length,"связь","связи","связей");document.getElementById("fc").textContent=countLabel(d.flows.length,"поток","потока","потоков");
 layout();draw();controls();empty();state();
 })();
 </script>
