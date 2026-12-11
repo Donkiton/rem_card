@@ -20,12 +20,17 @@
   <a href="https://donkiton.github.io/rem_card/codemap/codemap.html"><img src="../assets/readme/remcard-workflow.zh-CN.svg" width="100%" alt="医生、护士和手术室通过共享数据文件夹协作，使用医疗数据库、设置与备份"></a>
 </p>
 
-RemCard 是基于 <strong>PySide6</strong> 的桌面应用，使用共享数据文件夹。工作站常规使用不需要单独的 Web 服务器。主要数据流为<strong>界面 → 服务 → DAO → SQLite</strong>。
+RemCard 是基于 <strong>PySide6</strong> 的桌面应用，使用共享数据文件夹。工作站常规使用不需要单独的 Web 服务器。应用分层为<strong>界面 → 服务 → DAO → SQLite</strong>。
 
-1. <strong>保存。</strong> 界面将变更提交到写入队列。控制器取得文件锁并执行事务；只有中央数据库完成 `COMMIT` 后，才会确认保存成功。草稿或排队本身并不意味着数据已保存。
+### 联网模式下的医生和护士工作站
+
+1. <strong>保存。</strong> RemCard 先将临床操作指令写入当前电脑上受保护的本地日志，再在后台将其应用到共享数据库。数据变更和带有指令 ID 的回执在同一事务中写入。只有 `COMMIT` 成功后，才能确认保存完成。
 2. <strong>更新其他工作站。</strong> 触发器在同一事务中将通知写入 `change_log`。`DataUpdateMonitor` 检测变更，`SyncCoordinator` 使过期数据失效，随后工作站重新读取所需快照。计算机之间不传输缓存文件。
 3. <strong>快速读取。</strong> `ReadCoordinator`、快照和本地缓存加快显示。首次本地副本通过 SQLite Backup API 创建，之后将少量变更应用于另一个本地候选副本。候选副本通过检查后，以原子方式替换旧副本；超出限制或不兼容时，执行完整复制。副本仅用于读取。如果其版本低于所需版本，读取将切换至中央数据库。中央数据库完成 `COMMIT` 后的记录始终是临床数据的权威来源。
 4. <strong>响应速度。</strong> 快照加载、网络写入、分析和 PDF 生成均使用后台任务。延迟返回的结果在应用于当前打开的患者或所选时段前会经过检查。
+5. <strong>恢复。</strong> 下次登录时，RemCard 会将未完成的指令与共享数据库中的回执进行核对。如果保存成功后未收到响应，回执可防止重复写入。详见[故障恢复步骤](../exit_recovery.md)（俄语）。
+
+在[重症监护病区应急模式](../emergency_runbook.md)下，医生和护士使用独立的本地数据库，确认后再转移数据。[手术室](../operblock-local-first.md)始终在当前电脑上记录手术过程。释放手术台后，系统会在后台将已结束的病例传送到共享档案库。
 
 ### 实现位置
 
@@ -44,9 +49,9 @@ RemCard 是基于 <strong>PySide6</strong> 的桌面应用，使用共享数据�
 
 <p align="center">
   <a href="https://donkiton.github.io/rem_card/codemap/codemap.html"><strong>打开 RemCard 交互式架构图 →</strong></a><br>
-  <sub>24 个主要模块 · 48 条已验证的关系 · 6 条端到端流程</sub>
+  <sub>26 个主要模块 · 54 条已验证的关系 · 8 条端到端流程</sub>
 </p>
 
-架构图于 <strong>2026 年 9 月 23 日</strong>更新，反映统一应用架构：`run_remcard.py` 启动、角色选择、数据库准入、后台检查、会话结束、读取副本和完整更新。它概览主要组件，并非列出每个文件；对应的源码提交标注在图中。点击模块可查看其传入和传出关系、相关测试、源码路径以及作为依据的代码符号。还可以选择端到端场景、搜索组件、筛选模块类型、缩放与拖动图形。
+选择流程即可跟踪医生保存医嘱、护士记录执行情况或故障后核对回执的过程。其他流程展示了第二台电脑如何更新数据，以及如何传送已结束的手术病例。架构图以 2026 年 9 月 23 日的快照为基础，根据 5.2.2 版代码更新了相关流程。点击模块可查看关联、源文件和测试。
 
 架构图完全在浏览器中运行，不向外部服务器发送数据。可核验的原始数据见 [`codemap.json`](../codemap/codemap.json)，独立 HTML 版本见 [`codemap.html`](../codemap/codemap.html)。

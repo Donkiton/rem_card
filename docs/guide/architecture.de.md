@@ -20,12 +20,17 @@
   <a href="https://donkiton.github.io/rem_card/codemap/codemap.html"><img src="../assets/readme/remcard-workflow.de.svg" width="100%" alt="Ärztlicher Arbeitsplatz, Pflege und OP nutzen einen gemeinsamen Datenordner mit medizinischer Datenbank, Einstellungen und Sicherungen"></a>
 </p>
 
-RemCard ist eine **PySide6**-Desktopanwendung mit einem gemeinsamen Datenordner. Die gemeinsame SQLite-Datenbank liegt im lokalen Netzwerk der Organisation. Für den regulären Betrieb der Arbeitsplätze wird kein separater Webserver benötigt. Der Hauptpfad lautet **Oberfläche → Dienste → DAO → SQLite**.
+RemCard ist eine **PySide6**-Desktopanwendung mit einem gemeinsamen Datenordner. Die gemeinsame SQLite-Datenbank liegt im lokalen Netzwerk der Organisation. Für den regulären Betrieb der Arbeitsplätze wird kein separater Webserver benötigt. Die Anwendung gliedert sich in **Oberfläche → Dienste → DAO → SQLite**.
 
-1. **Speichern.** Die Oberfläche übergibt eine Änderung an die Schreibwarteschlange. Der Controller erwirbt eine Dateisperre und führt eine Transaktion aus; erfolgreiches Speichern wird erst nach `COMMIT` in der zentralen Datenbank bestätigt. Ein Entwurf oder ein Eintrag in der Warteschlange bedeutet für sich genommen noch nicht, dass die Daten gespeichert sind.
+### Ärztlicher Dienst und Pflege im Netzwerkbetrieb
+
+1. **Speichern.** RemCard erfasst den klinischen Auftrag zunächst in einem geschützten Journal auf dem eigenen PC und führt ihn im Hintergrund in der gemeinsamen Datenbank aus. Eine Transaktion speichert die Änderung und die Quittung mit der Auftrags-ID. Erst der erfolgreiche `COMMIT` bestätigt die Speicherung.
 2. **Aktualisierung anderer Arbeitsplätze.** Trigger schreiben in derselben Transaktion Benachrichtigungen in `change_log`. `DataUpdateMonitor` erkennt Änderungen, `SyncCoordinator` verwirft veraltete Daten, und der Arbeitsplatz liest den benötigten Snapshot erneut ein. Cache-Dateien werden nicht zwischen Rechnern übertragen.
 3. **Schneller Lesezugriff.** `ReadCoordinator`, Snapshots und ein lokaler Cache beschleunigen die Anzeige. Die erste lokale Replik entsteht über die SQLite Backup API; danach werden kleine Änderungen auf eine separate lokale Kandidatenkopie angewendet. Diese wird geprüft und ersetzt die bisherige Kopie atomar; bei Überschreitung von Grenzwerten oder Inkompatibilität erfolgt eine vollständige Kopie. Die Replik dient ausschließlich dem Lesen. Liegt ihre Version hinter dem erforderlichen Stand zurück, wird aus der zentralen Datenbank gelesen. Maßgeblich für klinische Daten bleibt der zentrale Datensatz nach `COMMIT`.
 4. **Reaktionsfähigkeit.** Das Laden von Snapshots, Schreibvorgänge über das Netzwerk, Analysen und PDF-Erstellung nutzen Hintergrundaufgaben. Verspätete Ergebnisse werden geprüft, bevor sie auf den geöffneten Patienten oder den ausgewählten Zeitraum angewendet werden.
+5. **Wiederherstellung.** Bei der nächsten Anmeldung gleicht RemCard offene Aufträge mit den Quittungen in der gemeinsamen Datenbank ab. Geht die Antwort nach dem Speichern verloren, verhindert die Quittung einen doppelten Eintrag. Siehe [Vorgehen bei Störungen](../exit_recovery.md) (auf Russisch).
+
+Im [Notfallbetrieb der Intensivstation](../emergency_runbook.md) arbeiten Ärzte und Pflegekräfte mit einer eigenen lokalen Datenbank und bestätigen die Übertragung. Im [OP](../operblock-local-first.md) wird das Protokoll immer auf dem jeweiligen PC geführt. Nach Freigabe des OP-Tisches wird der abgeschlossene Fall im Hintergrund ins gemeinsame Archiv übertragen.
 
 ### Wo sich die Implementierung befindet
 
@@ -44,9 +49,9 @@ Der ausführliche [Vertrag zur maßgeblichen Datenquelle und Synchronisierung](.
 
 <p align="center">
   <a href="https://donkiton.github.io/rem_card/codemap/codemap.html"><strong>Interaktive RemCard-Karte öffnen →</strong></a><br>
-  <sub>24 Hauptmodule · 48 belegte Verbindungen · 6 durchgängige Abläufe</sub>
+  <sub>26 Hauptmodule · 54 belegte Verbindungen · 8 durchgängige Abläufe</sub>
 </p>
 
-Die Karte wurde am **23. September 2026** für die Architektur der gemeinsamen Anwendung aktualisiert: Start über `run_remcard.py`, Rollenauswahl, Datenbankzulassung, Hintergrundprüfung, Sitzungsende, Lesereplik und vollständiges Update. Sie zeigt die Hauptkomponenten und ist kein Verzeichnis sämtlicher Dateien; der zugrunde liegende Commit ist auf der Karte angegeben. Ein Klick auf ein Modul zeigt eingehende und ausgehende Verbindungen, zugehörige Tests, Quellpfade und die als Belege dienenden Symbole. Außerdem lassen sich durchgängige Abläufe auswählen, Komponenten suchen, Modultypen filtern sowie die Darstellung vergrößern, verkleinern und verschieben.
+Wählen Sie einen Ablauf, um das Speichern von Anordnungen, eine Bestätigung durch die Pflege oder die Wiederherstellung nach einer Störung zu verfolgen. Weitere Abläufe zeigen die Aktualisierung auf einem zweiten PC und die Übertragung abgeschlossener OP-Fälle. Der Stand vom 23. September 2026 wurde anhand von Version 5.2.2 punktuell ergänzt. Ein Klick auf ein Modul zeigt Verbindungen, Quelldateien und Tests.
 
 Die Karte läuft vollständig im Browser und sendet keine Daten an einen externen Server. Die überprüfbaren Ausgangsdaten stehen in [`codemap.json`](../codemap/codemap.json), die eigenständige HTML-Version in [`codemap.html`](../codemap/codemap.html).
