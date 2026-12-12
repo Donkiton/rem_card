@@ -145,6 +145,31 @@ def read_scoped_snapshot(method):
     return wrapper
 
 
+def _finalize_notification_cursor(payload, admission_id):
+    """Только однозначное уведомление о локальном сохранении одной карты."""
+    if (not payload.get("forced") or payload.get("gap_detected")
+            or (payload.get("sync_actions") or {}).get("full_refresh_required")):
+        return 0
+    sources = list(payload.get("force_sources") or [])
+    if payload.get("force_source"):
+        sources.append(payload["force_source"])
+    if not sources or any(source != f"orders_finalize:{admission_id}" for source in sources):
+        return 0
+    changes = payload.get("changes") or []
+    try:
+        cursor = int(payload.get("last_change_id") or 0)
+        if changes and all(
+            change.get("entity_name") in {"orders", "administrations"}
+            and int(change.get("admission_id") or 0) == admission_id
+            and 0 < int(change.get("id") or 0) <= cursor
+            for change in changes
+        ) and any(int(change["id"]) == cursor for change in changes):
+            return cursor
+    except (TypeError, ValueError):
+        pass
+    return 0
+
+
 class RemCardService(QObject):
     """Р¤Р°СЃР°Рґ, РѕР±СЉРµРґРёРЅСЏСЋС‰РёР№ РІСЃРµ РїРѕРґСЃРµСЂРІРёСЃС‹ РґР»СЏ СѓРґРѕР±СЃС‚РІР° РёСЃРїРѕР»СЊР·РѕРІР°РЅРёСЏ РІ UI."""
 
@@ -330,9 +355,11 @@ class RemCardService(QObject):
                     }
                     if admission_ids:
                         for admission_id in admission_ids:
+                            cursor = _finalize_notification_cursor(payload, admission_id)
                             coordinator.invalidate_orders_for_admission(
                                 admission_id,
                                 reason="change_log_orders",
+                                finalize_cursor=cursor,
                             )
                     else:
                         coordinator.invalidate_all_orders(reason="unscoped_change_log_orders")

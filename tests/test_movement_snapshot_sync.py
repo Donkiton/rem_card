@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QObject, Signal, QCoreApplication, QEvent, QTime, QTimer
-from PySide6.QtWidgets import QApplication, QDateTimeEdit, QDialog, QLineEdit, QVBoxLayout
+from PySide6.QtWidgets import QWidget, QApplication, QDateTimeEdit, QDialog, QLineEdit, QVBoxLayout
 
 from rem_card.data.dto.remcard_dto import PatientStatus, PatientStatusEventDTO
 from rem_card.app.sqlite_shared import SQLiteTransactionCleanupError
@@ -208,8 +208,12 @@ def test_recovery_bed_transfer_submits_after_dialog_closes_and_keeps_unknown_out
     recorded = []
     queue = SimpleNamespace(enqueue_write=lambda **request: recorded.append(request))
     status_service = PatientStatusService(SimpleNamespace(db=None), data_service=queue)
-    status_service.get_admission_outcome_context = lambda _admission: {"revision": 9}
-    status_service.get_current_status = lambda _admission: SimpleNamespace(id=1, revision=4)
+    def load_form(admission_id, shift, reference, *, force_central):
+        assert admission_id == 7 and shift is None and force_central
+        assert threading.current_thread() is not threading.main_thread()
+        return {"revision": 9}, {}, SimpleNamespace(id=1, revision=4)
+
+    status_service.load_outcome_form = load_form
     service = SimpleNamespace(status_service=status_service)
     patient = SimpleNamespace(id=7)
     notices = []
@@ -228,9 +232,13 @@ def test_recovery_bed_transfer_submits_after_dialog_closes_and_keeps_unknown_out
     monkeypatch.setattr(recovery_bed_status_actions, "TransferOutcomeDialog", Dialog)
     monkeypatch.setattr(recovery_bed_status_actions.CustomMessageBox, "information", lambda *_args: None)
     monkeypatch.setattr(recovery_bed_status_actions.CustomMessageBox, "warning", lambda *args: notices.append(args[-1]))
-    assert recovery_bed_status_actions.open_recovery_transfer_dialog(None, service, patient, lambda: refreshed.append(True))
+    owner = QWidget()
+    assert recovery_bed_status_actions.open_recovery_transfer_dialog(owner, service, patient, lambda: refreshed.append(True))
+    assert not recorded
+    assert owner._dialog_preparation.worker.wait(2000)
+    app.processEvents()
     assert recorded[:2] == ["opened", "closed"]
-    assert not recovery_bed_status_actions.open_recovery_transfer_dialog(None, service, patient)
+    assert not recovery_bed_status_actions.open_recovery_transfer_dialog(owner, service, patient)
     assert len(recorded) == 3
     error = SQLiteTransactionCleanupError("test unknown outcome")
     recorded[2]["on_settled"]("unknown", error)
@@ -514,3 +522,40 @@ def test_outcome_refreshes_conflicting_revisions_without_losing_form_input(secto
     assert [request["expected_active_revision"] for _, request in requests] == [0, 2]
     assert all(request["admission_details"] == payload["admission_details"] for _, request in requests)
     assert "подтвердите" in notices[0]
+
+
+@pytest.mark.parametrize("change", ["row", "bed", "service", "pending", "closed", "stale_status", "missing"])
+def test_transfer_drops_late_or_inconsistent_context(change, app, monkeypatch):
+    owner = QWidget()
+    patient = SimpleNamespace(id=7, bed_number="R1")
+    owner._rows_by_admission_id = {7: SimpleNamespace(patient=patient)}
+    pending = []
+    opened, notices = [], []
+    context = {"id": 7, "current_status_id": 2, "current_status_revision": 4}
+    if change == "missing":
+        context = {}
+    event = SimpleNamespace(id=2, revision=5 if change == "stale_status" else 4)
+    status = SimpleNamespace(
+        load_outcome_form=lambda *a, **k: (context, {}, event),
+        is_transfer_pending=lambda _: bool(pending),
+    )
+    owner.remcard_service = service = SimpleNamespace(status_service=status)
+    monkeypatch.setattr(recovery_bed_status_actions, "TransferOutcomeDialog", lambda *a: opened.append(a))
+    monkeypatch.setattr(recovery_bed_status_actions.CustomMessageBox, "warning", lambda *a: notices.append(a))
+    assert recovery_bed_status_actions.open_recovery_transfer_dialog(owner, service, patient)
+    assert not recovery_bed_status_actions.open_recovery_transfer_dialog(owner, service, patient)
+    task = owner._dialog_preparation
+    assert task.worker.wait(2000)
+    if change == "row":
+        owner._rows_by_admission_id.clear()
+    elif change == "bed":
+        patient.bed_number = "R2"
+    elif change == "service":
+        owner.remcard_service = None
+    elif change == "pending":
+        pending.append(True)
+    elif change == "closed":
+        owner.close()
+    app.processEvents()
+    assert not opened and owner._dialog_preparation is None
+    assert bool(notices) == (change in {"stale_status", "missing"})

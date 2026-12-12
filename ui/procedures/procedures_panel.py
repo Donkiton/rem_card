@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (
 
 from rem_card.data.dto.procedures_dto import ProcedureType
 from rem_card.services.clinical_write import clinical_write
-from rem_card.ui.procedures.procedure_editor_dialog import ProcedureEditorDialog
+from rem_card.ui.procedures.procedure_editor_dialog import ProcedureEditorDialog, prepare_procedure_editor
+from rem_card.ui.shared.dialog_preparation import DialogPreparation
 from rem_card.ui.procedures.procedure_pdf_worker import ProcedurePdfWorker
 from rem_card.ui.procedures.procedures_list_widget import ProceduresListWidget
 from rem_card.ui.shared.async_call import AsyncCallThread
@@ -167,6 +168,9 @@ class ProceduresPanel(QWidget):
             return
         self._resolve_runtime_context()
         context = self._normalized_context()
+        pending = getattr(self, "_dialog_preparation", None)
+        if pending is not None and (context is None or self._editor_key != (id(context[0]), context[1])):
+            pending.discard()
         if context is None:
             self._refresh_generation += 1
             self._pending_refresh = None
@@ -318,19 +322,36 @@ class ProceduresPanel(QWidget):
         self._open_editor(procedure_id=procedure_id, procedure_type=ProcedureType.CVC.value)
 
     def _open_editor(self, *, procedure_id, procedure_type: str):
-        try:
-            dialog = ProcedureEditorDialog(
-                self.remcard_service,
-                int(self.admission_id),
-                procedure_id=procedure_id,
-                procedure_type=procedure_type,
-                parent=self,
-            )
-            dialog.exec()
-        except Exception as exc:
-            CustomMessageBox.warning(self, "Процедуры", str(exc))
-        finally:
-            self.refresh(invalidate=True)
+        context = self._normalized_context()
+        if self._is_closing or not context or getattr(self, "_dialog_preparation", None):
+            return
+        service, admission_id = context
+        self._editor_key = (id(service), admission_id)
+
+        def current():
+            self._resolve_runtime_context()
+            selected = self._normalized_context()
+            return bool(not self._is_closing and selected and selected[0] is service and selected[1] == admission_id)
+
+        def ready(prepared):
+            if not current():
+                return
+            dialog = ProcedureEditorDialog(service, admission_id, prepared=prepared, parent=self)
+            try:
+                dialog.exec()
+            finally:
+                if current():
+                    self.refresh(invalidate=True)
+
+        def failed(exc):
+            if current():
+                CustomMessageBox.warning(self, "Процедуры", str(exc))
+
+        DialogPreparation.start_read(
+            self, "Процедуры",
+            lambda: prepare_procedure_editor(service, admission_id, procedure_id, procedure_type),
+            ready, failed,
+        )
 
     def _print_protocol_from_list(self, procedure_id: int):
         if not self._is_current_action(procedure_id):

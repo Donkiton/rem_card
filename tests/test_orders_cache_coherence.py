@@ -173,7 +173,7 @@ class _InvalidationSpy:
         self.admissions = []
         self.invalidate_all_reasons = []
 
-    def invalidate_orders_for_admission(self, admission_id, *, reason, shift_date=None):
+    def invalidate_orders_for_admission(self, admission_id, *, reason, shift_date=None, finalize_cursor=0):
         self.admissions.append((admission_id, reason, shift_date))
 
     def invalidate_all_orders(self, *, reason):
@@ -896,3 +896,75 @@ def test_full_orders_publication_is_fenced_at_store(retirement, force_refresh, m
     if retirement == "supersede":
         with coordinator._orders_refresh_lock:
             assert coordinator._orders_active_refreshes[context.cache_key()]["request_id"] == "replacement"
+
+
+@pytest.mark.parametrize("event", [
+    "echo", "newer", "unscoped", "gap", "mixed", "unknown_id", "full_refresh", "other_source",
+    "no_confirmation", "old_snapshot", "nurse", "incomplete",
+])
+def test_post_finalize_only_coalesces_proven_commit_echo(event):
+    from rem_card.services.sync_coordinator import SyncCoordinator
+
+    started = threading.Event()
+    release = threading.Event()
+    result = []
+    errors = []
+
+    class Service:
+        def build_orders_snapshot(self, admission_id, shift_date, **kwargs):
+            started.set()
+            assert release.wait(3)
+            return _snapshot(admission_id, shift_date, 99 if event == "old_snapshot" else 100)
+
+    coordinator = ReadCoordinator(Service())
+    facade = RemCardService.__new__(RemCardService)
+    facade.read_coordinator = coordinator
+    facade._vitals = SimpleNamespace(invalidate_cache=lambda: None)
+    facade._patients = SimpleNamespace(invalidate_outcome_release_schedule=lambda: None)
+    nurse = _context(coordinator)
+    context = coordinator.make_orders_context(
+        source_db="live", admission_id=17, shift_date=SHIFT,
+        role="nurse" if event == "nurse" else "doctor", mode="live", variant="committed",
+    )
+    _seed_context(coordinator, nurse, 90)
+    coordinator.invalidate_tab(context, "save")
+
+    def read():
+        try:
+            result.append(coordinator.load_orders_tab(
+                context, source="post_finalize", force_refresh=True,
+                committed_change_id=0 if event == "no_confirmation" else 100,
+            ))
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    try:
+        assert started.wait(3)
+        version = 101 if event == "newer" else 100
+        changes = [{"admission_id": 17, "entity_name": "orders", "id": version}]
+        if event == "incomplete":
+            changes[0]["id"] = 99
+        if event == "unknown_id":
+            changes[0].pop("id")
+        if event == "mixed":
+            changes.append({"admission_id": 17, "entity_name": "administrations", "id": 101})
+        payload = SyncCoordinator.classify({
+            "forced": True, "force_sources": ["orders_finalize:18" if event == "other_source" else "orders_finalize:17"],
+            "gap_detected": event == "gap", "last_change_id": version,
+            "reason": "manual_refresh" if event == "full_refresh" else "",
+            "changes": [] if event == "unscoped" else changes, "changed_entities": ["orders"],
+        })
+        facade._handle_data_changes_for_cache(payload)
+    finally:
+        release.set()
+        thread.join(3)
+    assert not thread.is_alive()
+    assert coordinator.get_cached_tab(nurse) is None
+    if event == "echo":
+        assert not errors and result[0]["version"] == 100
+        assert coordinator.get_cached_tab(context)["version"] == 100
+    else:
+        assert not result and len(errors) == 1 and isinstance(errors[0], OrdersRefreshCancelled)
+        assert coordinator.get_cached_tab(context) is None

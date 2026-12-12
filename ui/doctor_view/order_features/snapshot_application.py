@@ -256,6 +256,7 @@ class SnapshotApplicationMixin:
             self._clear_local_cell_draft_guard()
             self._apply_rebased_draft(snapshot, *reconciled)
         self._post_finalize_projection_pending = False
+        self._post_finalize_change_id = 0
         legacy_preflight_detected = bool(
             snapshot.get("only_committed", False)
             and snapshot.get("has_any_draft", False)

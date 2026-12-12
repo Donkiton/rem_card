@@ -620,3 +620,85 @@ def test_nurse_partial_operblock_viewer_cleanup_is_non_navigating_and_single_clo
     assert viewer.shutdown_calls == 1
     assert viewer.deleted
     assert db_manager.close_calls == 1
+
+
+def test_statistics_resolves_files_in_worker_with_frozen_archive_selection(tmp_path, monkeypatch):
+    import threading
+
+    app = application()
+    started, release = threading.Event(), threading.Event()
+    calls, results = [], []
+    original = tmp_path / "original.db"
+    original.touch()
+    other = tmp_path / "other.db"
+    other.touch()
+
+    class Service(_PatientService):
+        def get_archive_db_paths_for_period(self, start, end):
+            calls.append((threading.get_ident(), start, end))
+            started.set()
+            assert release.wait(3)
+            raise OSError("fallback")
+
+    archive = ArchiveWidget(Service(), fixed_source_mode=ARCHIVE_MODE_RAO, embedded=True)
+    archive.filtered_patients = [{"source_db_path": str(original)}]
+    page = ArchiveStatisticsPage(source_mode="rao", archive_page=archive)
+    monkeypatch.setattr(page, "_build_workspace_snapshot", lambda **kw: results.append(kw["archive_paths"]))
+    try:
+        page.refresh_analysis()
+        assert started.wait(1)
+        assert calls[0][0] != threading.get_ident()
+        assert calls[0][1].endswith(" 00:00:00") and calls[0][2].endswith(" 23:59:59")
+        archive.filtered_patients[0]["source_db_path"] = str(other)
+        release.set()
+        assert page._worker.wait(2000)
+        app.processEvents()
+        assert results == [[str(original)]]
+    finally:
+        release.set()
+        page.shutdown()
+        archive.close()
+
+
+def test_statistics_comparison_resolves_both_periods_off_gui_and_stops_on_shutdown(monkeypatch):
+    import threading
+
+    app = application()
+    started, release = threading.Event(), threading.Event()
+    calls, messages = [], []
+
+    def lookup(start, end):
+        calls.append((threading.get_ident(), start, end))
+        started.set()
+        assert release.wait(3)
+        return [start]
+
+    page = ArchiveStatisticsPage(
+        source_mode="rao", remcard_service=SimpleNamespace(db_manager=object()),
+        archive_page=SimpleNamespace(get_analytics_db_paths=lookup),
+    )
+    page.analytics_workspace.selected_metric = SimpleNamespace(definition=SimpleNamespace(id="test"))
+    monkeypatch.setattr(page, "_build_comparison_message", lambda **kw: messages.append(kw) or "ready")
+    try:
+        release.set()
+        page._compare_selected_metric()
+        assert page._comparison_worker.wait(2000)
+        app.processEvents()
+        assert len(calls) == 2 and calls[0][1] != calls[1][1]
+        assert all(tid != threading.get_ident() for tid, *_ in calls)
+        assert messages[0]["current_paths"] == [calls[0][1]]
+        assert messages[0]["previous_paths"] == [calls[1][1]]
+        assert page.analytics_workspace.kpi.toPlainText() == "ready"
+        started.clear()
+        release.clear()
+        page._compare_selected_metric()
+        assert started.wait(1)
+        page.shutdown()
+        release.set()
+        assert page._comparison_worker.wait(2000)
+        app.processEvents()
+        assert len(calls) == 3 and len(messages) == 1
+    finally:
+        release.set()
+        page.shutdown()
+        page.close()

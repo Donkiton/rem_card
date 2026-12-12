@@ -46,6 +46,7 @@ class DraftManagementMixin:
         self._last_applied_snapshot_signature = None
         self._legacy_central_draft_detected = False
         self._post_finalize_projection_pending = False
+        self._post_finalize_change_id = 0
         self._submitted_local_draft = None
         self._submitted_local_draft_operation = None
         self._queued_local_draft = None
@@ -810,6 +811,7 @@ class DraftManagementMixin:
             self._last_applied_snapshot_signature = None
             if isinstance(result, dict) and "committed_change_id" in result:
                 self._post_finalize_projection_pending = True
+                self._post_finalize_change_id = int(result["committed_change_id"])
                 self._last_polled_change_id = max(self._last_polled_change_id, int(result["committed_change_id"]))
                 self._last_polled_context_key = self._current_context_key()
                 self._snapshot_stale = True

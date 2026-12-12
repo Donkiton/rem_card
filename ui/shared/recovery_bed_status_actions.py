@@ -12,6 +12,7 @@ from rem_card.services.write_dispatch import service_write_failure_state
 from rem_card.ui.rem_card_sectors.outcome_dialogs import TransferOutcomeDialog
 from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
+from rem_card.ui.shared.dialog_preparation import DialogPreparation
 
 
 def open_recovery_transfer_dialog(parent, remcard_service, patient, on_finished: Callable[[], None] | None = None) -> bool:
@@ -26,19 +27,61 @@ def open_recovery_transfer_dialog(parent, remcard_service, patient, on_finished:
         CustomMessageBox.information(parent, "Перевод", "Перевод пациента уже сохраняется.")
         return False
 
-    try:
-        context = status_service.get_admission_outcome_context(admission_id)
-        current_event = status_service.get_current_status(admission_id)
-    except Exception as exc:
-        CustomMessageBox.warning(parent, "Перевод", f"Не удалось загрузить данные госпитализации: {exc}")
-        return False
+    rows = getattr(parent, "_rows_by_admission_id", None)
+    row = rows.get(admission_id) if rows is not None else None
+    bed = getattr(patient, "bed_number", None)
 
+    def current():
+        if getattr(parent, "remcard_service", remcard_service) is not remcard_service:
+            return False
+        if remcard_service.status_service is not status_service:
+            return False
+        if rows is not None:
+            current_row = parent._rows_by_admission_id.get(admission_id)
+            if row is None or current_row is not row or getattr(row.patient, "bed_number", None) != bed:
+                return False
+        return not (callable(is_pending) and is_pending(admission_id))
+
+    def load():
+        loader = getattr(status_service, "load_outcome_form", None)
+        if callable(loader):
+            context, _, event = loader(admission_id, None, datetime.now(), force_central=True)
+        else:
+            context = status_service.get_admission_outcome_context(admission_id)
+            event = status_service.get_current_status(admission_id)
+        if not context or context.get("id", admission_id) != admission_id:
+            raise ValueError("Госпитализация не найдена.")
+        if event and getattr(event, "admission_id", admission_id) != admission_id:
+            raise ValueError("Статус относится к другой госпитализации.")
+        if "current_status_id" in context and (
+            context["current_status_id"] != getattr(event, "id", None)
+            or context.get("current_status_revision") != getattr(event, "revision", None)
+        ):
+            raise ValueError("Статус изменился во время загрузки. Откройте перевод повторно.")
+        return context, event
+
+    def ready(data):
+        if current():
+            _show_transfer_dialog(parent, remcard_service, admission_id, *data, on_finished, current)
+
+    def failed(exc):
+        if current():
+            CustomMessageBox.warning(parent, "Перевод", f"Не удалось загрузить данные госпитализации: {exc}")
+
+    return DialogPreparation.start_read(parent, "Перевод", load, ready, failed)
+
+
+def _show_transfer_dialog(parent, remcard_service, admission_id, context, current_event, on_finished, current):
+    status_service = remcard_service.status_service
     expected_active_event_id = int(current_event.id) if current_event else EXPECTED_ABSENT
     expected_active_revision = int(getattr(current_event, "revision", 0) or 0) if current_event else None
     expected_admission_revision = int(context.get("revision") or 0) if context else None
     dialog_parent = parent.window() if parent and parent.window() else parent
     dialog = TransferOutcomeDialog(context, datetime.now(), "", dialog_parent)
     if dialog.exec() != QDialog.Accepted:
+        return False
+    if not current():
+        CustomMessageBox.warning(parent, "Перевод", "Данные койки изменились. Перевод не отправлен. Обновите список.")
         return False
 
     payload = dict(dialog.result_data or {})

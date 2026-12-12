@@ -616,6 +616,10 @@ class RefreshCoordinationMixin:
                 or self._active_request_context_key != context_key
             )
 
+        committed_change_id = 0
+        if source == "post_finalize" and self._post_finalize_projection_pending:
+            committed_change_id = self._post_finalize_change_id
+
         def job():
             if force:
                 coordinator.invalidate_tab(
@@ -628,6 +632,7 @@ class RefreshCoordinationMixin:
                 priority=priority_name,
                 force_refresh=force,
                 cancel_check=cancel_check,
+                committed_change_id=committed_change_id,
             )
             return {
                 "seq": seq,

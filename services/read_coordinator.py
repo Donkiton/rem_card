@@ -1028,6 +1028,7 @@ class ReadCoordinator:
         timeout_sec: float = READ_LOAD_TIMEOUT_SEC,
         _retry: bool = False,
         cancel_check: Optional[Callable[[], bool]] = None,
+        committed_change_id: int = 0,
     ):
         """Load orders with one cooperative timeout budget, including retries.
 
@@ -1064,6 +1065,7 @@ class ReadCoordinator:
                     context,
                     source=request_source,
                     priority=priority,
+                    committed_change_id=committed_change_id,
                     force_refresh=force_refresh,
                     timeout_sec=timeout_sec,
                     _retry=_retry,
@@ -1218,6 +1220,7 @@ class ReadCoordinator:
         force_refresh: bool = False,
         timeout_sec: float = READ_LOAD_TIMEOUT_SEC,
         _retry: bool = False,
+        committed_change_id: int = 0,
         request_id: Optional[str] = None,
         step_state: Optional[dict[str, Any]] = None,
         done_event: Optional[threading.Event] = None,
@@ -1277,7 +1280,10 @@ class ReadCoordinator:
         delta_applied = delta_result.delta_applied
         delta_failure_reason = delta_result.delta_failure_reason
         delta_time_ms = delta_result.delta_time_ms
-        required_version = int(delta_result.required_version or 0)
+        if not (force_refresh and source == "post_finalize" and context.role == "doctor"
+                and context.mode == "live" and context.variant == "committed"):
+            committed_change_id = 0
+        required_version = max(int(delta_result.required_version or 0), committed_change_id)
 
         with self._orders_cache_lock:
             stale_version = int(self._orders_stale_versions.get(cache_key) or 0)
@@ -1290,6 +1296,7 @@ class ReadCoordinator:
             source=source,
             priority=priority,
             done_event=done_event,
+            committed_change_id=committed_change_id,
         )
         if not active_guard["started"]:
             coalesced = self._coalesced_orders_snapshot(
@@ -2350,8 +2357,9 @@ class ReadCoordinator:
         *,
         reason: str,
         shift_date: Optional[datetime] = None,
+        finalize_cursor: int = 0,
     ) -> int:
-        """Invalidate every role/variant cache for an admission."""
+        """Invalidate all variants except a full read already covering this exact commit."""
         normalized_shift_key = None
         if shift_date is not None:
             normalized_shift_key = OrdersContext._normalize_shift_date(shift_date).isoformat(timespec="seconds")
@@ -2370,9 +2378,16 @@ class ReadCoordinator:
 
         active_refreshes = []
         with self._orders_refresh_lock:
-            for cache_key in matching_keys:
+            for cache_key in tuple(matching_keys):
                 active = self._orders_active_refreshes.get(cache_key)
                 if active is not None:
+                    # Пропускаем и отмену, и смену эпохи только для чтения,
+                    # запущенного после подтверждения этой версии. Публикация
+                    # дополнительно проверяет нижнюю границу в _store_orders_tab.
+                    if (reason == "change_log_orders" and finalize_cursor > 0
+                            and active.get("committed_change_id") == finalize_cursor):
+                        matching_keys.remove(cache_key)
+                        continue
                     active_refreshes.append((cache_key, dict(active)))
         for cache_key, active in active_refreshes:
             self._poison_orders_refresh(
@@ -4338,6 +4353,7 @@ class ReadCoordinator:
         source: str,
         priority: str,
         done_event: threading.Event,
+        committed_change_id: int = 0,
     ) -> dict[str, Any]:
         cache_key = context.cache_key()
         incoming_source = self._normalize_orders_request_source(source)
@@ -4381,6 +4397,7 @@ class ReadCoordinator:
                 "request_id": request_id,
                 "generation": generation,
                 "source": incoming_source,
+                "committed_change_id": committed_change_id,
                 "priority": incoming_priority,
                 "started_at": datetime.now().isoformat(timespec="milliseconds"),
                 "done_event": done_event,
