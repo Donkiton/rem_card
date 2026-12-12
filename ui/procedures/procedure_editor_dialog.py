@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 )
 
 from rem_card.data.dto.procedures_dto import (
-    ProcedureBundle,
     ProcedureDTO,
     ProcedureStatus,
     ProcedureType,
@@ -59,22 +58,53 @@ from rem_card.ui.shared.pdf_opener import open_pdf_file
 from rem_card.ui.shared.window_state import SavedFramelessDialogMixin
 
 
+def prepare_procedure_editor(service, admission_id, procedure_id, procedure_type):
+    """Только данные. Виджеты создаются после проверки контекста в GUI."""
+    if procedure_id:
+        bundle = service.get_procedure_bundle(int(procedure_id))
+        if not bundle or bundle.procedure.id != procedure_id:
+            raise ValueError("Процедура не найдена.")
+    elif procedure_type == ProcedureType.CVC.value:
+        bundle = service.create_empty_cvc_procedure(admission_id)
+    elif procedure_type == ProcedureType.LUMBAR_PUNCTURE.value:
+        bundle = service.create_empty_lumbar_puncture_procedure(admission_id)
+    elif procedure_type == ProcedureType.TRANSFUSION.value:
+        bundle = service.create_empty_transfusion_procedure(admission_id)
+    else:
+        raise ValueError("Этот тип процедуры пока не реализован.")
+    procedure = bundle.procedure
+    if procedure.admission_id != admission_id:
+        raise ValueError("Процедура относится к другой госпитализации.")
+    try:
+        doctors = DoctorListStore().load_doctors()
+    except Exception:
+        doctors = []
+    observations = None
+    if procedure.procedure_type == ProcedureType.TRANSFUSION.value and procedure.started_at and procedure.finished_at:
+        try:
+            observations = service.get_transfusion_observation_values(
+                admission_id, procedure.started_at, procedure.finished_at,
+            )
+        except Exception:
+            observations = {}
+    return bundle, doctors, observations
+
+
 class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
     def __init__(
         self,
         remcard_service,
         admission_id: int,
         *,
-        procedure_id: Optional[int] = None,
-        procedure_type: str = ProcedureType.CVC.value,
+        prepared,
         parent=None,
     ):
         super().__init__(parent)
         self.remcard_service = remcard_service
         self.admission_id = int(admission_id)
-        self.procedure_id = procedure_id
-        self.procedure_type = procedure_type
-        self.bundle: Optional[ProcedureBundle] = None
+        self.bundle, self._doctors, observations = prepared
+        self.procedure_id = self.bundle.procedure.id
+        self.procedure_type = self.bundle.procedure.procedure_type
         self._write_pending = False
         self._close_after_save = False
         self._syncing_time_bounds = False
@@ -90,28 +120,9 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
         self.setMouseTracking(True)
         self._init_saved_frameless_dialog("procedures/procedure_editor_geometry", drag_area_height=72)
-        self._load_bundle()
         self._build_ui()
-        self._apply_bundle()
+        self._apply_bundle(observations)
         self._restore_saved_geometry()
-
-    def _load_bundle(self):
-        if self.procedure_id:
-            self.bundle = self.remcard_service.get_procedure_bundle(int(self.procedure_id))
-            if not self.bundle:
-                raise ValueError("Процедура не найдена.")
-            self.procedure_type = self.bundle.procedure.procedure_type
-            return
-        if self.procedure_type == ProcedureType.CVC.value:
-            self.bundle = self.remcard_service.create_empty_cvc_procedure(self.admission_id)
-            return
-        if self.procedure_type == ProcedureType.LUMBAR_PUNCTURE.value:
-            self.bundle = self.remcard_service.create_empty_lumbar_puncture_procedure(self.admission_id)
-            return
-        if self.procedure_type == ProcedureType.TRANSFUSION.value:
-            self.bundle = self.remcard_service.create_empty_transfusion_procedure(self.admission_id)
-            return
-        raise ValueError("Этот тип процедуры пока не реализован.")
 
     def _build_ui(self):
         set_widget_style(self, PROCEDURE_DIALOG_STYLE)
@@ -357,12 +368,8 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
         layout.addStretch(1)
 
     def _fill_doctors(self):
-        try:
-            doctors = DoctorListStore().load_doctors()
-        except Exception:
-            doctors = []
         self.doctor_combo.addItem("", "")
-        self.doctor_combo.addItems(doctors)
+        self.doctor_combo.addItems(self._doctors)
 
     def _dialog_title(self) -> str:
         if self.procedure_type == ProcedureType.LUMBAR_PUNCTURE.value:
@@ -382,7 +389,7 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
             return "Гемотрансфузия"
         return "Процедура пациента"
 
-    def _apply_bundle(self):
+    def _apply_bundle(self, observations=None):
         if not self.bundle:
             return
         procedure = self.bundle.procedure
@@ -431,7 +438,10 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
             self._set_transfusion_observation_context()
             self._sync_transfusion_status_display()
             if self._transfusion_times_confirmed():
-                self.transfusion_observation_widget.refresh_missing()
+                if observations is None:
+                    self.transfusion_observation_widget.refresh_missing()
+                else:
+                    self.transfusion_observation_widget.apply_missing(observations)
         self._update_print_enabled()
 
     def _collect_procedure(self) -> ProcedureDTO:
@@ -588,19 +598,19 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
         if self._bundle_worker is not None or not self.procedure_id:
             return
         self._set_write_pending(True, "Обновление данных...")
-        worker = AsyncCallThread(self.remcard_service.get_procedure_bundle, int(self.procedure_id), parent=self)
+        worker = AsyncCallThread(
+            prepare_procedure_editor, self.remcard_service, self.admission_id, int(self.procedure_id),
+            self.procedure_type, parent=self,
+        )
         self._bundle_worker = worker
         worker.succeeded.connect(self._apply_reloaded_bundle, Qt.QueuedConnection)
         worker.failed.connect(self._on_bundle_reload_failed, Qt.QueuedConnection)
         worker.finished.connect(self._finish_bundle_reload)
         worker.start()
 
-    def _apply_reloaded_bundle(self, bundle):
-        if bundle is None:
-            self._on_bundle_reload_failed(ValueError("Процедура больше недоступна."))
-            return
-        self.bundle = bundle
-        self._apply_bundle()
+    def _apply_reloaded_bundle(self, prepared):
+        self.bundle, _, observations = prepared
+        self._apply_bundle(observations)
         self._set_write_pending(False, "Данные обновлены.")
 
     def _on_bundle_reload_failed(self, error):
@@ -679,7 +689,8 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
         if self.procedure_type == ProcedureType.TRANSFUSION.value:
             self._set_transfusion_observation_context()
             self._sync_transfusion_status_display()
-            if self.transfusion_observation_widget is not None and self._transfusion_times_confirmed():
+            if (not self._syncing_time_bounds and self.transfusion_observation_widget is not None
+                    and self._transfusion_times_confirmed()):
                 self.transfusion_observation_widget.refresh_missing()
 
     def _sync_general_time_bounds(self):

@@ -45,7 +45,7 @@ def isolated_logs(tmp_path, monkeypatch):
     storage.close_log_writers()
 
 
-def old_file(root, name, *, days=10, size=100):
+def old_file(root, name, *, days=31, size=100):
     root.mkdir(parents=True, exist_ok=True)
     path = root / name
     path.write_bytes(b"x" * size)
@@ -127,14 +127,30 @@ def test_rollback_keeps_legacy_names_and_payloads(tmp_path, monkeypatch):
     assert (tmp_path / f"metrics_{datetime.now():%Y%m%d}.jsonl").is_file()
 
 
+@pytest.mark.parametrize("filename, days", [
+    ("rem_card_20260101.log", 30),
+    ("metrics_20260101.jsonl", 30),
+    ("audit_20260101.jsonl", 60),
+])
+def test_local_log_retention_boundary(tmp_path, filename, days, monkeypatch):
+    monkeypatch.delenv("REMCARD_LOG_TOTAL_BYTES")
+    path = old_file(tmp_path, filename, days=days)
+    cutoff = path.stat().st_mtime_ns / 1e9 + days * 86400
+    plan = retention.plan_log_cleanup([str(tmp_path)], now=cutoff)
+    assert plan["budget_bytes"] == 512 * 1024 * 1024
+    assert not plan["candidates"]
+    expired = retention.plan_log_cleanup([str(tmp_path)], now=cutoff + 1)
+    assert [item["reason"] for item in expired["candidates"]] == ["age"]
+
+
 def test_known_files_only_and_distinct_retention_windows(tmp_path):
     root = tmp_path / "logs"
     removed = [old_file(root, "doctor_20260101.log", days=31),
-               old_file(root, "metrics_20260101.jsonl", days=8),
-               old_file(root, "audit_20260101.jsonl", days=91)]
+               old_file(root, "metrics_20260101.jsonl", days=31),
+               old_file(root, "audit_20260101.jsonl", days=61)]
     kept = [old_file(root, "nurse_20260101.log", days=29),
-            old_file(root, "metrics_20260102.jsonl", days=6),
-            old_file(root, "audit_20260102.jsonl", days=89),
+            old_file(root, "metrics_20260102.jsonl", days=29),
+            old_file(root, "audit_20260102.jsonl", days=59),
             old_file(root, "important.txt", days=200),
             old_file(root, "medical_audit_log.jsonl", days=200),
             old_file(root, "rao_journal.db", days=200),

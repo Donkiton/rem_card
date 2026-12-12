@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem,
 )
 
+from rem_card.app.log_retention_policy import METRICS_DAYS, TECHNICAL_AUDIT_DAYS, TEXT_LOG_DAYS
 from rem_card.services.storage_maintenance import Inspection, StorageMaintenanceService
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.base_dialog import BaseStyledDialog
@@ -26,7 +27,8 @@ class StorageMaintenanceDialog(BaseStyledDialog):
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.content_layout.addWidget(self.path_label)
         policy = QLabel(
-            "Логи — 30 дней · Метрики — 14 · Аудит и история проверок — 90\n"
+            f"Логи — {TEXT_LOG_DAYS} дней · Метрики — {METRICS_DAYS} · Технический аудит — {TECHNICAL_AUDIT_DAYS}\n"
+            "История проверок резервных копий — 90 дней\n"
             "Обработанная диагностика и карантин блокировок — 30 · Временные файлы — 7\n"
             "Медицинские данные, бэкапы и необработанные отчёты сохраняются."
         )

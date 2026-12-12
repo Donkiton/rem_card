@@ -36,6 +36,18 @@ STYLE_ARCHIVE_MODE_BUTTON = STYLE_SMALL_NEUTRAL_BUTTON + """
     }
 """
 
+
+def _existing_archive_files(paths):
+    existing = {}
+    for path in paths:
+        if path:
+            absolute = os.path.abspath(path)
+            key = os.path.normcase(absolute)
+            if key not in existing and os.path.isfile(absolute):
+                existing[key] = absolute
+    return list(existing.values())
+
+
 class ArchiveWidget(QWidget):
     patient_selected = Signal(object) # передает PatientDTO
     operblock_case_selected = Signal(object) # передает dict с operation_case_id
@@ -945,28 +957,30 @@ class ArchiveWidget(QWidget):
         self.btn_delete_last.setEnabled(True)
         self.btn_delete.setEnabled(True)
 
+    def _filtered_source_paths(self):
+        return tuple(
+            str((row.get("source_db_path") if isinstance(row, dict) else getattr(row, "source_db_path", "")) or "").strip()
+            for row in self.filtered_patients or ()
+        )
+
     def _collect_db_paths_for_current_filter(self) -> list[str]:
-        rows = self.filtered_patients
-        if not rows:
-            return []
-        paths = []
-        seen = set()
-        for patient in rows:
-            if isinstance(patient, dict):
-                path = str(patient.get("source_db_path") or "").strip()
-            else:
-                path = str(getattr(patient, "source_db_path", "") or "").strip()
-            if not path:
-                continue
-            abs_path = os.path.abspath(path)
-            if not os.path.isfile(abs_path):
-                continue
-            key = os.path.normcase(abs_path)
-            if key in seen:
-                continue
-            seen.add(key)
-            paths.append(abs_path)
-        return paths
+        return _existing_archive_files(self._filtered_source_paths())
+
+    def analytics_path_resolver(self):
+        """Зафиксировать источник и резервные пути без обращения к файловой системе."""
+        service = self.operblock_service if self.archive_source_mode == ARCHIVE_MODE_OPERBLOCK else self.patient_service
+        lookup = getattr(service, "get_archive_db_paths_for_period", None)
+        fallback = self._filtered_source_paths()
+
+        def resolve(start_dt, end_dt):
+            if lookup is not None:
+                try:
+                    return _existing_archive_files(lookup(start_dt, end_dt))
+                except Exception:
+                    pass
+            return _existing_archive_files(fallback)
+
+        return resolve
 
     def _collect_db_paths_for_archive_period(
         self,
@@ -975,21 +989,7 @@ class ArchiveWidget(QWidget):
     ) -> list[str]:
         if start_dt is None or end_dt is None:
             start_dt, end_dt = self._get_archive_period_bounds()
-        if self.archive_source_mode == ARCHIVE_MODE_OPERBLOCK:
-            try:
-                if self.operblock_service is not None and hasattr(self.operblock_service, "get_archive_db_paths_for_period"):
-                    paths = self.operblock_service.get_archive_db_paths_for_period(start_dt, end_dt)
-                    return [os.path.abspath(path) for path in paths if path and os.path.isfile(path)]
-            except Exception:
-                pass
-            return self._collect_db_paths_for_current_filter()
-        try:
-            if hasattr(self.patient_service, "get_archive_db_paths_for_period"):
-                paths = self.patient_service.get_archive_db_paths_for_period(start_dt, end_dt)
-                return [os.path.abspath(path) for path in paths if path and os.path.isfile(path)]
-        except Exception:
-            pass
-        return self._collect_db_paths_for_current_filter()
+        return self.analytics_path_resolver()(start_dt, end_dt)
 
     def _show_external_archive_info(self, patient):
         _ = patient

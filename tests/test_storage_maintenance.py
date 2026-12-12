@@ -182,9 +182,10 @@ def test_final_report_failure_retains_actual_result(root, monkeypatch):
 
 
 @pytest.mark.parametrize('name,days', [
-    ('logs/audit_20260518.jsonl', 90),
-    ('logs/metrics_20260518.jsonl', 14),
+    ('logs/audit_20260518.jsonl', 60),
+    ('logs/metrics_20260518.jsonl', 30),
     ('logs/nurse_20260518.log', 30),
+    ('backup_health/daily_backup_2026-05-18.done.json', 90),
 ])
 def test_retention_boundary(root, name, days):
     path = old_file(root, name, days=days)

@@ -339,8 +339,12 @@ class ArchiveStatisticsPage(QWidget):
             # must not turn an otherwise asynchronous empty-page state into a
             # synchronous UI exception.
             source = None
-        archive_paths = self._archive_db_paths(start_date, end_date)
+        resolve_paths = self._path_resolver()
+
         def operation():
+            archive_paths = resolve_paths(start_date, end_date)
+            if worker.is_cancel_requested():
+                return None
             html = ""
             if kind == "report":
                 source_fingerprints = StatisticsRepository(source, db_paths=archive_paths).clinical_fingerprints()
@@ -374,26 +378,32 @@ class ArchiveStatisticsPage(QWidget):
             return kind, html, snapshot, snapshot_error
         worker = AsyncCallThread(operation, parent=self)
         self._worker = worker
+        self.destroyed.connect(worker.quit)
         worker.succeeded.connect(
             lambda payload, request=token, signature=request_signature:
-            self._result_ready(request, payload, signature)
+            self._result_ready(request, payload, signature) if not worker.is_cancel_requested() else None
         )
-        worker.failed.connect(lambda error, request=token: self._request_failed(request, error))
+        worker.failed.connect(
+            lambda error, request=token: self._request_failed(request, error) if not worker.is_cancel_requested() else None
+        )
         worker.finished.connect(lambda: self._worker_finished(worker))
         worker.start()
 
+    def _path_resolver(self):
+        factory = getattr(self.archive_page, "analytics_path_resolver", None)
+        lookup = factory() if factory else getattr(self.archive_page, "get_analytics_db_paths", None)
+
+        def resolve(start_date, end_date):
+            if lookup is None:
+                return []
+            start = start_date if " " in start_date else f"{start_date} 00:00:00"
+            end = end_date if " " in end_date else f"{end_date} 23:59:59"
+            return list(lookup(start, end) or [])
+
+        return resolve
+
     def _archive_db_paths(self, start_date: str, end_date: str) -> list[str]:
-        if self.archive_page is None or not hasattr(self.archive_page, "get_analytics_db_paths"):
-            return []
-        start_bound = start_date if " " in start_date else f"{start_date} 00:00:00"
-        end_bound = end_date if " " in end_date else f"{end_date} 23:59:59"
-        return list(
-            self.archive_page.get_analytics_db_paths(
-                start_bound,
-                end_bound,
-            )
-            or []
-        )
+        return self._path_resolver()(start_date, end_date)
 
     def _build_report(
         self,
@@ -607,11 +617,7 @@ class ArchiveStatisticsPage(QWidget):
             current_period = AnalyticsPeriod.from_values(*period)
             previous_period = AnalyticsPeriod.from_values(*comparison_period) if comparison_period else AnalyticsPeriod.previous_calendar_year(current_period)
             metric_id = self.analytics_workspace.selected_metric.definition.id
-            current_paths = self._archive_db_paths(*period)
-            previous_paths = self._archive_db_paths(
-                previous_period.start.date().isoformat(),
-                (previous_period.end - timedelta(days=1)).date().isoformat(),
-            )
+            resolve_paths = self._path_resolver()
         except Exception as error:
             self._set_status_text(f"Сравнение недоступно: {error}")
             return
@@ -621,24 +627,39 @@ class ArchiveStatisticsPage(QWidget):
         request_signature = self._analysis_signature()
         self.analytics_workspace.btn_compare.setEnabled(False)
         self._set_status_text("Сравнение…")
-        operation = lambda: self._build_comparison_message(
-            source=source,
-            current_paths=current_paths,
-            previous_paths=previous_paths,
-            scope=scope,
-            cohort=cohort,
-            current_period=current_period,
-            previous_period=previous_period,
-            metric_id=metric_id,
-            manual=manual,
-        )
+
+        def operation():
+            current_paths = resolve_paths(*period)
+            if worker.is_cancel_requested():
+                return None
+            previous_paths = resolve_paths(
+                previous_period.start.date().isoformat(),
+                (previous_period.end - timedelta(days=1)).date().isoformat(),
+            )
+            if worker.is_cancel_requested():
+                return None
+            return self._build_comparison_message(
+                source=source,
+                current_paths=current_paths,
+                previous_paths=previous_paths,
+                scope=scope,
+                cohort=cohort,
+                current_period=current_period,
+                previous_period=previous_period,
+                metric_id=metric_id,
+                manual=manual,
+            )
+
         worker = AsyncCallThread(operation, parent=self)
         self._comparison_worker = worker
+        self.destroyed.connect(worker.quit)
         worker.succeeded.connect(
             lambda message, request=token, signature=request_signature:
-            self._comparison_ready(request, message, signature)
+            self._comparison_ready(request, message, signature) if not worker.is_cancel_requested() else None
         )
-        worker.failed.connect(lambda error, request=token: self._comparison_failed(request, error))
+        worker.failed.connect(
+            lambda error, request=token: self._comparison_failed(request, error) if not worker.is_cancel_requested() else None
+        )
         worker.finished.connect(lambda: self._comparison_worker_finished(worker))
         worker.start()
 
@@ -869,7 +890,6 @@ class ArchiveStatisticsPage(QWidget):
             self._worker.quit()
         if self._comparison_worker is not None:
             self._comparison_worker.quit()
-            self._comparison_worker.wait(1000)
         if self._pdf_worker is not None and self._pdf_worker.isRunning():
             self._pdf_worker.requestInterruption()
             self._pdf_worker.quit()

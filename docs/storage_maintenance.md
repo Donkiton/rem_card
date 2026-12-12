@@ -26,8 +26,8 @@
 | Каталог / вид | Дней |
 | --- | ---: |
 | `logs`: технические `.log` | 30 |
-| `logs`: `metrics_*.jsonl` | 14 |
-| `logs`: `audit_*.jsonl` | 90 |
+| `logs`: `metrics_*.jsonl` | 30 |
+| `logs`: `audit_*.jsonl` | 60 |
 | `backup_health`, `settings/backup_health`: исторические daily done/report | 90 |
 | Старый временный файл `startup_quick_check_state.json.tmp_*` | 7 |
 | `locks/replica_snapshots`: промежуточные `.lock.<host>.<pid>.<uuid>.tmp` | 7 |

@@ -151,6 +151,7 @@ class OrdersWidget(
         self._queued_local_draft = None
         self._queued_local_draft_write = None
         self._post_finalize_projection_pending = False
+        self._post_finalize_change_id = 0
         self._unknown_draft_save_contexts = set()
         self._legacy_central_draft_detected = False
         self._next_local_order_id = -1

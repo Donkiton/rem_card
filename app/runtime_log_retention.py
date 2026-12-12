@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from rem_card.app.log_retention_policy import METRICS_DAYS, TECHNICAL_AUDIT_DAYS, TEXT_LOG_DAYS
 from rem_card.app.runtime_log_storage import (
     KNOWN_TEXT_PREFIXES, append_log_lines, positive_int_setting, storage_enabled,
 )
@@ -167,11 +168,11 @@ def inventory_logs(roots: list[str], *, now: float | None = None) -> list[LogFil
 
 
 def plan_log_cleanup(
-    roots: list[str], *, now: float | None = None, text_retention_days: int = 30,
+    roots: list[str], *, now: float | None = None, text_retention_days: int = TEXT_LOG_DAYS,
 ) -> dict:
     now = time.time() if now is None else now
     files = inventory_logs(roots, now=now)
-    retention = {"text": max(1, text_retention_days), "metrics": 7, "audit": 90}
+    retention = {"text": max(1, text_retention_days), "metrics": METRICS_DAYS, "audit": TECHNICAL_AUDIT_DAYS}
     limit = positive_int_setting("REMCARD_LOG_TOTAL_BYTES", DEFAULT_TOTAL_BYTES)
     remaining = sum(f.size for f in files if f.kind != "audit")
     selected: list[dict] = []
@@ -198,7 +199,7 @@ def plan_log_cleanup(
     }
 
 
-def apply_log_cleanup(plan: dict, roots: list[str], *, text_retention_days: int = 30) -> dict:
+def apply_log_cleanup(plan: dict, roots: list[str], *, text_retention_days: int = TEXT_LOG_DAYS) -> dict:
     """Revalidate a preview against today's policy, ownership and file identity.
 
     Never trust deletion paths in a JSON plan. Only the intersection with a
@@ -242,7 +243,7 @@ def apply_log_cleanup(plan: dict, roots: list[str], *, text_retention_days: int 
     return result
 
 
-def cleanup_logs(roots: list[str], *, text_retention_days: int = 30, dry_run: bool = False) -> dict:
+def cleanup_logs(roots: list[str], *, text_retention_days: int = TEXT_LOG_DAYS, dry_run: bool = False) -> dict:
     plan = plan_log_cleanup(roots, text_retention_days=text_retention_days)
     if dry_run:
         return plan

@@ -294,3 +294,17 @@ def test_same_key_service_change_retires_old_success(recovery_widget, role, old_
     widget._apply_snapshot(old_payloads[0])
     pump()
     assert len(applied) == 1 and len(new_backend.calls) == 1
+
+
+def test_confirmed_cursor_only_sent_for_post_finalize_in_same_context(recovery_widget):
+    widget, backend, applied = recovery_widget("doctor")
+    widget._post_finalize_projection_pending = True
+    widget._post_finalize_change_id = 105
+    widget._last_polled_change_id = 108
+    widget.request_refresh(source="post_finalize", force=True)
+    until(lambda: applied and widget._snapshot_worker is None)
+    assert backend.calls[0][1]["committed_change_id"] == 105
+    widget.set_context(admission_id=18, shift_date=widget.shift_date)
+    widget.request_refresh(source="post_finalize", force=True)
+    until(lambda: len(applied) == 2)
+    assert not backend.calls[-1][1].get("committed_change_id")

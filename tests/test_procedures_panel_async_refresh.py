@@ -293,3 +293,98 @@ def test_background_load_commits_transfusion_status_before_display(app, tmp_path
             (11, ProcedureStatus.COMPLETED.value, 2),
             (12, ProcedureStatus.DRAFT.value, 1),
         ]
+
+
+@pytest.mark.parametrize("outcome", ["open", "switch", "close", "cancel", "different_admission", "failure"])
+def test_editor_preparation_follows_original_patient_and_can_be_cancelled(app, monkeypatch, outcome):
+    from rem_card.data.dto.procedures_dto import ProcedureBundle
+    from rem_card.ui.procedures import procedure_editor_dialog as editor
+
+    entered, release = threading.Event(), threading.Event()
+    reads, opened, errors = [], [], []
+
+    class Service:
+        def list_procedures(self, _admission):
+            return []
+
+        def create_empty_cvc_procedure(self, admission):
+            reads.append((admission, threading.get_ident()))
+            entered.set()
+            assert release.wait(3)
+            if outcome == "failure":
+                raise OSError("offline")
+            procedure = _procedure(None, 12 if outcome == "different_admission" else admission)
+            return ProcedureBundle(procedure)
+
+    def opened_dialog(dialog):
+        opened.append((dialog.admission_id, dialog.doctor_combo.itemText(1), threading.get_ident()))
+
+    monkeypatch.setattr(editor.DoctorListStore, "__init__", lambda self: None)
+    monkeypatch.setattr(editor.DoctorListStore, "load_doctors", lambda self: ["Test"])
+    monkeypatch.setattr(editor.ProcedureEditorDialog, "exec", opened_dialog)
+    monkeypatch.setattr(CustomMessageBox, "warning", lambda *a: errors.append(a[-1]))
+    panel = ProceduresPanel()
+    panel.remcard_service = Service()
+    panel.admission_id = 11
+    panel.show()
+    panel._create_cvc()
+    task = panel._dialog_preparation
+    try:
+        assert entered.wait(1)
+        panel._create_cvc()
+        assert panel._dialog_preparation is task
+        assert reads == [(11, reads[0][1])] and reads[0][1] != threading.get_ident()
+        if outcome == "switch":
+            panel.set_runtime_context(admission_id=12)
+            panel.set_runtime_context(admission_id=11)
+        elif outcome == "close":
+            panel.close()
+        elif outcome == "cancel":
+            assert _pump_until(app, task.isVisible)
+            task.canceled.emit()
+    finally:
+        release.set()
+    assert task.worker.wait(2000)
+    assert _pump_until(app, lambda: panel._dialog_preparation is None and panel._refresh_worker is None)
+    assert opened == ([(11, "Test", threading.get_ident())] if outcome == "open" else [])
+    assert bool(errors) == (outcome in {"different_admission", "failure"})
+
+
+def test_existing_transfusion_prefetches_once_and_preserves_manual_values(app, monkeypatch):
+    from rem_card.data.dto.procedures_dto import ProcedureBundle, ProcedureTransfusionDTO
+    from rem_card.ui.procedures import procedure_editor_dialog as editor
+
+    calls, opened, errors = [], [], []
+
+    class Service:
+        def list_procedures(self, _admission):
+            return []
+
+        def get_procedure_bundle(self, procedure_id):
+            procedure = _procedure(procedure_id, 11)
+            procedure.procedure_type = ProcedureType.TRANSFUSION.value
+            procedure.finished_at = datetime(2026, 12, 8, 11)
+            return ProcedureBundle(procedure, transfusion=ProcedureTransfusionDTO(
+                observation_json='{"before":{"pulse":"75"}}',
+            ))
+
+        def get_transfusion_observation_values(self, admission, start, end):
+            calls.append((threading.get_ident(), admission, start.hour, end.hour))
+            return {"before": {"pulse": "99", "bp": "120/80"}}
+
+    def opened_dialog(dialog):
+        observations = dialog.transfusion_observation_widget
+        opened.append((observations.pulse_edits["before"].text(), observations.bp_edits["before"].text()))
+
+    monkeypatch.setattr(editor.DoctorListStore, "__init__", lambda self: None)
+    monkeypatch.setattr(editor.DoctorListStore, "load_doctors", lambda self: [])
+    monkeypatch.setattr(editor.ProcedureEditorDialog, "exec", opened_dialog)
+    monkeypatch.setattr(CustomMessageBox, "warning", lambda *a: errors.append(a[-1]))
+    panel = ProceduresPanel()
+    panel.remcard_service = Service()
+    panel.admission_id = 11
+    panel._open_editor(procedure_id=13, procedure_type=ProcedureType.CVC.value)
+    assert _pump_until(app, lambda: panel._dialog_preparation is None and panel._refresh_worker is None)
+    assert not errors
+    assert opened == [("75", "120/80")]
+    assert len(calls) == 1 and calls[0][0] != threading.get_ident() and calls[0][1:] == (11, 10, 11)

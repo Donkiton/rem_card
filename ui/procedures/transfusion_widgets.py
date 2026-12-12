@@ -618,7 +618,9 @@ class TransfusionObservationWidget(QWidget):
         self._refresh_all(force=False)
 
     def _refresh_all(self, *, force: bool):
-        values = self._fetch_values()
+        self.apply_missing(self._fetch_values(), force=force)
+
+    def apply_missing(self, values, *, force=False):
         if not values:
             return
         for slot in ("before", "hour1", "hour2"):
