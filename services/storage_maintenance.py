@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from rem_card.app.log_retention_policy import METRICS_DAYS, TECHNICAL_AUDIT_DAYS, TEXT_LOG_DAYS
+
 
 DAY = 86400
 MAX_SCAN = 20000
@@ -79,7 +81,11 @@ def _policy(relative: str) -> tuple[str, int] | None:
         kind = match[1]
         if match[4] != ("jsonl" if kind in {"audit", "metrics"} else "log"):
             return None
-        return ("Аудит", 90) if kind == "audit" else ("Метрики", 14) if kind == "metrics" else ("Технические логи", 30)
+        if kind == "audit":
+            return "Аудит", TECHNICAL_AUDIT_DAYS
+        if kind == "metrics":
+            return "Метрики", METRICS_DAYS
+        return "Технические логи", TEXT_LOG_DAYS
     if parent in {"backup_health", "settings/backup_health"}:
         match = re.fullmatch(r"daily_backup_(\d{4}-\d{2}-\d{2})\.done\.json", name)
         if match and _valid_date(match[1], "%Y-%m-%d"):

@@ -274,25 +274,41 @@ def test_saved_view_widget_roundtrip_restores_period_a_and_manual_b(tmp_path):
 
 def test_statistics_page_comparison_uses_b_only_archive_discovery(monkeypatch, tmp_path):
     from rem_card.ui.archive_center import statistics_page as module
+    from rem_card.ui.doctor_view.archive_widget import ARCHIVE_MODE_RAO, ArchiveWidget
     from rem_card.services.analytics.platform import MetricResult, default_metric_registry
     app = QApplication.instance() or QApplication([]); paths = []
+    calls = []
+
+    class PatientService:
+        def get_archive_db_paths_for_period(self, start, end):
+            calls.append((threading.get_ident(), start, end))
+            return [paths[0] if start.startswith("2026") else paths[1]]
+
     for year in (2026, 2025):
         path = tmp_path / f"{year}.db"; paths.append(str(path)); conn = sqlite3.connect(path)
         conn.execute("CREATE TABLE admissions(id INTEGER, admission_datetime TEXT, unit_scope TEXT)"); conn.execute("INSERT INTO admissions VALUES (1, ?, 'rao')", (f"{year}-01-02",)); conn.commit(); conn.close()
-    page = module.ArchiveStatisticsPage(source_mode="rao")
+    archive = ArchiveWidget(PatientService(), fixed_source_mode=ARCHIVE_MODE_RAO, embedded=True)
+    page = module.ArchiveStatisticsPage(source_mode="rao", archive_page=archive)
     try:
         page.date_from.setDate(page.date_from.date().fromString("2026-01-01", "yyyy-MM-dd")); page.date_to.setDate(page.date_to.date().fromString("2026-01-03", "yyyy-MM-dd"))
         page.analytics_workspace.selected_metric = MetricResult(default_metric_registry().get("g1"), {})
         page.analytics_workspace.comparison_mode.setCurrentIndex(1)
         page.analytics_workspace.period_b_from.setDate(page.analytics_workspace.period_b_from.date().fromString("2025-01-01", "yyyy-MM-dd")); page.analytics_workspace.period_b_to.setDate(page.analytics_workspace.period_b_to.date().fromString("2025-01-03", "yyyy-MM-dd"))
         monkeypatch.setattr(module, "get_analytics_base_manager", lambda **_kwargs: None)
-        page._archive_db_paths = lambda start, _end: [paths[0] if start.startswith("2026") else paths[1]]
         page._compare_selected_metric()
         assert page._comparison_worker.wait(5000)
         app.processEvents()
+        assert [(start, end) for _, start, end in calls] == [
+            ("2026-01-01 00:00:00", "2026-01-03 23:59:59"),
+            ("2025-01-01 00:00:00", "2025-01-03 23:59:59"),
+        ]
+        assert all(thread_id != threading.get_ident() for thread_id, _, _ in calls)
         comparison_text = page.analytics_workspace.kpi.toPlainText()
         assert "A:" in comparison_text and "B:" in comparison_text
-    finally: page.close(); app.processEvents()
+    finally:
+        page.close()
+        archive.close()
+        app.processEvents()
 
 
 def test_statistics_comparison_calculation_does_not_block_gui_thread(monkeypatch):
@@ -311,7 +327,6 @@ def test_statistics_comparison_calculation_does_not_block_gui_thread(monkeypatch
     try:
         page.analytics_workspace.selected_metric = MetricResult(default_metric_registry().get("g1"), {})
         monkeypatch.setattr(module, "get_analytics_base_manager", lambda **_kwargs: None)
-        monkeypatch.setattr(page, "_archive_db_paths", lambda *_args: [])
         monkeypatch.setattr(page, "_build_comparison_message", blocking_comparison)
         page._compare_selected_metric()
         assert started.wait(1)

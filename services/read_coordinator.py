@@ -1211,6 +1211,15 @@ class ReadCoordinator:
             f"orders refresh cancelled before {step}: request_id={request_id} context_hash={context_hash} reason={reason}"
         )
 
+    @staticmethod
+    def _post_finalize_commit_floor(
+        context: OrdersContext, *, source: str, force_refresh: bool, committed_change_id: int,
+    ) -> int:
+        if (force_refresh and source == "post_finalize" and context.role == "doctor"
+                and context.mode == "live" and context.variant == "committed"):
+            return committed_change_id
+        return 0
+
     def _load_orders_tab_impl(
         self,
         context: OrdersContext,
@@ -1280,9 +1289,9 @@ class ReadCoordinator:
         delta_applied = delta_result.delta_applied
         delta_failure_reason = delta_result.delta_failure_reason
         delta_time_ms = delta_result.delta_time_ms
-        if not (force_refresh and source == "post_finalize" and context.role == "doctor"
-                and context.mode == "live" and context.variant == "committed"):
-            committed_change_id = 0
+        committed_change_id = self._post_finalize_commit_floor(
+            context, source=source, force_refresh=force_refresh, committed_change_id=committed_change_id,
+        )
         required_version = max(int(delta_result.required_version or 0), committed_change_id)
 
         with self._orders_cache_lock:
