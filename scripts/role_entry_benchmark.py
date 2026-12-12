@@ -119,8 +119,13 @@ def _prepare_runtime():
 
 def _write_report(stats, logs, output):
     phases = []
-    for f in logs.glob('metrics*.jsonl'):
-        for ln, line in enumerate(f.open(encoding='utf-8'), 1):
+    import gzip
+    for f in logs.rglob('metrics*.jsonl*'):
+        if f.suffix != '.jsonl' and not (f.name.endswith('.jsonl.gz') and not f.with_suffix('').exists()):
+            continue
+        with (gzip.open if f.suffix == '.gz' else open)(f, 'rt', encoding='utf-8') as stream:
+            lines = stream.readlines()
+        for line in lines:
             try:
                 j = json.loads(line)
             except:

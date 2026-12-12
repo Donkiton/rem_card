@@ -29,11 +29,11 @@ def test_audit_is_written_locally_before_shared_mirror(tmp_path, monkeypatch):
         lambda: str(local_logs),
     )
 
-    def delayed_shared_append(path, payload):
+    def delayed_shared_append(path, payload, **kwargs):
         if Path(path).is_relative_to(shared_root):
             shared_started.set()
             release_shared.wait(timeout=2.0)
-        return original_append(path, payload)
+        return original_append(path, payload, **kwargs)
 
     monkeypatch.setattr(jsonl_audit_log, "_append_jsonl", delayed_shared_append)
 
@@ -46,7 +46,7 @@ def test_audit_is_written_locally_before_shared_mirror(tmp_path, monkeypatch):
     )
     elapsed = time.monotonic() - started_at
 
-    local_files = list(local_logs.glob("audit_*.jsonl"))
+    local_files = list(local_logs.glob("audit/audit_*.jsonl"))
     assert elapsed < 0.25
     assert len(local_files) == 1
     local_payload = json.loads(local_files[0].read_text(encoding="utf-8").strip())
@@ -77,4 +77,4 @@ def test_local_audit_does_not_touch_database_when_root_is_not_supplied(tmp_path,
 
     jsonl_audit_log.write_audit_event("local_only")
 
-    assert len(list(local_logs.glob("audit_*.jsonl"))) == 1
+    assert len(list(local_logs.glob("audit/audit_*.jsonl"))) == 1

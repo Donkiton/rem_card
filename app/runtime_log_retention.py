@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 import ctypes
+import gzip
+import hashlib
 import json
 import os
 import re
 import stat
+import tempfile
 import threading
 import time
+import zlib
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
 from rem_card.app.log_retention_policy import METRICS_DAYS, TECHNICAL_AUDIT_DAYS, TEXT_LOG_DAYS
 from rem_card.app.runtime_log_storage import (
-    KNOWN_TEXT_PREFIXES, append_log_lines, positive_int_setting, storage_enabled,
+    KNOWN_TEXT_PREFIXES, LOG_SUBDIRS, append_log_lines, positive_int_setting, storage_enabled,
 )
 
 
@@ -104,7 +108,12 @@ def _pid_running(pid: int) -> bool:
 def _log_kind(name: str) -> tuple[str, re.Match | None] | None:
     if name == "startup.log":
         return "text", None
-    match = _SEGMENT_RE.fullmatch(name) or _LEGACY_RE.fullmatch(name)
+    if name.endswith(".gz"):
+        match = _SEGMENT_RE.fullmatch(name[:-3])
+        if not match or match["state"] != "closed" or match["prefix"] == "audit":
+            return None
+    else:
+        match = _SEGMENT_RE.fullmatch(name) or _LEGACY_RE.fullmatch(name)
     if match is None:
         return None
     try:
@@ -124,7 +133,7 @@ def _scan_directories(roots: list[str]) -> list[Path]:
         root = Path(raw).absolute()
         if not _is_local_path(root):
             continue
-        for directory in (root, root / "migrated-appdata" / "logs"):
+        for directory in (root, root / "migrated-appdata" / "logs", *(root / name for name in LOG_SUBDIRS)):
             if directory.is_dir() and _plain_path(directory):
                 found[os.path.normcase(str(directory))] = directory
     return list(found.values())
@@ -151,11 +160,13 @@ def inventory_logs(roots: list[str], *, now: float | None = None) -> list[LogFil
                 continue
             kind, match = parsed
             segment = match is not None and "state" in match.groupdict()
-            if segment:
+            if segment and match["state"] == "active":
                 pid = int(match["pid"])
                 if pid not in processes:
                     processes[pid] = _pid_running(pid)
-                active = match["state"] == "active" and processes[pid]
+                active = processes[pid]
+            elif segment:
+                active = False
             else:
                 # Old clients have no ownership marker. Do not race recent
                 # writes; Windows additionally refuses unlink of open logs.
@@ -269,9 +280,85 @@ def _protected_crash_bytes(roots: list[str]) -> int:
     return total
 
 
+def _matches_file(path: Path, item: LogFile) -> bool:
+    info = path.stat()
+    return _plain_path(path) and item.fingerprint() == (
+        info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
+    )
+
+
+def _compress_closed(item: LogFile) -> int:
+    """Publish a verified archive without overwriting another maintenance worker's output."""
+    path = Path(item.path)
+    target = path.with_name(path.name + ".gz")
+    if target.exists() or not _matches_file(path, item):
+        return 0
+    tmp = None
+    try:
+        digest = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".remcard-", delete=False) as out:
+            tmp = Path(out.name)
+            with path.open("rb") as source, gzip.GzipFile(
+                filename="", mode="wb", fileobj=out, compresslevel=1,
+            ) as archive:
+                for block in iter(lambda: source.read(128 * 1024), b""):
+                    digest.update(block)
+                    archive.write(block)
+            out.flush()
+            os.fsync(out.fileno())
+        saved = item.size - tmp.stat().st_size
+        if saved <= 0:
+            return 0
+        with gzip.open(tmp, "rb") as archive:
+            if hashlib.file_digest(archive, "sha256").digest() != digest.digest():
+                return 0
+        os.utime(tmp, ns=(item.mtime_ns, item.mtime_ns))
+        if not _matches_file(path, item):
+            return 0
+        # A hard link is atomic and exclusive even with several local processes.
+        # Unsupported filesystem or concurrent publication: leave the original.
+        os.link(tmp, target)
+        try:
+            if _matches_file(path, item) and target.samefile(tmp):
+                path.unlink()
+                return saved
+        finally:
+            if path.exists() and target.exists() and target.samefile(tmp):
+                target.unlink()
+        return 0
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def compress_closed_logs(roots: list[str]) -> dict:
+    result = {"compressed_files": 0, "compression_saved_bytes": 0, "compression_errors": 0}
+    for item in inventory_logs(roots):
+        path = Path(item.path)
+        if item.kind == "audit" or item.active or item.size < 1024 or not path.name.endswith(
+            ("_closed.log", "_closed.jsonl")
+        ):
+            continue
+        try:
+            saved = _compress_closed(item)
+        except (FileNotFoundError, FileExistsError):
+            continue
+        except (OSError, EOFError, zlib.error):
+            result["compression_errors"] += 1
+            continue
+        if saved:
+            result["compressed_files"] += 1
+            result["compression_saved_bytes"] += saved
+    return result
+
+
 def run_log_maintenance(roots: list[str]) -> dict:
     dry_run = os.environ.get("REMCARD_LOG_CLEANUP_DRY_RUN", "0") == "1"
+    compression = {}
+    if not dry_run and os.environ.get("REMCARD_LOG_COMPRESSION_ENABLED", "1") != "0":
+        compression = compress_closed_logs(roots)
     result = cleanup_logs(roots, dry_run=dry_run)
+    result.update(compression)
     summary = {key: value for key, value in result.items() if key not in {"roots", "candidates"}}
     if dry_run:
         summary["dry_run"] = True
@@ -281,7 +368,8 @@ def run_log_maintenance(roots: list[str]) -> dict:
     summary["protected_crash_over_budget"] = protected > positive_int_setting(
         "REMCARD_LOG_TOTAL_BYTES", DEFAULT_TOTAL_BYTES,
     )
-    warning = summary.get("failed_files") or summary.get("over_budget") or summary["protected_crash_over_budget"]
+    warning = (summary.get("failed_files") or summary.get("compression_errors")
+               or summary.get("over_budget") or summary["protected_crash_over_budget"])
     if not _maintenance_report_due(roots, summary, bool(warning), time.monotonic()):
         return result
     level = "WARNING" if warning else "INFO"
@@ -290,7 +378,7 @@ def run_log_maintenance(roots: list[str]) -> dict:
         if not _is_local_path(Path(directory)):
             continue
         try:
-            append_log_lines(directory, "log_maintenance", [line], managed=False)
+            append_log_lines(str(Path(directory) / "diagnostics"), "log_maintenance", [line], managed=False)
             break
         except OSError:
             continue

@@ -100,6 +100,12 @@ class GuiGarbageCollector(QObject):
     def _log(self, level, phase, **fields):
         # Diagnostics must not interrupt collection or touch Qt on a worker.
         try:
+            if phase == "begin" and "windows" not in fields:
+                self._logger.info(
+                    "[GuiGC] phase=begin sequence=%s generation=%s reason=%s gui_native_id=%s",
+                    fields["sequence"], fields["generation"], fields["reason"], self._gui_native_id,
+                )
+                return
             getattr(self._logger, level)(
                 "[GuiGC] phase=%s gui_native_id=%s native_id=%s python_thread_id=%s details=%s",
                 phase, self._gui_native_id, threading.get_native_id(),

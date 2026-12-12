@@ -1,10 +1,17 @@
 import argparse
 import json
 import re
+import sys
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from rem_card.app.runtime_log_reader import log_suffix, open_log, unique_segments
 
 
 TS_RE = re.compile(
@@ -112,8 +119,8 @@ def _iter_files(root: Path, tokens: tuple[str, str] | None) -> Iterable[Path]:
         yield root
         return
     suffixes = {".log", ".txt", ".jsonl"}
-    for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in suffixes:
+    for path in unique_segments(sorted(root.rglob("*"))):
+        if not path.is_file() or log_suffix(path) not in suffixes:
             continue
         if tokens is not None:
             dated_tokens = {item.replace("-", "") for item in DATED_NAME_RE.findall(path.name)}
@@ -237,7 +244,7 @@ def _load_events(root: Path, tokens: tuple[str, str] | None, role: str | None) -
     events: list[Event] = []
     for path in _iter_files(root, tokens):
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
+            with open_log(path) as fh:
                 for line in fh:
                     stripped = line.strip()
                     if not stripped:
@@ -253,7 +260,7 @@ def _load_events(root: Path, tokens: tuple[str, str] | None, role: str | None) -
                     for event in _events_from_text_line(stripped, str(path)):
                         if _matches_date(event.ts, tokens) and _role_matches(event.fields, role):
                             events.append(event)
-        except OSError:
+        except (OSError, EOFError, zlib.error):
             continue
     events.sort(key=lambda event: _ts_sort_value(event.ts))
     return events

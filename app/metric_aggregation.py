@@ -16,12 +16,16 @@ from typing import Any
 
 WINDOW_SEC = 60.0
 REPLICA_LOCK_WINDOW_SEC = 300.0
+BED_CHECK_WINDOW_SEC = 600.0
 MAX_GROUPS = 128
 MAX_DETAIL_SEC = 1800.0
 LATENCY_BOUNDS_MS = (10, 50, 100, 500, 1000)
 _LABELS = ("source", "operation", "role", "catalog_key", "status", "result", "reason")
 _LOCK_SOURCES = {"local_replica_snapshot", "local_replica_snapshot_gate"}
-_DURATION_METRICS = {"read_duration_ms", "orders_load_time_ms", "local_replica_sync_duration_ms"}
+_DURATION_METRICS = {
+    "read_duration_ms", "orders_load_time_ms", "local_replica_sync_duration_ms",
+    "outcome_bed_release_check_ms",
+}
 _SUPPORTED = _DURATION_METRICS | {
     "sqlite_write_lock_acquired", "sqlite_write_lock_released",
     "settings_cache_hit", "emergency_standby_refresh_skipped",
@@ -72,6 +76,8 @@ def _routine(payload: dict[str, Any], duration: float | None) -> bool:
             return False
         if name == "read_duration_ms":
             return payload.get("status") == "ok"
+        if name == "outcome_bed_release_check_ms":
+            return payload.get("status") == "ok" and "next_due_in_sec" in payload and payload["next_due_in_sec"] is None
         if name == "local_replica_sync_duration_ms":
             return payload.get("result") == "unchanged"
         return (payload.get("source") != "fallback"
@@ -147,6 +153,7 @@ class MetricAggregator:
         self._lock = threading.Lock()
         self._buckets: dict[tuple[Any, ...], _Bucket] = {}
         self._sync_state: tuple[Any, ...] | None = None
+        self._idle_bed_check = False
         self._contention_states: dict[str, tuple[Any, ...]] = {}
         self._detail_deadline = 0.0
         self._detail_setting: str | None = None
@@ -200,6 +207,14 @@ class MetricAggregator:
         raw = force_raw or error or not _routine(payload, duration)
         now = self._clock()
         with self._lock:
+            if name == "outcome_bed_release_check_ms":
+                # Preserve the first idle check at startup and after an error,
+                # a slow check or a transition from a scheduled release.
+                idle = not raw
+                raw = raw or not self._idle_bed_check
+                self._idle_bed_check = idle
+                if not idle:
+                    return False
             if name in {"local_replica_sync_deferred", "sqlite_write_lock_stale_cleanup_skipped"}:
                 if name == "local_replica_sync_deferred":
                     self._sync_state = None  # Preserve the first successful check after waiting.
@@ -233,6 +248,8 @@ class MetricAggregator:
             keys = []
             for key, bucket in self._buckets.items():
                 window_sec = WINDOW_SEC
+                if bucket.labels["source_metric"] == "outcome_bed_release_check_ms":
+                    window_sec = BED_CHECK_WINDOW_SEC
                 if (bucket.labels["source_metric"] in {"sqlite_write_lock_acquired", "sqlite_write_lock_released"}
                         and bucket.labels.get("source") in _LOCK_SOURCES):
                     window_sec = REPLICA_LOCK_WINDOW_SEC

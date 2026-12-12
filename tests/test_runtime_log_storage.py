@@ -20,6 +20,7 @@ if str(PROJECT_DIR.parent) not in sys.path:
 from rem_card.app import runtime_log_retention as retention
 from rem_card.app import runtime_log_storage as storage
 from rem_card.app import runtime_paths
+from rem_card.app.runtime_log_reader import open_log, unique_segments
 
 
 @pytest.fixture(autouse=True)
@@ -55,8 +56,11 @@ def old_file(root, name, *, days=31, size=100):
 
 
 def read_jsonl(root):
-    return [json.loads(line) for path in sorted(root.glob("metrics_*.jsonl"))
-            for line in path.read_text(encoding="utf-8").splitlines()]
+    rows = []
+    for path in unique_segments(sorted(root.rglob("metrics_*.jsonl*"))):
+        with open_log(path) as stream:
+            rows.extend(json.loads(line) for line in stream)
+    return rows
 
 
 def test_rotation_preserves_utf8_records_and_readable_suffixes(tmp_path, monkeypatch):
@@ -64,7 +68,7 @@ def test_rotation_preserves_utf8_records_and_readable_suffixes(tmp_path, monkeyp
     root = tmp_path / "logs"
     expected = [{"metric": "проверка", "value": index} for index in range(24)]
     storage.append_log_lines(root, "metrics", (json.dumps(row, ensure_ascii=False) + "\n" for row in expected), extension="jsonl")
-    paths = list(root.glob("metrics_*.jsonl"))
+    paths = list(root.glob("metrics/metrics_*.jsonl"))
     assert len(paths) > 1
     assert all(path.stat().st_size <= 150 for path in paths)
     assert sum("_active." in path.name for path in paths) == 1
@@ -78,7 +82,7 @@ def test_log_fixture_separates_background_app_metrics_from_storage_assertions(tm
     root = tmp_path / "logs"
     expected = [{"metric": "проверка", "value": index} for index in range(24)]
     storage.append_log_lines(root, "metrics", (json.dumps(row, ensure_ascii=False) + "\n" for row in expected), extension="jsonl")
-    paths = list(root.glob("metrics_*.jsonl"))
+    paths = list(root.glob("metrics/metrics_*.jsonl"))
 
     # Воспроизводим запись накопленной ранее метрики строго между glob и stat.
     # Это тот же путь записи, который вызывает фоновый _metrics_worker.
@@ -108,7 +112,7 @@ def test_midnight_rotates_even_without_restart(tmp_path, monkeypatch):
     second = storage.append_log_lines(root, "startup", ["after\n"])
     assert "20260831" in first.name
     assert "20260901" in second.name
-    assert sorted(p.read_text() for p in root.glob("startup_*.log")) == ["after\n", "before\n"]
+    assert sorted(p.read_text() for p in root.glob("startup/startup_*.log")) == ["after\n", "before\n"]
 
 
 def test_oversized_single_event_is_preserved_not_split(tmp_path, monkeypatch):
@@ -116,7 +120,7 @@ def test_oversized_single_event_is_preserved_not_split(tmp_path, monkeypatch):
     row = {"metric": "large", "value": "x" * 100}
     storage.append_log_lines(tmp_path, "metrics", [json.dumps(row) + "\n", '{"metric":"next"}\n'], extension="jsonl")
     assert read_jsonl(tmp_path) == [row, {"metric": "next"}]
-    assert len(list(tmp_path.glob("metrics_*.jsonl"))) == 2
+    assert len(list(tmp_path.glob("metrics/metrics_*.jsonl"))) == 2
 
 
 def test_rollback_keeps_legacy_names_and_payloads(tmp_path, monkeypatch):
@@ -183,8 +187,8 @@ def test_live_active_segment_is_protected_but_closed_segment_is_reclaimable(tmp_
     monkeypatch.setenv("REMCARD_LOG_TOTAL_BYTES", "1")
     monkeypatch.setenv("REMCARD_LOG_MAX_FILE_BYTES", "10")
     storage.append_log_lines(tmp_path, "doctor", ["first-line\n", "next-line\n"])
-    active = next(tmp_path.glob("*_active.log"))
-    closed = next(tmp_path.glob("*_closed.log"))
+    active = next(tmp_path.glob("application/*_active.log"))
+    closed = next(tmp_path.glob("application/*_closed.log"))
     result = retention.cleanup_logs([str(tmp_path)])
     assert active.exists() and not closed.exists()
     assert result["over_budget"]
@@ -263,7 +267,7 @@ def test_runtime_handler_flush_persists_queued_records(tmp_path, monkeypatch):
     handler.flush()
     handler.close()
 
-    content = "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("doctor_*.log"))
+    content = "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("application/doctor_*.log"))
     assert content == "INFO:first\nWARNING:second\n"
 
 
@@ -404,7 +408,7 @@ def test_protected_crash_budget_warns_without_deleting(tmp_path, monkeypatch):
     pending = old_file(tmp_path / "crashes" / "outbox", "pending.json", size=100)
     retention.run_log_maintenance([str(tmp_path)])
     assert pending.exists()
-    summary = next(tmp_path.glob("log_maintenance_*.log")).read_text()
+    summary = next(tmp_path.glob("diagnostics/log_maintenance_*.log")).read_text()
     assert "WARNING" in summary and '"protected_crash_over_budget": true' in summary
 
 
@@ -418,7 +422,7 @@ def test_periodic_cleanup_runs_without_backup_or_more_log_writes(tmp_path, monke
     while late.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
     assert not late.exists()
-    assert list(root.glob("log_maintenance_*.log"))
+    assert list(root.glob("diagnostics/log_maintenance_*.log"))
 
 
 def test_quiet_maintenance_volume_and_first_error_recovery(tmp_path, monkeypatch):
@@ -488,7 +492,9 @@ def test_concurrent_process_metrics_are_valid_complete_and_rotated(tmp_path):
     assert len(rows) == 450
     assert len({(row["worker"], row["value"]) for row in rows}) == 450
     assert len({row["worker"] for row in rows}) == 3
-    assert all(path.stat().st_size <= 4096 for path in root.glob("metrics_*.jsonl"))
+    for path in root.glob("metrics/metrics_*.jsonl*"):
+        with open_log(path) as stream:
+            assert len(stream.read().encode()) <= 4096
 
 
 def test_storage_paths_never_resolve_database(tmp_path, monkeypatch):
@@ -499,7 +505,7 @@ def test_storage_paths_never_resolve_database(tmp_path, monkeypatch):
 
 def test_prefix_cannot_escape_log_directory(tmp_path):
     path = storage.append_log_lines(tmp_path, "../../outside", ["probe\n"])
-    assert path.parent == tmp_path
+    assert path.parent == tmp_path / "application"
     assert path.name.startswith("runtime_")
 
 
@@ -543,7 +549,7 @@ def test_automatic_dry_run_reports_candidates_without_deleting(tmp_path, monkeyp
     result = retention.run_log_maintenance([str(tmp_path)])
     assert len(result["candidates"]) == 1
     assert candidate.exists()
-    summary = next(tmp_path.glob("log_maintenance_*.log")).read_text()
+    summary = next(tmp_path.glob("diagnostics/log_maintenance_*.log")).read_text()
     assert '"dry_run": true' in summary
 
 
@@ -567,3 +573,109 @@ def test_existing_analyzers_and_user_reports_read_rotated_and_legacy_files(tmp_p
     service = UserReportsService(reports_root=tmp_path / "reports", logs_dirs=[tmp_path])
     text = service.collect_logs_for_period(now - timedelta(minutes=1), now + timedelta(minutes=1))
     assert all(f"diagnostic-line-{i}" in text for i in range(8))
+
+
+def test_archives_keep_timestamps_diagnostics_and_only_expected_report_events(tmp_path):
+    from rem_card.scripts import analyze_opblock_idle_stalls, analyze_ui_stall_logs
+    from rem_card.services.user_reports import UserReportsService
+
+    now = datetime.now().replace(microsecond=0)
+    row = {"ts": now.isoformat(), "metric": "sqlite_write_lock_acquired", "value": 1}
+    rows = [row] * 40 + [
+        {**row, "metric": "central_connection_summary", "operation_id": "connect", "phases": "connect-marker"},
+        {**row, "metric": "daily_backup_diagnostic", "event": "attempt_started", "attempt_id": "job",
+         "detail": "backup-marker"},
+        {**row, "metric": "daily_backup_diagnostic", "event": "worker_failure", "attempt_id": "job",
+         "detail": "excluded-marker"},
+        {**row, "metric": "private_metric", "secret": "excluded-marker"},
+        {**row, "metric": "daily_backup_diagnostic", "ts": (now - timedelta(days=1)).isoformat(),
+         "attempt_id": "job", "event": "attempt_started", "detail": "old-marker"},
+    ]
+    storage.append_log_lines(tmp_path, "metrics", (json.dumps(r) + "\n" for r in rows), extension="jsonl")
+    storage.append_log_lines(tmp_path, "audit", ["audit-marker\n" * 100], extension="jsonl")
+    storage.append_log_lines(tmp_path, "startup", [f"{now.isoformat()} | boot-marker\n"])
+    handler = storage.RuntimeLogHandler(str(tmp_path), "doctor")
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s"))
+    handler.handle(_log_record("ordinary-marker"))
+    handler.handle(_log_record("central_connection_summary operation_id=connect source=central"))
+    handler.handle(_log_record("daily_backup_diagnostic event=attempt_started attempt_id=job"))
+    for event in ("DB_WAIT_SNAPSHOT", "DB_WAIT_FINISHED"):
+        record = _log_record(event + " holder_pid=42 operation_id=wait-marker " + "x" * 650, level=logging.WARNING)
+        record.name = "RemCard.DBWait"
+        handler.handle(record)
+    handler.close()
+    storage.close_log_writers()
+    assert next((tmp_path / "application").glob("doctor_*.log"))
+    assert next((tmp_path / "diagnostics").glob("db_wait_*.log"))
+    originals = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.rglob("*_closed.*")}
+    result = retention.run_log_maintenance([str(tmp_path)])
+    assert result["compressed_files"] == 2 and result["compression_saved_bytes"] > 0
+    assert result["compression_errors"] == 0
+    for p, (raw, stamp) in originals.items():
+        if p.parent.name in {"metrics", "diagnostics"}:
+            assert not p.exists() and Path(str(p) + ".gz").stat().st_mtime_ns == stamp
+            with open_log(p) as fh:
+                assert fh.read().encode() == raw
+        else:
+            assert p.read_bytes() == raw
+    assert read_jsonl(tmp_path) == rows
+    assert retention.compress_closed_logs([str(tmp_path)])["compressed_files"] == 0
+    for events in (analyze_ui_stall_logs._load_events(tmp_path, None, None),
+                   analyze_opblock_idle_stalls._load_events(tmp_path, None)):
+        assert sum(e.kind == "sqlite_write_lock_acquired" for e in events) == 40
+    service = UserReportsService(reports_root=tmp_path / "reports", logs_dirs=[tmp_path])
+    text = service.collect_logs_for_period(now - timedelta(minutes=1), now + timedelta(minutes=1))
+    for token in ("DB_WAIT_SNAPSHOT", "DB_WAIT_FINISHED", "ordinary-marker", "connect-marker",
+                  "backup-marker", "boot-marker"):
+        assert text.count(token) == 1
+    assert text.count("holder_pid=42") == 2
+    assert all(t not in text for t in ("audit-marker", "excluded-marker", "old-marker"))
+
+
+def test_compression_never_replaces_existing_archive_or_touches_active_and_unknown(tmp_path, monkeypatch):
+    raw = b"abc" * 1000
+    closed = storage.append_log_lines(tmp_path, "doctor", [raw.decode()])
+    storage.close_log_writers()
+    closed = closed.with_name(closed.name.replace("_active", "_closed"))
+    target = Path(str(closed) + ".gz")
+    active = storage.append_log_lines(tmp_path, "doctor", [raw.decode()])
+    other = tmp_path / "application" / "unknown_closed.log"
+    other.write_bytes(raw)
+    with monkeypatch.context() as patch:
+        patch.setenv("REMCARD_LOG_CLEANUP_DRY_RUN", "1")
+        retention.run_log_maintenance([str(tmp_path)])
+        assert not target.exists() and closed.read_bytes() == raw
+    with monkeypatch.context() as patch:
+        patch.setattr(retention.os, "link", lambda *_: (_ for _ in ()).throw(PermissionError()))
+        assert retention.compress_closed_logs([str(tmp_path)])["compression_errors"] == 1
+        assert not target.exists() and closed.read_bytes() == raw
+        assert not list(closed.parent.glob(".remcard-*"))
+    with monkeypatch.context() as patch:
+        patch.setattr(retention.hashlib, "file_digest", lambda *_: retention.hashlib.sha256(b"corrupt"))
+        assert retention.compress_closed_logs([str(tmp_path)])["compressed_files"] == 0
+        assert not target.exists() and closed.read_bytes() == raw
+    target.write_bytes(b"existing")
+    assert retention.compress_closed_logs([str(tmp_path)])["compressed_files"] == 0
+    assert target.read_bytes() == b"existing"
+    assert all(p.read_bytes() == raw for p in (active, closed, other))
+
+
+def test_retention_uses_original_age_of_archive_and_protects_unrecognized_gzip(tmp_path):
+    p = old_file(tmp_path / "application", "doctor_20260101_p777_s" + "a" * 32 + "_000001_closed.log",
+                 days=31, size=4096)
+    unknown = old_file(tmp_path / "application", "custom.log.gz")
+    assert retention.compress_closed_logs([str(tmp_path)])["compressed_files"] == 1
+    archive = Path(str(p) + ".gz")
+    assert archive.is_file()
+    assert retention.cleanup_logs([str(tmp_path)])["removed_files"] == 1
+    assert not archive.exists() and unknown.exists()
+
+
+def test_blocked_diagnostics_directory_keeps_wait_in_application_log(tmp_path):
+    (tmp_path / "diagnostics").write_text("occupied")
+    handler = storage.RuntimeLogHandler(str(tmp_path), "doctor")
+    record = _log_record("DB_WAIT_SNAPSHOT holder_pid=777", level=logging.WARNING)
+    record.name = "RemCard.DBWait"
+    handler.handle(record)
+    handler.close()
+    assert "holder_pid=777" in next((tmp_path / "application").glob("doctor_*.log")).read_text()

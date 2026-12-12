@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import PROJECT_ROOT
+from rem_card.app.runtime_log_reader import metric_files, open_log
 from pathlib import Path
 from .common import _cached_source_segment
 import ast
@@ -86,16 +87,12 @@ def _check_latest_change_metric_throttles_unchanged_values(temp_root: str) -> tu
         local_metrics.flush_metrics(timeout=1.0)
 
         metrics_dir = os.environ["REMCARD_LOCAL_LOGS_DIR"]
-        files = [
-            os.path.join(metrics_dir, name)
-            for name in os.listdir(metrics_dir)
-            if name.startswith("metrics_") and name.endswith(".jsonl")
-        ]
+        files = list(metric_files(Path(metrics_dir)))
         if not files:
             return False, "metrics file was not created for throttle check"
         newest = max(files, key=os.path.getmtime)
         records = []
-        with open(newest, "r", encoding="utf-8") as fh:
+        with open_log(newest) as fh:
             for line in fh:
                 if "regression_throttle" in line:
                     records.append(json.loads(line))

@@ -27,9 +27,47 @@ def record(message, *args, level=logging.INFO, exc_info=None, name="RemCard"):
 @pytest.fixture(autouse=True)
 def settings(monkeypatch):
     monkeypatch.setenv("REMCARD_TEXT_LOG_COMPACTION_ENABLED", "1")
-    monkeypatch.delenv("REMCARD_TEXT_LOG_DETAIL_UNTIL", raising=False)
+    monkeypatch.setenv("REMCARD_TEXT_LOG_DETAIL_UNTIL", "")
     monkeypatch.delenv("REMCARD_UI_HANG_MAX_DUMPS", raising=False)
     monkeypatch.delenv("REMCARD_UI_HANG_MAX_DUMPS_PER_SIGNATURE", raising=False)
+
+
+def test_diagnostic_references_keep_critical_child_events_and_fallback(monkeypatch):
+    from rem_card.app import connection_diagnostics as connections, daily_backup_scheduler as backup
+
+    stream = io.StringIO()
+    logger = logging.Logger("probe")
+    logger.addHandler(compact_logging.CompactLogHandler(logging.StreamHandler(stream)))
+    monkeypatch.setattr(backup, "logger", logger)
+    monkeypatch.setattr(connections, "logging", type("Probe", (), {"getLogger": lambda name: logger}))
+    accepted = []
+
+    def store(name, value, **fields):
+        accepted.append((name, fields))
+        return True
+
+    monkeypatch.setattr(backup, "record_metric", store)
+    monkeypatch.setattr(connections, "record_metric", store)
+    payload = dict(operation_id="op", outcome="ok", source="central", elapsed_ms=30, phases={"phase": 30})
+    connections._emit(payload)
+    backup._backup_diagnostic("attempt_started", attempt_id="job", stage="copy")
+    lines = stream.getvalue().splitlines()
+    assert lines[0].startswith("central_connection_summary operation_id=op") and "phases" not in lines[0]
+    assert lines[1] == "daily_backup_diagnostic event=attempt_started attempt_id=job"
+    assert accepted[0][1] == payload and accepted[1][1]["stage"] == "copy"
+    for event in ("worker_outcome", "worker_failure", "cleanup_child_started", "cleanup_child_result"):
+        backup._backup_diagnostic(event, attempt_id="job", stage="important")
+        assert "important" in stream.getvalue().splitlines()[-1]
+    connections._emit({**payload, "elapsed_ms": 1000})
+    assert "phases" in stream.getvalue().splitlines()[-1]
+    connections._emit({**payload, "outcome": "OperationalError"})
+    assert "OperationalError" in stream.getvalue().splitlines()[-1]
+    monkeypatch.setattr(backup, "record_metric", lambda *a, **k: False)
+    backup._backup_diagnostic("attempt_started", attempt_id="job", stage="no-metrics")
+    assert "no-metrics" in stream.getvalue().splitlines()[-1]
+    compact_logging.enable_detailed_text_logs(30)
+    connections._emit(payload)
+    assert "phases" in stream.getvalue().splitlines()[-1]
     monkeypatch.delenv("REMCARD_UI_HANG_MAX_NATIVE_BYTES", raising=False)
 
 

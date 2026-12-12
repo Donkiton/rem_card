@@ -27,14 +27,14 @@ def _json_default(value: Any) -> str:
     return str(value)
 
 
-def _append_jsonl(path: str, payload: dict[str, Any]) -> bool:
+def _append_jsonl(path: str, payload: dict[str, Any], *, local: bool = False) -> bool:
     try:
         # Shared mirrors also get process/session-owned segments, but never
         # schedule local retention against the network data directory.
         append_log_lines(
             os.path.dirname(path), "audit",
             [json.dumps(payload, ensure_ascii=False, default=_json_default) + "\n"],
-            extension="jsonl", managed=False,
+            extension="jsonl", managed=local,
         )
         return True
     except Exception:
@@ -105,7 +105,8 @@ def write_audit_event(
     try:
         local_dir = get_writable_runtime_logs_dir()
         local_path = os.path.join(local_dir, log_name)
-        _append_jsonl(local_path, payload)
+        if not _append_jsonl(local_path, payload, local=True):
+            _append_jsonl(local_path, payload)
         request_log_cleanup(local_dir)
     except Exception:
         pass

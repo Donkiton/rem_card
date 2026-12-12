@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import PROJECT_ROOT
+from rem_card.app.runtime_log_reader import metric_files, open_log
 from pathlib import Path
 from .common import _cached_source_segment
 import ast
@@ -2493,15 +2494,11 @@ def _check_local_metrics_written_locally(temp_root: str) -> tuple[bool, str]:
     record_metric("regression_metric_probe", 1, component="regression")
     flush_metrics(timeout=1.0)
     metrics_dir = get_runtime_logs_dir()
-    files = [
-        os.path.join(metrics_dir, name)
-        for name in os.listdir(metrics_dir)
-        if name.startswith("metrics_") and name.endswith(".jsonl")
-    ]
+    files = list(metric_files(Path(metrics_dir)))
     if not files:
         return False, "local metrics file was not created"
     newest = max(files, key=os.path.getmtime)
-    with open(newest, "r", encoding="utf-8") as fh:
+    with open_log(newest) as fh:
         content = fh.read()
     if "regression_metric_probe" not in content:
         return False, "metric probe was not written to local metrics log"
