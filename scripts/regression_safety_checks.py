@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -355,6 +356,16 @@ def _extract_worker_report(output: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _read_worker_report(path: Path, shard_index: int) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("shard_index") != shard_index:
+        return None
+    return payload
+
+
 def _terminate_worker_process(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -405,6 +416,7 @@ def _run_isolated_worker_command(
     deadline_monotonic: float | None,
     env: dict[str, str],
     cleanup_root: str | Path | None = None,
+    report_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run one shard process inside the shared fast-profile wall-clock budget."""
     started = time.monotonic()
@@ -450,7 +462,12 @@ def _run_isolated_worker_command(
         _terminate_worker_process(proc)
         stdout, stderr = proc.communicate()
 
-    payload = None if timed_out else (_extract_worker_report(stdout) or _extract_worker_report(stderr))
+    payload = None
+    if not timed_out:
+        if report_path is not None:
+            payload = _read_worker_report(report_path, shard_index)
+        else:
+            payload = _extract_worker_report(stdout) or _extract_worker_report(stderr)
     return_code = proc.returncode
     crashed = not timed_out and return_code not in (0, 1)
     native_crash = crashed and _looks_like_native_worker_crash(return_code, stderr)
@@ -505,7 +522,9 @@ def _run_worker_process(
     deadline_monotonic: float | None,
     temp_root: str,
 ) -> dict[str, Any]:
-    _ = temp_root
+    # Console output can contain late diagnostics from background threads.
+    # Each attempt owns a fresh report in the parent's temporary directory.
+    report_path = Path(temp_root) / f"worker-{shard_index}-{uuid.uuid4().hex}.json"
     remaining = (
         0.0
         if deadline_monotonic is not None and deadline_monotonic <= time.monotonic()
@@ -531,6 +550,8 @@ def _run_worker_process(
         "--quiet-progress",
         "--json-detail",
         "all",
+        "--report-path",
+        str(report_path),
     ]
     env = os.environ.copy()
     short_worker_root = Path(tempfile.gettempdir()) / (
@@ -543,6 +564,7 @@ def _run_worker_process(
         deadline_monotonic=deadline_monotonic,
         env=env,
         cleanup_root=short_worker_root,
+        report_path=report_path,
     )
 
 

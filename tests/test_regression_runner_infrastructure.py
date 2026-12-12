@@ -227,6 +227,39 @@ def test_worker_exit_one_with_complete_payload_is_a_test_failure_not_infrastruct
     assert not regression._looks_like_native_worker_crash(23)
 
 
+def test_worker_report_is_independent_of_late_console_diagnostics(tmp_path):
+    report = tmp_path / "worker.json"
+    payload = {"total": 1, "shard_index": 3, "checks": [{"check": "probe", "ok": True}]}
+    code = (
+        "import json, pathlib, sys; "
+        f"data = json.dumps({payload!r}, indent=2); "
+        "pathlib.Path(sys.argv[1]).write_text(data, encoding='utf-8'); "
+        "print(data); print('CENTRAL_CONNECTION_SUMMARY {}')"
+    )
+    worker = regression._run_isolated_worker_command(
+        command=[sys.executable, "-c", code, str(report)],
+        shard_index=3, deadline_monotonic=time.monotonic() + 10,
+        env=os.environ.copy(), report_path=report,
+    )
+    assert regression._worker_report_is_structurally_valid(worker)
+    assert worker["payload"] == payload
+    assert "CENTRAL_CONNECTION_SUMMARY" in worker["stdout_tail"]
+
+
+@pytest.mark.parametrize("content", [None, "{", '{"shard_index": 2, "checks": []}'])
+def test_invalid_worker_file_cannot_be_masked_by_valid_console_json(tmp_path, content):
+    report = tmp_path / "worker.json"
+    if content is not None:
+        report.write_text(content, encoding="utf-8")
+    worker = regression._run_isolated_worker_command(
+        command=_child_report_command(["probe"]),
+        shard_index=3, deadline_monotonic=time.monotonic() + 10,
+        env=os.environ.copy(), report_path=report,
+    )
+    assert worker["failure_kind"] == "invalid_report"
+    assert not regression._worker_report_is_structurally_valid(worker)
+
+
 def test_real_child_timeout_and_abnormal_exit_are_classified():
     timeout_worker = regression._run_isolated_worker_command(
         command=[sys.executable, "-c", "import time; time.sleep(5)"],

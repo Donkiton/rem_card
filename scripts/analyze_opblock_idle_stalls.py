@@ -13,6 +13,9 @@ from typing import Any, Iterable
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _local_rem_card_bootstrap import bootstrap_local_rem_card
+
+    bootstrap_local_rem_card()
 
 from rem_card.app.runtime_log_reader import open_log, unique_segments
 
