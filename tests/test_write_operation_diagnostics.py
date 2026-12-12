@@ -1,6 +1,7 @@
 """Write evidence is correlated, private and unable to change persistence."""
 from contextlib import closing, contextmanager
 import json
+from pathlib import Path
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -77,7 +78,8 @@ def test_successful_queue_transaction_and_accepted_outcome_are_correlated_and_pr
     assert {"connection_guard", "file_lock", "begin", "body", "commit", "lock_release"} <= transaction["phases"].keys()
     assert all(row["total_ms"] >= 0 for row in transaction["phases"].values())
     assert connection.execute("SELECT value FROM marks").fetchall() == [("private_value",)]
-    assert not __import__("os").path.exists(controller.lock_path)
+    assert Path(controller.lock_path).is_file()
+    assert not shared.db_writer_busy(controller.lock_path)
     encoded = json.dumps(events)
     for secret in ("123456", "987654", "Private Patient", "private_value", "private_table", controller.db_path):
         assert secret not in encoded
@@ -180,7 +182,8 @@ def test_broken_telemetry_cannot_skip_write_callback_or_lock_release(database, m
         assert queue.shutdown(2)
     assert errors == [] and queue.is_idle()
     assert connection.execute("SELECT * FROM marks").fetchall() == [("saved",)]
-    assert not __import__("os").path.exists(controller.lock_path)
+    assert Path(controller.lock_path).is_file()
+    assert not shared.db_writer_busy(controller.lock_path)
 
 
 def test_fast_success_does_not_add_detailed_transaction_summary(database, events):
@@ -314,30 +317,32 @@ def file_lock_observations(monkeypatch, events):
 def test_slow_lock_publication_and_release_share_token(tmp_path, monkeypatch, file_lock_observations):
     advance, events = file_lock_observations
     lock = shared.FileWriteLock(str(tmp_path / "db.lock"))
-    publish = lock._publish_staged_payload_exclusive
+    publish = shared._DatabaseGate.publish
 
-    def slow_publish(staged_path):
+    def slow_publish(gate, payload):
         advance(1.25)
-        publish(staged_path)
+        publish(gate, payload)
 
-    monkeypatch.setattr(lock, "_publish_staged_payload_exclusive", slow_publish)
+    monkeypatch.setattr(shared._DatabaseGate, "publish", slow_publish)
     assert lock.acquire("private owner", "save_vital:123456")
     assert lock.acquire("private owner", "save_vital:123456")
     advance(0.25)
     assert lock.release()
     assert (tmp_path / "db.lock").is_file()
+    assert shared.db_writer_busy(lock.lock_path)
     assert lock.release()
     acquire, release = events
     assert acquire["metric"] == "sqlite_db_lock_slow_acquire"
     assert acquire["source"] == "save_vital"
     assert acquire["acquired"] and not acquire["existing_lock_seen"]
     assert acquire["value"] == acquire["phases_ms"]["publish"] == 1250
-    assert {"check_existing", "stage_file", "publish"} <= acquire["phases_ms"].keys()
+    assert {"check_existing", "system_lock", "publish"} <= acquire["phases_ms"].keys()
     assert release["metric"] == "sqlite_db_lock_slow_release"
     assert acquire["lock_token"] == release["lock_token"]
     assert release["held_ms"] == 250
     assert release["released"]
-    assert not list(tmp_path.iterdir())
+    assert list(tmp_path.iterdir()) == [tmp_path / "db.lock"]
+    assert not shared.db_writer_busy(lock.lock_path)
     encoded = json.dumps(events)
     for private in ("private owner", "123456", str(tmp_path)):
         assert private not in encoded
@@ -390,7 +395,8 @@ def test_file_lock_telemetry_failure_does_not_change_ownership(tmp_path, monkeyp
     assert lock.acquire("owner", "save_vital")
     assert path.is_file()
     assert lock.release()
-    assert not path.exists()
+    assert path.is_file()
+    assert not shared.db_writer_busy(path)
 
 
 def test_nested_success_does_not_claim_outer_transaction_committed(database, events, monkeypatch):

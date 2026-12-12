@@ -40,6 +40,12 @@ def check_startup_cancelled():
         check()
 
 
+def startup_access_waiter():
+    """Keep admission cancellable without involving Qt outside role startup."""
+    runner = current_startup_check_runner()
+    return getattr(runner, "wait_for_access", None) or getattr(runner, "wait_retry", None)
+
+
 def _read_only_probe(path, sender, diagnostics, admission_mode=None, workspace=None, timeout=90.0):
     # Never run policy writes, recovery, migration or bootstrap in this child.
     from rem_card.app.startup_db_guard import _check_quick_direct

@@ -464,6 +464,7 @@ def _shared_sessions_and_maintenance(run_root: Path, local_root: Path) -> dict[s
 def _rotation_locks(run_root: Path, db_path: Path) -> dict[str, Any]:
     from rem_card.app.db_lifecycle import rotate_database_now
     from rem_card.app.role_session_lock import RoleSessionLock
+    from rem_card.app.sqlite_shared import db_writer_busy
 
     role_lock_path = run_root / "session_locks" / "nurse.lock"
     role_lock = RoleSessionLock(
@@ -495,7 +496,8 @@ def _rotation_locks(run_root: Path, db_path: Path) -> dict[str, Any]:
     bed_result = rotate_database_now(**common)
     archived = list((run_root / "archiv").glob("rao_journal_archived_*.db"))
     rotation_locks_left = [
-        str(path) for path in (run_root / "archiv").glob("*.lock") if path.is_file()
+        str(path) for path in (run_root / "archiv").glob("*.lock")
+        if path.is_file() and db_writer_busy(path)
     ]
     return {
         "ok": (

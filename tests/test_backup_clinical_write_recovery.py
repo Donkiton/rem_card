@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from rem_card.app import daily_backup_scheduler as daily
-from rem_card.app.sqlite_shared import SQLiteWriteController, configure_connection
+from rem_card.app.sqlite_shared import SQLiteWriteController, configure_connection, db_writer_busy
 from rem_card.app.unified_db_schema import ensure_unified_schema
 
 
@@ -170,14 +170,15 @@ def test_permission_error_reap_allows_one_real_nurse_mark_commit(clinical_backup
     assert result["stage"] == "copy", "the real backup must own SQLite and its writer lock before termination"
     assert workers[0].stop_errors >= 2
     assert not scheduler._has_owned_resources()
-    assert not lock.exists()
+    assert lock.is_file() and not db_writer_busy(str(lock))
+    lock_identity = lock.stat().st_ino
     assert clinical.outcome() == ((None, 0), 0, 0)
 
     clinical.mark()
 
     assert clinical.outcome() == (("nurse_executed", 1), 1, 1)
     assert not clinical.conn.in_transaction
-    assert not lock.exists()
+    assert lock.stat().st_ino == lock_identity and not db_writer_busy(str(lock))
 
 
 @pytest.mark.parametrize("liveness", ["alive", "unknown"])
@@ -190,6 +191,7 @@ def test_unreaped_backup_cannot_report_success_or_admit_a_nurse_write(clinical_b
     assert result["stage"] == "copy"
     owner = workers[0]
     owner.unknown = liveness == "unknown"
+    assert db_writer_busy(str(lock))
     lock_before = lock.read_bytes()
     payload = json.loads(lock_before)
     assert payload["pid"] == owner.pid

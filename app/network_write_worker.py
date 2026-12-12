@@ -325,6 +325,7 @@ def _worker_write_observed(pipe, message: dict[str, Any]) -> None:
         with _network_phase("begin"):
             while True:
                 try:
+                    lock.assert_owned()
                     conn.execute("BEGIN IMMEDIATE")
                     transaction_started = True
                     connection_lifetimes.transaction_started(conn, "write", source=source)
@@ -411,6 +412,7 @@ def _worker_write_observed(pipe, message: dict[str, Any]) -> None:
                 )
             mark_stage("commit")
             with _network_phase("commit"):
+                lock.assert_owned()
                 conn.commit()
                 connection_lifetimes.transaction_finished(conn)
             if trace is not None:

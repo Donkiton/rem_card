@@ -93,9 +93,10 @@ if os.name == "nt":
 class _ByteLock:
     """A one-byte shared/exclusive lock backed by LockFileEx or flock."""
 
-    def __init__(self, path: Path, *, shared: bool):
+    def __init__(self, path: Path, *, shared: bool, offset: int = 0):
         self.path = path
         self.shared = bool(shared)
+        self._offset = offset
         self._fd: int | None = None
         self._overlapped: Any = None
 
@@ -110,9 +111,13 @@ class _ByteLock:
         try:
             fd = os.open(str(self.path), flags, 0o600)
         except FileNotFoundError:
+            if create:
+                raise
             return False
         try:
-            if os.fstat(fd).st_size == 0:
+            # LockFileEx also supports ranges beyond EOF. A nonzero offset
+            # reserves the file contents for diagnostics, even on first open.
+            if not self._offset and os.fstat(fd).st_size == 0:
                 os.write(fd, b"\0")
                 os.fsync(fd)
             if os.name == "nt":
@@ -122,6 +127,7 @@ class _ByteLock:
                 if not blocking:
                     lock_flags |= 0x00000001  # LOCKFILE_FAIL_IMMEDIATELY
                 overlapped = _Overlapped()
+                overlapped.Offset = self._offset
                 handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
                 if not _kernel32.LockFileEx(handle, lock_flags, 0, 1, 0, ctypes.byref(overlapped)):
                     error = ctypes.get_last_error()

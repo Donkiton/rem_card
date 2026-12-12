@@ -787,6 +787,7 @@ def _prune_change_log_and_maybe_compact(db_path: str, now: datetime):
                 "compacted": False,
             }
 
+        lock.assert_owned()
         conn.execute("BEGIN IMMEDIATE")
         while True:
             cursor = conn.execute(
@@ -807,11 +808,13 @@ def _prune_change_log_and_maybe_compact(db_path: str, now: datetime):
             deleted_rows += changed
             if changed < CHANGE_LOG_PRUNE_BATCH:
                 break
+        lock.assert_owned()
         conn.execute("COMMIT")
 
         rows_after = int(conn.execute("SELECT COUNT(*) FROM change_log").fetchone()[0] or 0)
 
         if deleted_rows > 0:
+            lock.assert_owned()
             compacted = _maybe_compact_db(conn, db_path, now)
 
         return {

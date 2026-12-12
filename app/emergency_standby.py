@@ -45,7 +45,7 @@ from rem_card.app.emergency_validation import (
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.network_maintenance import find_active_network_sessions, network_maintenance_lock
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
-from rem_card.app.sqlite_shared import SQLiteBackupDeferred, backup_connection, configure_connection
+from rem_card.app.sqlite_shared import SQLiteBackupDeferred, backup_connection, configure_connection, db_writer_busy
 from rem_card.data.settings import settings_schema
 from rem_card.app.version import APP_VERSION
 
@@ -1113,7 +1113,7 @@ class EmergencyStandbyManager:
         reason = self._medical_backup_defer_reason()
         if reason:
             raise SQLiteBackupDeferred(reason)
-        if os.path.exists(self._medical_writer_lock_path):
+        if db_writer_busy(self._medical_writer_lock_path):
             raise SQLiteBackupDeferred("writer_busy")
 
     def _medical_backup_progress(self):

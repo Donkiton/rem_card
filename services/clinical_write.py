@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import math
-import os
 import sqlite3
 import threading
 import uuid
@@ -20,7 +19,7 @@ from time import monotonic
 from rem_card.app.clinical_write_journal import database_generation, protect_bytes, unprotect_bytes, unprotect_payload
 from rem_card.app.db_access_classifier import classify_database_access
 from rem_card.app.logger import logger
-from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteBeginBusyError
+from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteBeginBusyError, db_writer_busy
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.data.dto import lab_orders_dto, procedures_dto, remcard_dto
 from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError
@@ -206,12 +205,10 @@ class _ClinicalRecoveryProbe:
         if self.lock_path is None or self.unavailable or not self._remaining():
             return False
         try:
-            os.stat(self.lock_path)
-        except FileNotFoundError:
-            return False
+            return db_writer_busy(self.lock_path)
         except OSError:
+            # A failed SMB probe cannot establish that a missing receipt is final.
             return True
-        return True
 
 
 def _pack(value):

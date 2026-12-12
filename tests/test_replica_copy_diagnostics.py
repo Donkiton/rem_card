@@ -108,13 +108,13 @@ def test_busy_locked_counts_and_writer_probe_cadence_are_unchanged(source, tmp_p
     events = [(100, 0, 90, 100), (100.02, 0, 80, 100), (100.04, 5, 80, 100),
               (100.05, 6, 80, 100), (100.08, 0, 90, 110), (100.16, 101, 0, 110)]
     clock = scripted_backup(monkeypatch, events)
-    original_exists = worker.os.path.exists
+    original_probe = worker.db_writer_busy
     probes = []
-    def exists(path):
+    def probe(path):
         if path == str(source.parent / "db.lock"):
             probes.append(clock[0])
-        return original_exists(path)
-    monkeypatch.setattr(worker.os.path, "exists", exists)
+        return original_probe(path)
+    monkeypatch.setattr(worker, "db_writer_busy", probe)
     worker._sync_snapshot(message(source, tmp_path))
     row = summaries[0]
     assert row["sqlite_status_counts"] == dict(ok=3, done=1, busy=1, locked=1, other=0)
@@ -129,15 +129,15 @@ def test_partial_backup_errors_keep_identity_and_cleanup(source, tmp_path, summa
     error = OSError("synthetic failure")
     scripted_backup(monkeypatch, [(100, 0, 10, 20)], None if probe_failure else error)
     request = message(source, tmp_path)
-    original_exists = worker.os.path.exists
+    original_probe = worker.db_writer_busy
     calls = []
-    def exists(path):
+    def probe(path):
         if path == request["writer_lock_path"]:
             calls.append(path)
             if probe_failure and len(calls) == 2:
                 raise error
-        return original_exists(path)
-    monkeypatch.setattr(worker.os.path, "exists", exists)
+        return original_probe(path)
+    monkeypatch.setattr(worker, "db_writer_busy", probe)
     with pytest.raises(OSError) as raised:
         worker._sync_snapshot(request)
     assert raised.value is error
@@ -205,15 +205,18 @@ def test_process_io_deltas_are_local_and_optional(summaries, monkeypatch):
 
 def test_only_startup_emits_early_refusal_and_fast_reuse(source, tmp_path, summaries):
     request = message(source, tmp_path)
-    writer = Path(request["writer_lock_path"])
-    writer.write_text("synthetic", encoding="utf-8")
-    with pytest.raises(worker.LocalReplicaWriterBusy):
-        worker._sync_snapshot_with_network_lease(request)
-    assert summaries == []  # Background two-second polls retain existing metrics.
-    with startup_diagnostics.startup_attempt("b" * 32, "nurse"):
+    writer = worker.FileWriteLock(request["writer_lock_path"])
+    assert writer.acquire("nurse", "synthetic")
+    try:
         with pytest.raises(worker.LocalReplicaWriterBusy):
             worker._sync_snapshot_with_network_lease(request)
-    writer.unlink()
+        assert summaries == []  # Background two-second polls retain existing metrics.
+        with startup_diagnostics.startup_attempt("b" * 32, "nurse"):
+            with pytest.raises(worker.LocalReplicaWriterBusy):
+                worker._sync_snapshot_with_network_lease(request)
+    finally:
+        assert writer.release()
+    assert Path(request["writer_lock_path"]).is_file()
     assert len(summaries) == 1 and summaries[0]["full_backup_ms"] == 0
     assert summaries[0]["error_class"] == "LocalReplicaWriterBusy"
     with closing(sqlite3.connect(source)) as connection:

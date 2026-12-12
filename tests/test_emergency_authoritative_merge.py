@@ -3,12 +3,14 @@ from __future__ import annotations
 import shutil
 import sqlite3
 import json
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import rem_card.app.emergency_row_level_merge as row_merge
+from rem_card.app import sqlite_shared
 from rem_card.app.emergency_row_level_merge import (
     EmergencyRowLevelMergeService,
     apply_row_merge_plan,
@@ -28,6 +30,16 @@ CREATE TABLE administrations (id INTEGER PRIMARY KEY, order_id INTEGER, status T
 CREATE TABLE procedures (id INTEGER PRIMARY KEY, admission_id INTEGER, procedure_type TEXT);
 CREATE TABLE procedure_consents (id INTEGER PRIMARY KEY, procedure_id INTEGER, consent_mode TEXT);
 """
+
+
+@pytest.fixture
+def db_lock(tmp_path):
+    lock = sqlite_shared.FileWriteLock(str(tmp_path / "db.lock"))
+    assert lock.acquire("merge-test", "row-merge")
+    try:
+        yield lock
+    finally:
+        lock.release()
 
 
 def _db(path):
@@ -66,7 +78,7 @@ def _plan(base, local, remote, selected=None):
     )
 
 
-def test_authoritative_scope_overrides_changed_only_remote_and_deletes_remote_only_row(tmp_path):
+def test_authoritative_scope_overrides_changed_only_remote_and_deletes_remote_only_row(tmp_path, db_lock):
     base, local, remote = _copies(tmp_path)
     conn = sqlite3.connect(remote)
     conn.execute("UPDATE vitals SET value = 'remote' WHERE id = 100")
@@ -79,14 +91,14 @@ def test_authoritative_scope_overrides_changed_only_remote_and_deletes_remote_on
     assert {(op.action, op.pk_values, op.admission_id) for op in plan.operations} == {
         ("update", (100,), 10), ("delete", (101,), 10),
     }
-    apply_row_merge_plan(str(remote), plan)
+    apply_row_merge_plan(str(remote), plan, db_lock=db_lock)
     conn = sqlite3.connect(remote)
     assert conn.execute("SELECT value FROM vitals WHERE id = 100").fetchone()[0] == "base"
     assert conn.execute("SELECT COUNT(*) FROM vitals WHERE id = 101").fetchone()[0] == 0
     conn.close()
 
 
-def test_authoritative_subset_preserves_unselected_remote_patient(tmp_path):
+def test_authoritative_subset_preserves_unselected_remote_patient(tmp_path, db_lock):
     base, local, remote = _copies(tmp_path)
     conn = sqlite3.connect(remote)
     conn.execute("UPDATE vitals SET value = 'remote selected' WHERE id = 100")
@@ -95,7 +107,7 @@ def test_authoritative_subset_preserves_unselected_remote_patient(tmp_path):
 
     plan = _plan(base, local, remote, [10])
     assert plan.ok
-    apply_row_merge_plan(str(remote), plan)
+    apply_row_merge_plan(str(remote), plan, db_lock=db_lock)
     conn = sqlite3.connect(remote)
     assert conn.execute("SELECT value FROM vitals WHERE id = 100").fetchone()[0] == "base"
     assert conn.execute("SELECT value FROM vitals WHERE id = 200").fetchone()[0] == "remote other"
@@ -126,7 +138,7 @@ def test_selected_subset_with_shared_patient_or_bed_is_rejected(tmp_path):
     assert any("Нельзя выбрать" in item["reason"] for item in plan.blockers)
 
 
-def test_selected_card_deletion_and_bed_reset_do_not_touch_unselected_bed(tmp_path):
+def test_selected_card_deletion_and_bed_reset_do_not_touch_unselected_bed(tmp_path, db_lock):
     base, local, remote = _copies(tmp_path)
     conn = sqlite3.connect(local)
     conn.execute("DELETE FROM vitals WHERE id = 100")
@@ -141,7 +153,7 @@ def test_selected_card_deletion_and_bed_reset_do_not_touch_unselected_bed(tmp_pa
     assert plan.ok
     assert any(op.table == "vitals" and op.action == "delete" for op in plan.operations)
     assert any(op.table == "beds" and op.action == "update" for op in plan.operations)
-    apply_row_merge_plan(str(remote), plan)
+    apply_row_merge_plan(str(remote), plan, db_lock=db_lock)
     conn = sqlite3.connect(remote)
     assert conn.execute("SELECT COUNT(*) FROM vitals WHERE id = 100").fetchone()[0] == 0
     assert conn.execute("SELECT status FROM beds WHERE id = 1").fetchone()[0] == "occupied"
@@ -149,7 +161,7 @@ def test_selected_card_deletion_and_bed_reset_do_not_touch_unselected_bed(tmp_pa
     conn.close()
 
 
-def test_indirect_order_and_procedure_children_follow_selected_admission(tmp_path):
+def test_indirect_order_and_procedure_children_follow_selected_admission(tmp_path, db_lock):
     base, local, remote = _copies(tmp_path)
     conn = sqlite3.connect(remote)
     conn.execute("UPDATE administrations SET status = 'done remotely' WHERE id = 400")
@@ -160,14 +172,14 @@ def test_indirect_order_and_procedure_children_follow_selected_admission(tmp_pat
     affected = {(op.table, op.admission_id) for op in plan.operations}
     assert ("administrations", 10) in affected
     assert ("procedure_consents", 10) in affected
-    apply_row_merge_plan(str(remote), plan)
+    apply_row_merge_plan(str(remote), plan, db_lock=db_lock)
     conn = sqlite3.connect(remote)
     assert conn.execute("SELECT status FROM administrations WHERE id = 400").fetchone()[0] == "planned"
     assert conn.execute("SELECT consent_mode FROM procedure_consents WHERE id = 600").fetchone()[0] == "patient"
     conn.close()
 
 
-def test_new_patient_and_admission_id_collision_are_remapped_not_overwritten(tmp_path):
+def test_new_patient_and_admission_id_collision_are_remapped_not_overwritten(tmp_path, db_lock):
     base, local, remote = _copies(tmp_path)
     conn = sqlite3.connect(local)
     conn.execute("INSERT INTO patients VALUES (3, 'Новый')")
@@ -183,31 +195,71 @@ def test_new_patient_and_admission_id_collision_are_remapped_not_overwritten(tmp
     plan = _plan(base, local, remote, [30])
     assert plan.ok
     assert any(op.table == "patients" and op.insert_new_primary_key for op in plan.operations)
-    apply_row_merge_plan(str(remote), plan)
+    apply_row_merge_plan(str(remote), plan, db_lock=db_lock)
     conn = sqlite3.connect(remote)
     assert conn.execute("SELECT name FROM patients WHERE id = 3").fetchone()[0] == "Другой"
     assert conn.execute("SELECT COUNT(*) FROM patients WHERE name = 'Новый'").fetchone()[0] == 1
     conn.close()
 
 
-def test_receipt_makes_apply_idempotent(tmp_path):
+def test_receipt_makes_apply_idempotent(tmp_path, db_lock):
     base, local, remote = _copies(tmp_path)
     plan = _plan(base, local, remote, [10])
     digest = plan_digest(plan)
-    first = apply_row_merge_plan(str(remote), plan, session_id="session-1", approved_plan_digest=digest)
-    second = apply_row_merge_plan(str(remote), plan, session_id="session-1", approved_plan_digest=digest)
+    first = apply_row_merge_plan(str(remote), plan, db_lock=db_lock, session_id="session-1", approved_plan_digest=digest)
+    second = apply_row_merge_plan(str(remote), plan, db_lock=db_lock, session_id="session-1", approved_plan_digest=digest)
     assert first["applied_operations"] == 0
     assert second["receipt_reused"] is True
     assert has_merge_receipt(str(remote), "session-1", digest)
 
 
-@pytest.mark.parametrize("interruption", [None, "before_finalize", "archive"])
-def test_successful_merge_clears_persisted_recovery_flag(tmp_path, monkeypatch, interruption):
-    from scripts.regression_checks.emergency_merge import _prepare_mode_a_merge_fixture, _run_merge_dry_run_fixture
-    from rem_card.app.emergency_startup import prepare_emergency_startup
-    from rem_card.app.emergency_store import EmergencyLocalStore
+@pytest.mark.parametrize("phase", ["before_begin", "new_receipt", "existing_receipt"])
+def test_apply_aborts_on_lost_lock_before_begin_or_either_commit(tmp_path, db_lock, monkeypatch, phase):
+    base, local, remote = _copies(tmp_path)
+    with closing(sqlite3.connect(local, isolation_level=None)) as conn:
+        conn.execute("UPDATE vitals SET value = 'edit' WHERE id = 100")
+    plan = _plan(base, local, remote, [10])
+    digest = plan_digest(plan)
+    kwargs = dict(db_lock=db_lock, session_id="session", approved_plan_digest=digest)
+    if phase == "existing_receipt":
+        apply_row_merge_plan(str(remote), plan, **kwargs)
 
-    fixture = _prepare_mode_a_merge_fixture(str(tmp_path), local_change=False)
+    statements = []
+    connect = row_merge._connect
+    lookup = row_merge._has_merge_receipt_conn
+
+    def open_connection(path, *, readonly):
+        conn = connect(path, readonly=readonly)
+        if not readonly:
+            conn.set_trace_callback(statements.append)
+            if phase == "before_begin":
+                assert db_lock.release()
+        return conn
+
+    def lose_lock_after_lookup(*args):
+        found = lookup(*args)
+        assert db_lock.release()
+        return found
+
+    with monkeypatch.context() as patch:
+        patch.setattr(row_merge, "_connect", open_connection)
+        patch.setattr(row_merge, "_has_merge_receipt_conn", lose_lock_after_lookup)
+        with pytest.raises(OSError):
+            apply_row_merge_plan(str(remote), plan, **kwargs)
+
+    assert ("BEGIN IMMEDIATE" in statements) == (phase != "before_begin")
+    assert ("ROLLBACK" in statements) == (phase != "before_begin")
+    assert "COMMIT" not in statements
+    assert has_merge_receipt(str(remote), "session", digest) == (phase == "existing_receipt")
+    with closing(sqlite3.connect(remote)) as conn:
+        expected = "edit" if phase == "existing_receipt" else "base"
+        assert conn.execute("SELECT value FROM vitals WHERE id = 100").fetchone()[0] == expected
+
+
+def _reviewed_merge(tmp_path):
+    from scripts.regression_checks.emergency_merge import _prepare_mode_a_merge_fixture, _run_merge_dry_run_fixture
+
+    fixture = _prepare_mode_a_merge_fixture(str(tmp_path), local_change=False, dry_run=False)
     session = fixture["session"]
     with sqlite3.connect(session.local_db_path) as conn:
         conn.execute("UPDATE admissions SET history_number = 'EMERGENCY-EDIT' WHERE id = 1")
@@ -233,6 +285,91 @@ def test_successful_merge_clears_persisted_recovery_flag(tmp_path, monkeypatch, 
     assert plan.ok
     args = (session.emergency_session_id, fixture["dry_run_result"].report_path,
             fixture["marker_path"], selected, plan_digest(plan))
+    return fixture, service, args
+
+
+def test_failed_validation_restores_backup_while_original_lock_is_held(tmp_path, monkeypatch):
+    fixture, service, args = _reviewed_merge(tmp_path)
+    remote = Path(fixture["medical_path"])
+    with closing(sqlite3.connect(remote)) as conn:
+        before = conn.execute("SELECT * FROM admissions ORDER BY id").fetchall()
+    monkeypatch.setattr(service, "validate_final_remote_db", lambda _path: {"ok": False, "reason": "test failure"})
+
+    result = service.run_merge(*args)
+
+    assert result.result_status == "rolled_back" and result.rollback_status == "restored"
+    assert not result.requires_recovery
+    assert not fixture["store"].read_active_session(args[0]).merge_recovery_required
+    assert not has_merge_receipt(str(remote), args[0], args[-1])
+    with closing(sqlite3.connect(remote)) as conn:
+        assert conn.execute("SELECT * FROM admissions ORDER BY id").fetchall() == before
+    assert remote.read_bytes() == Path(result.remote_backup_path).read_bytes()
+
+
+@pytest.mark.parametrize("phase", ["after_backup", "failed_validation", "during_restore"])
+def test_merge_never_overwrites_a_new_lock_owners_changes(tmp_path, monkeypatch, phase):
+    fixture, service, args = _reviewed_merge(tmp_path)
+    remote = Path(fixture["medical_path"])
+    other = sqlite_shared.FileWriteLock(str(remote.with_name("db.lock")))
+    acquire = service._legacy.acquire_merge_locks
+    backup = service._legacy.create_pre_merge_backups
+    validate = sqlite_shared.validate_sqlite_file
+    acquired = []
+
+    def capture_locks(context):
+        status = acquire(context)
+        acquired.append(status["_locks"][0])
+        return status
+
+    def change_owner():
+        assert acquired[-1].release()
+        assert other.acquire("second-client", "external-write")
+        with closing(sqlite3.connect(remote, isolation_level=None)) as conn:
+            conn.execute("UPDATE admissions SET history_number = 'SECOND-CLIENT' WHERE id = 1")
+
+    def make_backup(*params):
+        paths = backup(*params)
+        if phase == "after_backup":
+            change_owner()
+        return paths
+
+    def fail_validation(_path):
+        if phase == "failed_validation":
+            change_owner()
+        return {"ok": False, "reason": "simulated validation failure"}
+
+    def validate_candidate(path):
+        result = validate(path)
+        if phase == "during_restore" and ".restore_tmp_" in str(path):
+            change_owner()
+        return result
+
+    monkeypatch.setattr(service._legacy, "acquire_merge_locks", capture_locks)
+    monkeypatch.setattr(service._legacy, "create_pre_merge_backups", make_backup)
+    monkeypatch.setattr(service, "validate_final_remote_db", fail_validation)
+    monkeypatch.setattr(sqlite_shared, "validate_sqlite_file", validate_candidate)
+    try:
+        result = service.run_merge(*args)
+        other.assert_owned()
+        assert not result.ok and result.result_status == "failed"
+        assert result.requires_recovery
+        assert fixture["store"].read_active_session(args[0]).merge_recovery_required
+        assert result.rollback_status == (None if phase == "after_backup" else "rollback_failed")
+        assert has_merge_receipt(str(remote), args[0], args[-1]) == (phase != "after_backup")
+        with closing(sqlite3.connect(remote)) as conn:
+            assert conn.execute("SELECT history_number FROM admissions WHERE id = 1").fetchone()[0] == "SECOND-CLIENT"
+        assert not list(remote.parent.glob(f"{remote.name}.restore_tmp_*"))
+    finally:
+        other.release()
+
+
+@pytest.mark.parametrize("interruption", [None, "before_finalize", "archive"])
+def test_successful_merge_clears_persisted_recovery_flag(tmp_path, monkeypatch, interruption):
+    from rem_card.app.emergency_startup import prepare_emergency_startup
+    from rem_card.app.emergency_store import EmergencyLocalStore
+
+    fixture, service, args = _reviewed_merge(tmp_path)
+    session = fixture["session"]
     if interruption:
         def fail_finalization(*_args):
             raise OSError("simulated interruption after commit")
@@ -245,7 +382,7 @@ def test_successful_merge_clears_persisted_recovery_flag(tmp_path, monkeypatch, 
             failed = service.run_merge(*args)
         assert not failed.ok
         assert fixture["store"].read_active_session(session.emergency_session_id).merge_recovery_required
-        assert has_merge_receipt(fixture["medical_path"], session.emergency_session_id, plan_digest(plan))
+        assert has_merge_receipt(fixture["medical_path"], session.emergency_session_id, args[-1])
         root = fixture["store"].resolve_root()
         for role in ("doctor", "nurse"):
             startup = prepare_emergency_startup(role, root=root)
@@ -270,7 +407,7 @@ def test_successful_merge_clears_persisted_recovery_flag(tmp_path, monkeypatch, 
     assert not (Path(fixture["store"].resolve_root()) / "active" / session.emergency_session_id).exists()
 
 
-def test_failed_commit_rolls_back_rows_and_does_not_write_receipt(tmp_path):
+def test_failed_commit_rolls_back_rows_and_does_not_write_receipt(tmp_path, db_lock):
     base, local, remote = _copies(tmp_path)
     conn = sqlite3.connect(remote)
     conn.execute("UPDATE vitals SET value = 'remote' WHERE id = 100")
@@ -279,7 +416,7 @@ def test_failed_commit_rolls_back_rows_and_does_not_write_receipt(tmp_path):
     plan = _plan(base, local, remote, [10])
     digest = plan_digest(plan)
     try:
-        apply_row_merge_plan(str(remote), plan, session_id="broken", approved_plan_digest=digest)
+        apply_row_merge_plan(str(remote), plan, db_lock=db_lock, session_id="broken", approved_plan_digest=digest)
     except sqlite3.DatabaseError:
         pass
     else:
@@ -291,11 +428,11 @@ def test_failed_commit_rolls_back_rows_and_does_not_write_receipt(tmp_path):
     assert not has_merge_receipt(str(remote), "broken", digest)
 
 
-def test_service_retry_uses_receipt_before_digest_rebuild(tmp_path, monkeypatch):
+def test_service_retry_uses_receipt_before_digest_rebuild(tmp_path, db_lock, monkeypatch):
     base, local, remote = _copies(tmp_path)
     plan = _plan(base, local, remote, [10])
     digest = plan_digest(plan)
-    apply_row_merge_plan(str(remote), plan, session_id="retry-session", approved_plan_digest=digest)
+    apply_row_merge_plan(str(remote), plan, db_lock=db_lock, session_id="retry-session", approved_plan_digest=digest)
     session = SimpleNamespace(emergency_session_id="retry-session", base_last_change_id=0, status="merge_pending")
     context = SimpleNamespace(medical_db_path=str(remote))
     prereq = SimpleNamespace(

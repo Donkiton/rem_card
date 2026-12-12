@@ -875,19 +875,21 @@ def _prepare_fresh_rotation_database(
     return None, temp_new_db_path
 
 
-def _move_rotation_sidecars(source_path: str, target_path: str) -> None:
-    for extension in ("-journal", "-wal", "-shm"):
-        source_sidecar = f"{source_path}{extension}"
-        if os.path.exists(source_sidecar):
-            os.replace(source_sidecar, f"{target_path}{extension}")
+def _move_rotation_database(source_path: str, target_path: str, db_lock: FileWriteLock | None) -> None:
+    for extension in ("", "-journal", "-wal", "-shm"):
+        source = f"{source_path}{extension}"
+        if extension and not os.path.exists(source):
+            continue
+        if db_lock is not None:
+            db_lock.assert_owned()
+        os.replace(source, f"{target_path}{extension}")
 
 
-def _rollback_rotation_install(db_path: str, archived_path: str) -> tuple[bool, str]:
+def _rollback_rotation_install(db_path: str, archived_path: str, db_lock: FileWriteLock | None) -> tuple[bool, str]:
     if not os.path.exists(archived_path) or os.path.exists(db_path):
         return False, ""
     try:
-        os.replace(archived_path, db_path)
-        _move_rotation_sidecars(archived_path, db_path)
+        _move_rotation_database(archived_path, db_path, db_lock)
         return True, ""
     except Exception as exc:
         return False, str(exc)
@@ -896,6 +898,7 @@ def _rollback_rotation_install(db_path: str, archived_path: str) -> tuple[bool, 
 def _install_fresh_rotation_database(
     *,
     db_path: str,
+    db_lock: FileWriteLock | None,
     archive_dir: str,
     temp_new_db_path: str,
     backup_path: str,
@@ -905,11 +908,12 @@ def _install_fresh_rotation_database(
     base_name = os.path.splitext(os.path.basename(db_path))[0]
     archived_path = _build_unique_archive_path(archive_dir=archive_dir, base_name=base_name)
     try:
-        os.replace(db_path, archived_path)
-        _move_rotation_sidecars(db_path, archived_path)
+        _move_rotation_database(db_path, archived_path, db_lock)
+        if db_lock is not None:
+            db_lock.assert_owned()
         os.replace(temp_new_db_path, db_path)
     except Exception as exc:
-        rollback_ok, rollback_error = _rollback_rotation_install(db_path, archived_path)
+        rollback_ok, rollback_error = _rollback_rotation_install(db_path, archived_path, db_lock)
         logger.error(
             "DB rotation install failed: %s rollback_ok=%s rollback_error=%s",
             exc,
@@ -1024,6 +1028,7 @@ def _run_rotation_under_lock(
             return failure
         failure, archived_path = _install_fresh_rotation_database(
             db_path=db_path,
+            db_lock=db_lock,
             archive_dir=archive_dir,
             temp_new_db_path=temp_new_db_path,
             backup_path=backup_path,
@@ -1201,22 +1206,13 @@ def cancel_manual_rotation(
         base_name = os.path.splitext(os.path.basename(db_path))[0]
         moved_new_path = _build_unique_archive_path(archive_dir, f"{base_name}_manual_rotation_cancelled")
         try:
-            os.replace(db_path, moved_new_path)
-            for ext in ("-journal", "-wal", "-shm"):
-                if os.path.exists(f"{db_path}{ext}"):
-                    os.replace(f"{db_path}{ext}", f"{moved_new_path}{ext}")
-            os.replace(archived_path, db_path)
-            for ext in ("-journal", "-wal", "-shm"):
-                if os.path.exists(f"{archived_path}{ext}"):
-                    os.replace(f"{archived_path}{ext}", f"{db_path}{ext}")
+            _move_rotation_database(db_path, moved_new_path, db_lock)
+            _move_rotation_database(archived_path, db_path, db_lock)
         except Exception as exc:
             rollback_error = ""
             if moved_new_path and os.path.exists(moved_new_path) and not os.path.exists(db_path):
                 try:
-                    os.replace(moved_new_path, db_path)
-                    for ext in ("-journal", "-wal", "-shm"):
-                        if os.path.exists(f"{moved_new_path}{ext}"):
-                            os.replace(f"{moved_new_path}{ext}", f"{db_path}{ext}")
+                    _move_rotation_database(moved_new_path, db_path, db_lock)
                 except Exception as rollback_exc:
                     rollback_error = str(rollback_exc)
             return {"status": "undo_failed", "error": str(exc), "rollback_error": rollback_error}

@@ -1425,6 +1425,7 @@ class LocalReplicaSyncTest(unittest.TestCase):
 
     def test_running_backup_checks_for_a_new_writer_between_page_batches(self):
         writer_lock_path = self.root / "db.lock"
+        writer_lock = FileWriteLock(str(writer_lock_path))
         temp_path = self.root / "interruptible.sync_tmp.db"
         backup_calls = []
 
@@ -1441,7 +1442,7 @@ class LocalReplicaSyncTest(unittest.TestCase):
             def backup(self, target, *, pages, progress, sleep):
                 backup_calls.append((pages, sleep))
                 progress(getattr(sqlite3, "SQLITE_OK", 0), 2, 2)
-                writer_lock_path.write_text("writer pending", encoding="utf-8")
+                assert writer_lock.acquire("test-doctor", "synthetic")
                 progress(getattr(sqlite3, "SQLITE_BUSY", 5), 1, 2)
 
         def open_interruptible(path):
@@ -1463,7 +1464,7 @@ class LocalReplicaSyncTest(unittest.TestCase):
                         before_backup=lambda: None,
                     )
         finally:
-            writer_lock_path.unlink(missing_ok=True)
+            writer_lock.release()
 
         self.assertEqual(backup_calls, [(256, 0.01)])
         self.assertFalse(temp_path.exists())

@@ -62,20 +62,41 @@ def _assert_released(request):
         connection.commit()
 
 
+@pytest.fixture
+def publish_lock():
+    held = []
+
+    def publish(path):
+        lock = worker.FileWriteLock(path)
+        assert lock.acquire("other-client", "synthetic")
+        held.append(lock)
+
+    yield publish
+    for lock in held:
+        assert lock.release()
+
+
 def test_large_history_preserves_old_updates_and_deletes_with_slow_metadata(tmp_path, monkeypatch):
     source, local, request = _databases(tmp_path)
     original_exists = os.path.exists
+    original_probe = worker.db_writer_busy
     probes = []
 
     def slow_metadata(path):
-        if str(path) in {request["writer_lock_path"], request["rotation_lock_path"]}:
+        if str(path) == request["rotation_lock_path"]:
             probes.append(path)
             time.sleep(.001)  # Model metadata latency, rather than SQLite xRead.
         return original_exists(path)
 
+    def slow_writer_probe(path):
+        probes.append(path)
+        time.sleep(.001)
+        return original_probe(path)
+
     before = hashlib.sha256(source.read_bytes()).digest()
     local_before = local.read_bytes()
     monkeypatch.setattr(os.path, "exists", slow_metadata)
+    monkeypatch.setattr(worker, "db_writer_busy", slow_writer_probe)
     result = worker._sync_snapshot_with_network_lease(request)
     assert result["status"] == "snapshot_ready" and result["sync_mode"] == "delta"
     metrics = result["delta_metrics"]
@@ -83,7 +104,7 @@ def test_large_history_preserves_old_updates_and_deletes_with_slow_metadata(tmp_
     assert metrics["coordination_check_count"] >= 12_000
     # A 1 ms metadata call for every row previously caused seconds of delay.
     # Bound the actual costly operations, without a fragile wall-clock limit.
-    assert len(probes) < 64
+    assert request["writer_lock_path"] in probes and len(probes) < 64
     assert metrics["coordination_probe_count"] < 25
     assert metrics["coordination_probe_ms"] > 0
     with closing(sqlite3.connect(result["temp_db_path"])) as candidate:
@@ -107,7 +128,7 @@ def _clock(monkeypatch):
     ("rotation_lock_path", worker.LocalReplicaRotationBusy),
 ])
 def test_writer_and_rotation_interrupt_historical_scan_with_bounded_poll(
-    tmp_path, monkeypatch, lock_name, error_class
+    tmp_path, monkeypatch, lock_name, error_class, publish_lock
 ):
     _, local, request = _databases(tmp_path)
     clock = _clock(monkeypatch)
@@ -121,7 +142,7 @@ def test_writer_and_rotation_interrupt_historical_scan_with_bounded_poll(
         key_calls += 1
         clock.now += .001
         if key_calls == 200:
-            Path(request[lock_name]).write_text("pending", encoding="utf-8")
+            publish_lock(request[lock_name])
             requested_at.append(clock.now)
         return original_key(row, info)
 
@@ -140,7 +161,7 @@ def test_writer_and_rotation_interrupt_historical_scan_with_bounded_poll(
     ("rotation_lock_path", worker.LocalReplicaRotationBusy),
 ])
 def test_final_fence_rejects_lock_appearing_inside_poll_interval(
-    tmp_path, monkeypatch, changed, lock_name, error_class
+    tmp_path, monkeypatch, changed, lock_name, error_class, publish_lock
 ):
     _, local, request = _databases(tmp_path, changed=changed)
     _clock(monkeypatch)  # Time never reaches the next periodic metadata poll.
@@ -154,7 +175,7 @@ def test_final_fence_rejects_lock_appearing_inside_poll_interval(
         result = capture(connection, path)
         calls += 1
         if calls == 2:
-            Path(request[lock_name]).write_text("pending", encoding="utf-8")
+            publish_lock(request[lock_name])
         return result
 
     monkeypatch.setattr(replica_source_stamp, "capture_source_stamp", final_stamp)
@@ -194,6 +215,7 @@ def test_slow_metadata_probes_do_not_restart_on_every_row(monkeypatch):
         return False
 
     monkeypatch.setattr(os.path, "exists", slow_metadata)
+    monkeypatch.setattr(worker, "db_writer_busy", slow_metadata)
     probe = worker._DeltaCoordinationProbe("writer.lock", "rotation.lock")
     for _ in range(10_000):
         probe()
@@ -232,7 +254,7 @@ def test_local_cancel_during_fsync_rejects_candidate_even_with_separate_fence(tm
     ("rotation_lock_path", worker.LocalReplicaRotationBusy),
 ])
 def test_writer_interrupts_native_size_scan_before_it_finishes(
-    tmp_path, monkeypatch, scan_side, lock_name, error_class
+    tmp_path, monkeypatch, scan_side, lock_name, error_class, publish_lock
 ):
     source, local, request = _databases(tmp_path)
     clock = _clock(monkeypatch)
@@ -248,7 +270,7 @@ def test_writer_interrupts_native_size_scan_before_it_finishes(
         if side == scan_side:
             clock.now += .001
             if scanned[side] == 200:
-                Path(request[lock_name]).write_text("pending", encoding="utf-8")
+                publish_lock(request[lock_name])
                 requested_at.append(clock.now)
         return len(value) + 32
 

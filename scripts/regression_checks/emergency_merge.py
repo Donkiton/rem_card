@@ -669,10 +669,17 @@ def _check_merge_dry_run_validates_remote_medical_and_settings_db(temp_root: str
 
 
 def _check_merge_dry_run_acquires_or_checks_remote_db_lock(temp_root: str) -> tuple[bool, str]:
+    from rem_card.app.sqlite_shared import FileWriteLock
+
     fixture = _prepare_merge_dry_run_fixture(temp_root)
     lock_path = os.path.join(fixture["network_baza"], "archiv", "db.lock")
-    Path(lock_path).write_text("busy", encoding="utf-8")
-    result = _run_merge_dry_run_fixture(fixture)
+    writer = FileWriteLock(lock_path)
+    if not writer.acquire("test", "clinical_write"):
+        return False, "failed to reserve the shared writer for the dry-run test"
+    try:
+        result = _run_merge_dry_run_fixture(fixture)
+    finally:
+        writer.release()
     if result.result_status != "blocked_locks":
         return False, f"active remote db.lock did not block: {result.to_dict()}"
     return True, "ok"
@@ -1098,22 +1105,31 @@ def _check_mode_a_merge_requires_settings_validation(temp_root: str) -> tuple[bo
 
 
 def _check_mode_a_merge_requires_no_role_session_locks(temp_root: str) -> tuple[bool, str]:
+    from rem_card.app.sqlite_shared import db_writer_busy
+
     fixture = _prepare_mode_a_merge_fixture(temp_root)
     lock_path = os.path.join(fixture["network_baza"], "session_locks", "doctor.lock")
     Path(lock_path).write_text("busy", encoding="utf-8")
     result = _run_mode_a_merge_fixture(fixture)
     if result.result_status != "blocked" or result.error_code != "active_session_lock":
         return False, f"role/session lock did not block merge: {result.to_dict()}"
-    if os.path.exists(os.path.join(fixture["network_baza"], "archiv", "db.lock")):
+    if db_writer_busy(os.path.join(fixture["network_baza"], "archiv", "db.lock")):
         return False, "remote db.lock was not released after session lock blocker"
     return True, "ok"
 
 
 def _check_mode_a_merge_requires_remote_db_lock(temp_root: str) -> tuple[bool, str]:
+    from rem_card.app.sqlite_shared import FileWriteLock
+
     fixture = _prepare_mode_a_merge_fixture(temp_root)
     lock_path = os.path.join(fixture["network_baza"], "archiv", "db.lock")
-    Path(lock_path).write_text("busy", encoding="utf-8")
-    result = _run_mode_a_merge_fixture(fixture)
+    writer = FileWriteLock(lock_path)
+    if not writer.acquire("test", "clinical_write"):
+        return False, "failed to reserve the shared writer for the merge test"
+    try:
+        result = _run_mode_a_merge_fixture(fixture)
+    finally:
+        writer.release()
     if result.result_status != "blocked" or result.error_code != "locks_unavailable":
         return False, f"remote db.lock did not block merge: {result.to_dict()}"
     return True, "ok"

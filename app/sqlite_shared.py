@@ -17,6 +17,7 @@ from contextlib import nullcontext
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, ContextManager, Optional
 
 from rem_card.app.db_wait_diagnostics import observe, mark_stage, mark_retry, current_context, current_operation
@@ -26,6 +27,7 @@ from rem_card.app import sqlite_connection_diagnostics as connection_diagnostics
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.db_availability import DatabaseClosedError
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
+from rem_card.app.unified_access import _ByteLock
 from rem_card.app.write_operation_diagnostics import (
     WriteOperationDiagnostics, current_write_diagnostic_context,
     write_diagnostic_fields, write_diagnostic_scope, write_operation_family,
@@ -225,6 +227,9 @@ def describe_sqlite_lock_holder(lock_path: str) -> dict[str, Any]:
         return base
     try:
         with open(path, "r", encoding="utf-8") as fh:
+            if is_persistent_db_lock(path) and not db_writer_busy(path):
+                base["reason"] = "unlocked"
+                return base
             payload = json.load(fh)
     except FileNotFoundError:
         base["reason"] = "missing"
@@ -930,18 +935,26 @@ def _backup_snapshot(
         record_metric("backup_result", backup_result, source=source, backup_path=backup_path, force_flush=True)
 
 
-def restore_database(db_path: str, backup_path: str):
+def restore_database(db_path: str, backup_path: str, *, db_lock: Optional["FileWriteLock"] = None):
+    if db_lock is not None:
+        db_lock.assert_owned()
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
-    temp_path = f"{db_path}.restore_tmp_{os.getpid()}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
-    shutil.copy2(backup_path, temp_path)
-    ok, reason = validate_sqlite_file(temp_path)
-    if not ok:
+    temp_path = f"{db_path}.restore_tmp_{uuid.uuid4().hex}"
+    try:
+        shutil.copy2(backup_path, temp_path)
+        ok, reason = validate_sqlite_file(temp_path)
+        if not ok:
+            raise sqlite3.DatabaseError(f"restore source failed validation: {reason}")
+        # A long copy or validation can outlive the original SMB handle.
+        if db_lock is not None:
+            db_lock.assert_owned()
+        os.replace(temp_path, db_path)
+    except BaseException:
         try:
             os.remove(temp_path)
-        except Exception:
+        except OSError:
             pass
-        raise sqlite3.DatabaseError(f"restore source failed validation: {reason}")
-    os.replace(temp_path, db_path)
+        raise
     ok, reason = validate_sqlite_file(db_path)
     if not ok:
         raise sqlite3.DatabaseError(f"restored database failed validation: {reason}")
@@ -1209,6 +1222,106 @@ def _time_db_lock_call(timing: _DbLockTiming | None, phase: str, function, /, *a
         timing.phases_ms[phase] = timing.phases_ms.get(phase, 0.0) + elapsed_ms
 
 
+def is_persistent_db_lock(path: str | os.PathLike) -> bool:
+    return os.path.basename(path).casefold() == "db.lock"
+
+
+class _DatabaseGate(_ByteLock):
+    """Keep the Windows byte lock on the same handle for the entire write.
+
+    Lock beyond EOF so readers can still inspect the JSON owner. The stable
+    prefix distinguishes a crashed writer from a pre-upgrade marker, whose
+    owner never participated in the byte-lock protocol.
+    """
+
+    # A tab is valid JSON whitespace. Old markers always started with '{',
+    # so even a short first write can be recognized after a power loss.
+    PREFIX = b'\t{"db_lock_format":2,'
+    MAX_METADATA = 65536
+
+    def __init__(self, path, *, shared=False):
+        super().__init__(Path(path), shared=shared, offset=self.MAX_METADATA)
+
+    def _read(self, size):
+        if self._fd is None:
+            raise OSError("Database lock handle is closed")
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        return os.read(self._fd, size)
+
+    def legacy_busy(self) -> bool:
+        """Only an exclusive writer may retire a proven abandoned marker."""
+        prefix = self._read(len(self.PREFIX))
+        if self.PREFIX.startswith(prefix):
+            return False
+        # A legacy process may still hold the old publication-based lock.
+        # Never decide on the basis of its age or a remote PID.
+        raw = self._read(self.MAX_METADATA + 1)
+        if len(raw) > self.MAX_METADATA:
+            return True
+        try:
+            owner = json.loads(raw)
+        except ValueError:
+            return True
+        if not isinstance(owner, dict) or not _same_host(owner.get("host"), socket.gethostname()):
+            return True
+        # A coercion or a narrowing DWORD conversion could check a different
+        # process and incorrectly retire an unidentifiable marker.
+        pid = owner.get("pid")
+        if type(pid) is not int or not 1 <= pid <= 0xFFFFFFFF:
+            return True
+        if is_local_pid_alive(pid) is not False or self._read(self.MAX_METADATA + 1) != raw:
+            return True
+        if not self.shared:
+            # Keep the byte lock on this handle. Persist the empty v2 starting
+            # state first, so a torn first write cannot retain a legacy suffix.
+            os.ftruncate(self._fd, 0)
+            os.fsync(self._fd)
+        return False
+
+    def publish(self, payload):
+        raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        raw = self.PREFIX + raw[1:]
+        if len(raw) > self.MAX_METADATA:
+            raise ValueError("Database lock metadata too large")
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        written = os.write(self._fd, raw)
+        if written != len(raw):
+            raise OSError("Incomplete database lock metadata")
+        os.ftruncate(self._fd, written)
+
+    def verify(self, token):
+        # Use the original SMB handle. Reopening the path could silently
+        # connect a resumed client to a different writer's lock.
+        raw = self._read(self.MAX_METADATA)
+        if not raw.startswith(self.PREFIX):
+            raise OSError("Database lock identity lost")
+        try:
+            owner = json.loads(raw)
+        except ValueError as exc:
+            raise OSError("Database lock metadata unavailable") from exc
+        if not isinstance(owner, dict) or owner.get("lock_token") != token:
+            raise OSError("Database lock ownership changed")
+        if os.name != "nt" and not os.path.samestat(os.fstat(self._fd), os.stat(self.path)):
+            raise OSError("Database lock file replaced")
+
+
+def db_writer_busy(path: str | os.PathLike) -> bool:
+    """A momentary probe, never permission to write. Propagate I/O failures."""
+    if not is_persistent_db_lock(path):
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            return False
+        return True
+    gate = _DatabaseGate(path, shared=True)
+    if not gate.acquire(blocking=False):
+        return True
+    try:
+        return gate.legacy_busy()
+    finally:
+        gate.release()
+
+
 class FileWriteLock:
     _AUDITED_SOURCES = {
         "db_rotation",
@@ -1252,7 +1365,8 @@ class FileWriteLock:
         self._owner_token = None
         self._owner_thread_id = None
         self._owner_timing: _DbLockTiming | None = None
-        self._measure_db_lock = os.path.basename(lock_path).lower() == "db.lock"
+        self._persistent = is_persistent_db_lock(lock_path)
+        self._gate: _DatabaseGate | None = None
         self._reentrancy = 0
         self._mutex = threading.Lock()
 
@@ -1566,6 +1680,8 @@ class FileWriteLock:
         expected_owner_pid: int | None = None,
         expected_owner_source: str | None = None,
     ) -> bool:
+        if self._persistent:
+            return False
         started = time.perf_counter()
         snapshot = self._read_lock_snapshot()
         if not snapshot.exists:
@@ -1677,7 +1793,7 @@ class FileWriteLock:
         source: str,
         metric_context: dict[str, Any] | None = None,
     ) -> bool:
-        if not self.allow_malformed_cleanup:
+        if self._persistent or not self.allow_malformed_cleanup:
             return False
         started = time.perf_counter()
         snapshot = self._read_lock_snapshot()
@@ -1811,10 +1927,12 @@ class FileWriteLock:
         thread_id = threading.get_ident()
         with self._mutex:
             if self._owner_thread_id == thread_id and self._owner_token is not None:
+                if self._persistent:
+                    self._gate.verify(self._owner_token["lock_token"])
                 self._reentrancy += 1
                 return True
 
-        timing = _DbLockTiming(source, metric_context) if self._measure_db_lock else None
+        timing = _DbLockTiming(source, metric_context) if self._persistent else None
         acquired = False
         try:
             acquired = self._acquire(owner_id, source, thread_id, metric_context, timing)
@@ -1823,9 +1941,47 @@ class FileWriteLock:
             if timing is not None:
                 timing.report_acquire(acquired)
 
+    def _acquire_gate(self, payload, thread_id, timing):
+        gate = _DatabaseGate(self.lock_path)
+        try:
+            if (not _time_db_lock_call(timing, "system_lock", gate.acquire, blocking=False)
+                    or _time_db_lock_call(timing, "check_existing", gate.legacy_busy)):
+                timing.existing_lock_seen = True
+                owner = _time_db_lock_call(timing, "inspect_existing", self._try_read_payload)
+                timing.existing_payload = owner if isinstance(owner, dict) else None
+                return False
+            _time_db_lock_call(timing, "publish", gate.publish, payload)
+            timing.published_lock(payload["lock_token"])
+            with self._mutex:
+                self._owner_token = payload
+                self._owner_thread_id = thread_id
+                self._owner_timing = timing
+                self._reentrancy = 1
+                self._gate = gate
+                gate = None
+            if payload["source"] in self._AUDITED_SOURCES:
+                _write_metric("sqlite_write_lock_acquired", 1, lock_path=self.lock_path,
+                              operation_name=payload["source"], source=payload["source"],
+                              lock_token=payload["lock_token"])
+            return True
+        finally:
+            if gate is not None:
+                gate.release()
+
+    def assert_owned(self):
+        """Stop the operation if the original SMB handle or owner was lost."""
+        if not self._persistent:
+            return
+        with self._mutex:
+            if self._gate is None or self._owner_thread_id != threading.get_ident():
+                raise OSError("Database write lock is not held by this thread")
+            self._gate.verify(self._owner_token["lock_token"])
+
     def _acquire(self, owner_id, source, thread_id, metric_context, timing) -> bool:
-        _time_db_lock_call(timing, "prepare_directory", os.makedirs, os.path.dirname(self.lock_path), exist_ok=True)
+        _time_db_lock_call(timing, "prepare_directory", os.makedirs, os.path.dirname(self.lock_path) or ".", exist_ok=True)
         payload = self._build_payload(owner_id, source)
+        if self._persistent:
+            return self._acquire_gate(payload, thread_id, timing)
         raw = json.dumps(payload, ensure_ascii=True).encode("utf-8")
 
         while True:
@@ -1912,6 +2068,19 @@ class FileWriteLock:
             if self._owner_token is None:
                 return False
             owner_token = dict(self._owner_token)
+            if self._persistent:
+                try:
+                    self._gate.verify(owner_token["lock_token"])
+                    owner_token["timestamp"] = time.time()
+                    for key, value in (metadata or {}).items():
+                        if key not in {"lock_token", "pid", "host", "user_id", "thread_id", "db_lock_format"}:
+                            owner_token[key] = value
+                    self._gate.publish(owner_token)
+                    self._owner_token = owner_token
+                    return True
+                except OSError:
+                    self.logger.warning("Database lock refresh failed: %s", self.lock_path, exc_info=True)
+                    return False
 
         expected_token = str(owner_token.get("lock_token") or "")
         if not expected_token:
@@ -1970,18 +2139,26 @@ class FileWriteLock:
 
             owner_token = dict(self._owner_token)
             timing = self._owner_timing
+            gate, self._gate = self._gate, None
             self._owner_token = None
             self._owner_thread_id = None
             self._owner_timing = None
             self._reentrancy = 0
 
-        if timing is None:
+        if not self._persistent:
             return self._release_owned_lock(owner_token)
         started = time.perf_counter()
         released = False
         try:
-            released = self._release_owned_lock(owner_token)
+            gate.release()
+            released = True
+            if owner_token["source"] in self._AUDITED_SOURCES:
+                _write_metric("sqlite_write_lock_released", 1, lock_path=self.lock_path,
+                              source=owner_token["source"], lock_token=owner_token["lock_token"])
             return released
+        except OSError:
+            self.logger.warning("Database lock release failed: %s", self.lock_path, exc_info=True)
+            return False
         finally:
             timing.report_release(started, released)
 
@@ -2482,6 +2659,10 @@ class SQLiteWriteController:
             timestamp_ms=_timestamp_ms(),
             **state.metric_context,
         )
+        # A persistent marker can contain the previous writer's diagnostics.
+        # Probe its owner only after an actual conflict, off the fast path.
+        if is_persistent_db_lock(self.lock_path):
+            return active_payload, total_wait_ms
         holder = describe_sqlite_lock_holder(self.lock_path)
         if holder.get("readable"):
             active_payload["lock_holder"] = holder
@@ -2658,6 +2839,7 @@ class SQLiteWriteController:
             _set_active_sqlite_operation(state.thread_id, active_payload)
             if before_begin is not None:
                 before_begin()
+                self.lock.assert_owned()
             mark_stage("sqlite_begin_wait")
             conn.execute("BEGIN IMMEDIATE")
             connection_diagnostics.transaction_started(conn, "write", source=state.source)
@@ -2859,6 +3041,7 @@ class SQLiteWriteController:
         state: _WriteTransactionState,
     ) -> None:
         if not state.is_bounded_write:
+            self.lock.assert_owned()
             conn.execute("COMMIT")
             return
 
@@ -2904,6 +3087,9 @@ class SQLiteWriteController:
                 )
                 if self._remaining_ms(state.deadline) <= 0:
                     continue
+            self.lock.assert_owned()
+            if self._remaining_ms(state.deadline) <= 0:
+                continue
             try:
                 conn.execute("COMMIT")
                 if retry_count:

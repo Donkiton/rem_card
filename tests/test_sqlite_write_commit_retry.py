@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import os
+import socket
 import sqlite3
 import threading
 import unittest
@@ -11,7 +14,142 @@ from unittest.mock import patch
 
 import pytest
 
-from rem_card.app.sqlite_shared import SQLiteWriteController, configure_connection
+from rem_card.app.sqlite_shared import FileWriteLock, SQLiteWriteController, configure_connection, db_writer_busy
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_lost_handle_rolls_back_without_releasing_next_owner(tmp_path, bounded):
+    database = tmp_path / "central.db"
+    path = tmp_path / "db.lock"
+    controller = SQLiteWriteController(str(database), str(path), "doctor")
+    replacement = FileWriteLock(str(path))
+    options = {"write_budget_ms": 5000} if bounded else {}
+    with closing(sqlite3.connect(database, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE items (value INTEGER)")
+        try:
+            with pytest.raises(OSError, match="handle is closed"):
+                with controller.transaction(conn, source="synthetic", write_options=options) as cursor:
+                    cursor.execute("INSERT INTO items VALUES (1)")
+                    # Simulate the SMB server dropping the old handle and granting
+                    # the lock to a new client while the first is still running.
+                    controller.lock._gate.release()
+                    assert replacement.acquire("nurse", "replacement")
+                    token = path.read_bytes()
+            assert db_writer_busy(path)
+            assert path.read_bytes() == token
+            assert not conn.in_transaction
+            assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (0,)
+        finally:
+            replacement.release()
+        with controller.transaction(conn, source="next") as cursor:
+            cursor.execute("INSERT INTO items VALUES (2)")
+        assert conn.execute("SELECT * FROM items").fetchall() == [(2,)]
+
+
+def test_interrupted_first_publication_is_recoverable_at_every_prefix_length(tmp_path):
+    from rem_card.app.sqlite_shared import _DatabaseGate
+
+    path = tmp_path / "db.lock"
+    lock = FileWriteLock(str(path))
+    for size in range(len(_DatabaseGate.PREFIX) + 1):
+        path.write_bytes(_DatabaseGate.PREFIX[:size])
+        assert not db_writer_busy(path)
+        assert lock.acquire("nurse", "retry")
+        assert lock.release()
+    path.write_bytes(b'{')
+    assert db_writer_busy(path)
+    assert not lock.acquire("doctor", "unknown-legacy")
+
+
+def test_torn_upgrade_of_dead_legacy_writer_allows_other_workstation(tmp_path, monkeypatch):
+    from rem_card.app import sqlite_shared
+
+    path = tmp_path / "db.lock"
+    old = json.dumps({"timestamp": 1789831212.132, "host": socket.gethostname(),
+                      "pid": 12345, "lock_token": "old"}).encode()
+    prefix = sqlite_shared._DatabaseGate.PREFIX
+    write = os.write
+    for size in range(len(prefix) + 1):
+        path.write_bytes(old)
+        original = path.stat()
+
+        def partial_write(fd, raw):
+            return write(fd, raw[:size] if raw.startswith(prefix) else raw)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(sqlite_shared, "is_local_pid_alive", lambda pid: False)
+            assert not db_writer_busy(path)
+            assert path.read_bytes() == old  # A shared probe must not migrate the file.
+            fault.setattr(os, "write", partial_write)
+            with pytest.raises(OSError, match="Incomplete database lock metadata"):
+                FileWriteLock(str(path)).acquire("doctor", "upgrade")
+        with patch.object(socket, "gethostname", return_value="second-workstation"):
+            assert not db_writer_busy(path), size
+            other = FileWriteLock(str(path))
+            assert other.acquire("nurse", "retry"), size
+            try:
+                other.assert_owned()
+                assert os.path.samestat(original, path.stat())
+            finally:
+                other.release()
+
+
+@pytest.mark.parametrize("pid", [True, 1.9, "1234", 0, -1, 2**32 + 1])
+def test_invalid_legacy_pid_cannot_authorize_migration(tmp_path, pid):
+    path = tmp_path / "db.lock"
+    original = json.dumps({"host": socket.gethostname(), "pid": pid}).encode()
+    path.write_bytes(original)
+    with patch("rem_card.app.sqlite_shared.is_local_pid_alive", return_value=False) as probe:
+        assert db_writer_busy(path)
+        assert not FileWriteLock(str(path)).acquire("doctor", "upgrade")
+        probe.assert_not_called()
+    assert path.read_bytes() == original
+
+
+def test_legacy_owner_change_during_upgrade_preserves_replacement(tmp_path, monkeypatch):
+    from rem_card.app import sqlite_shared
+
+    path = tmp_path / "db.lock"
+    old = {"host": socket.gethostname(), "pid": 12345, "lock_token": "old"}
+    path.write_text(json.dumps(old), encoding="utf-8")
+    replacement = json.dumps({**old, "lock_token": "new", "pid": os.getpid()}).encode()
+
+    def replace_before_migration(pid):
+        path.write_bytes(replacement)
+        return False
+
+    monkeypatch.setattr(sqlite_shared, "is_local_pid_alive", replace_before_migration)
+    assert not FileWriteLock(str(path)).acquire("doctor", "upgrade")
+    assert path.read_bytes() == replacement
+
+
+def test_persistent_lock_fails_closed_and_recovers_after_metadata_error(tmp_path, monkeypatch):
+    from rem_card.app import sqlite_shared
+
+    path = tmp_path / "db.lock"
+    lock = FileWriteLock(str(path))
+    path.write_bytes(sqlite_shared._DatabaseGate.PREFIX + b'"pid":')
+    original = path.stat()
+    with monkeypatch.context() as fault:
+        def fail(*args):
+            raise OSError("network unavailable")
+
+        fault.setattr(sqlite_shared._DatabaseGate, "publish", fail)
+        with pytest.raises(OSError, match="network unavailable"):
+            lock.acquire("doctor", "fault")
+        fault.setattr(sqlite_shared._DatabaseGate, "_read", fail)
+        with pytest.raises(OSError, match="network unavailable"):
+            db_writer_busy(path)
+    assert lock.acquire("nurse", "retry")
+    try:
+        assert db_writer_busy(path)
+        assert not FileWriteLock(str(path)).acquire("doctor", "concurrent")
+        assert lock.refresh(metadata={"role": "nurse"})
+        lock.assert_owned()
+    finally:
+        lock.release()
+    assert path.stat().st_ino == original.st_ino
+    assert not db_writer_busy(path)
 
 
 class SQLiteWriteCommitRetryTest(unittest.TestCase):

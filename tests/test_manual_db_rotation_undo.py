@@ -52,6 +52,37 @@ def _rotate(db_path: str, archive_dir: str) -> dict:
     )
 
 
+def test_stage6_rotation_reports_only_active_db_lock_and_remaining_markers(tmp_path, monkeypatch):
+    from scripts.regression_checks.rotation import _create_db_cycle_fixture
+    from scripts.stage6_network_acceptance import _rotation_locks
+
+    monkeypatch.setenv("REMCARD_EMERGENCY_DB_ROOT", str(tmp_path / "emergency"))
+    archive = tmp_path / "archiv"
+    database = archive / "rao_journal.db"
+    _create_db_cycle_fixture(str(database), admission_dt="2026-01-10 08:00:00", active_bed=True)
+    path = archive / "db.lock"
+    result = _rotation_locks(tmp_path, database)
+    assert result["ok"], result
+    assert path.is_file()
+    assert not result["rotation_locks_left"]
+
+    writer = FileWriteLock(str(path))
+    assert writer.acquire("nurse", "test")
+    try:
+        busy = _rotation_locks(tmp_path, database)
+        assert not busy["ok"]
+        assert busy["rotation_locks_left"] == [str(path)]
+        writer.assert_owned()
+    finally:
+        writer.release()
+
+    stale = archive / "other.lock"
+    stale.touch()
+    leftover = _rotation_locks(tmp_path, database)
+    assert not leftover["ok"]
+    assert leftover["rotation_locks_left"] == [str(stale)]
+
+
 def test_manual_rotation_can_be_cancelled_before_patient_arrives(tmp_path):
     archive_dir = tmp_path / "archiv"
     db_path = archive_dir / "rao_journal.db"

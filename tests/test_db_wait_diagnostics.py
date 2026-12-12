@@ -216,7 +216,7 @@ def test_service_lock_signature_is_readable_by_other_clients(tmp_path, events, m
         conn.close()
     missing = sqlite_shared._lock_holder_metric_fields(sqlite_shared.describe_sqlite_lock_holder(lock.lock_path))
     assert missing['lock_holder_confidence'] == 'unknown'
-    assert missing['lock_holder_read_reason'] == 'missing'
+    assert missing['lock_holder_read_reason'] == 'unlocked'
     assert 'PRIVATE' not in str(events)
 
 
@@ -237,10 +237,11 @@ def test_native_blocker_is_not_misidentified_as_released_service_lock(tmp_path, 
         retry = next(data for name, data in metrics if name == 'sqlite_write_lock_wait_retry')
         assert retry['phase'] == 'begin_immediate'
         assert retry['sqlite_holder_confidence'] == 'unknown'
-        assert retry['lock_holder_read_reason'] == 'missing'
+        assert retry['lock_holder_read_reason'] == 'unlocked'
         assert retry['released_file_lock_owner']['pid'] == retry['diagnostic_pid']
         assert retry['released_file_lock_owner']['connection_id'] == retry['diagnostic_connection_id']
-        assert not (tmp_path/'db.lock').exists()
+        assert (tmp_path/'db.lock').is_file()
+        assert not sqlite_shared.db_writer_busy(tmp_path/'db.lock')
         finished = next(data for event, data in events if event == 'DB_WAIT_FINISHED' and data['source'] == 'connection_guard')
         assert finished['retries'] == 1
         assert any(stage['stage'] == 'sqlite_begin_wait' for stage in finished['stage_history'])

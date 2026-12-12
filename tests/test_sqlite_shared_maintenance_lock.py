@@ -18,6 +18,7 @@ if str(PACKAGE_PARENT) not in sys.path:
 
 from rem_card.app.sqlite_shared import (  # noqa: E402
     _SQLITE_NATIVE_MAINTENANCE_LOCK,
+    db_writer_busy,
     run_integrity_check,
     run_quick_check,
     SQLiteWriteController,
@@ -94,14 +95,16 @@ def test_background_write_budget_bounds_real_sqlite_busy_and_retires_blocked_han
         assert time.perf_counter() - started < 1.0
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             blocked.execute("PRAGMA busy_timeout")
-        assert not (tmp_path / "db.lock").exists()
+        assert (tmp_path / "db.lock").is_file()
+        assert not db_writer_busy(controller.lock_path)
         writer.execute("ROLLBACK")
         with closing(sqlite3.connect(path, isolation_level=None)) as replacement:
             assert replacement is not blocked
             with controller.transaction(replacement, write_options={"write_budget_ms": 1000}) as cursor:
                 cursor.execute("INSERT INTO entries VALUES ('saved')")
         assert writer.execute("SELECT value FROM entries").fetchall() == [("saved",)]
-        assert not (tmp_path / "db.lock").exists()
+        assert (tmp_path / "db.lock").is_file()
+        assert not db_writer_busy(controller.lock_path)
 
 
 def test_expired_background_body_rolls_back_before_commit_and_restores_timeout(tmp_path):
@@ -116,7 +119,8 @@ def test_expired_background_body_rolls_back_before_commit_and_restores_timeout(t
                 time.sleep(0.04)
         assert conn.execute("SELECT * FROM entries").fetchall() == []
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
-        assert not (tmp_path / "db.lock").exists()
+        assert (tmp_path / "db.lock").is_file()
+        assert not db_writer_busy(controller.lock_path)
         with controller.transaction(conn, write_options={"write_budget_ms": 1000}) as cursor:
             cursor.execute("INSERT INTO entries VALUES ('saved')")
         assert conn.execute("SELECT * FROM entries").fetchall() == [("saved",)]

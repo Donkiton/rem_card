@@ -16,7 +16,7 @@ from typing import Any
 
 from rem_card.app.db_lifecycle import DB_CYCLE_META_KEY
 from rem_card.app.db_wait_diagnostics import observe, observed_call, mark_stage, current_operation, bind_connection
-from rem_card.app.sqlite_shared import FileWriteLock, configure_connection, describe_sqlite_lock_holder
+from rem_card.app.sqlite_shared import FileWriteLock, configure_connection, db_writer_busy, describe_sqlite_lock_holder
 from rem_card.app.connection_diagnostics import connection_observation, connection_phase
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.replica_copy_diagnostics import current_copy, observed_copy
@@ -150,10 +150,7 @@ class _DeltaCoordinationProbe:
         started = time.perf_counter()
         self.probe_count += 1
         try:
-            if self.writer_lock_path and current_copy().call(
-                "writer_probe", os.path.exists, self.writer_lock_path
-            ):
-                raise LocalReplicaWriterBusy()
+            _yield_to_writer(self.writer_lock_path)
             if self.rotation_lock_path and os.path.exists(self.rotation_lock_path):
                 raise LocalReplicaRotationBusy()
         finally:
@@ -374,8 +371,7 @@ def _sync_snapshot(
             before_backup()
         if debug_delay_sec:
             time.sleep(debug_delay_sec)
-        if writer_lock_path and diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-            raise LocalReplicaWriterBusy()
+        _yield_to_writer(writer_lock_path)
 
         if progress_callback is not None:
             progress_callback("central_open")
@@ -444,8 +440,7 @@ def _sync_snapshot(
                     report_backup_progress(remaining, total)
                     return
                 last_writer_probe = now
-                if writer_lock_path and diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-                    raise LocalReplicaWriterBusy()
+                _yield_to_writer(writer_lock_path)
                 report_backup_progress(remaining, total)
             finally:
                 diagnostics.callback_end(observed_at)
@@ -523,16 +518,8 @@ def _sync_snapshot(
             _remove_with_sidecars(temp_db_path)
 
 
-def _check_writer_lock_before_snapshot(writer_lock_path: str) -> None:
-    diagnostics = current_copy()
-    if not writer_lock_path or not diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-        return
-    diagnostics.call(
-        "writer_lock_cleanup",
-        FileWriteLock(writer_lock_path).cleanup_abandoned,
-        source="local_replica_writer_probe",
-    )
-    if diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
+def _yield_to_writer(writer_lock_path: str) -> None:
+    if writer_lock_path and current_copy().call("writer_probe", db_writer_busy, writer_lock_path):
         raise LocalReplicaWriterBusy()
 
 
@@ -641,7 +628,7 @@ def _sync_snapshot_with_network_lease_observed(
             progress_callback("lease_acquire")
         if debug_lease_delay_sec:
             time.sleep(debug_lease_delay_sec)
-        _check_writer_lock_before_snapshot(writer_lock_path)
+        _yield_to_writer(writer_lock_path)
         if rotation_gate is not None and os.path.exists(rotation_lock_path):
             rotation_gate.cleanup_abandoned(
                 source="local_replica_rotation_gate",
@@ -666,8 +653,7 @@ def _sync_snapshot_with_network_lease_observed(
 
         def acquire_snapshot_gate() -> None:
             nonlocal snapshot_gate_acquired
-            if writer_lock_path and diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-                raise LocalReplicaWriterBusy()
+            _yield_to_writer(writer_lock_path)
             if snapshot_gate_acquired:
                 return
             if progress_callback is not None:
@@ -678,8 +664,7 @@ def _sync_snapshot_with_network_lease_observed(
             ):
                 raise LocalReplicaSnapshotBusy(describe_sqlite_lock_holder(snapshot_gate_path))
             snapshot_gate_acquired = True
-            if writer_lock_path and diagnostics.call("writer_probe", os.path.exists, writer_lock_path):
-                raise LocalReplicaWriterBusy()
+            _yield_to_writer(writer_lock_path)
             if rotation_gate is not None and os.path.exists(rotation_lock_path):
                 raise LocalReplicaRotationBusy()
 

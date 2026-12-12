@@ -14,7 +14,7 @@ from rem_card.app.emergency_metadata import EmergencySessionMetadata, atomic_wri
 from rem_card.app.emergency_paths import active_session_dir
 from rem_card.app.emergency_validation import validate_medical_db_snapshot
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
-from rem_card.app.sqlite_shared import configure_connection, restore_database, run_integrity_check, run_quick_check
+from rem_card.app.sqlite_shared import FileWriteLock, configure_connection, restore_database, run_integrity_check, run_quick_check
 
 
 ROW_LEVEL_MERGE_REPORT_VERSION = 1
@@ -353,7 +353,9 @@ class EmergencyRowLevelMergeService:
             session_locks = self._legacy._recheck_session_locks(context)
             if not session_locks.get("ok"):
                 return None
-            self._receipt_presence = has_merge_receipt(context.medical_db_path, session_id, approved_plan_digest)
+            receipt_present = has_merge_receipt(context.medical_db_path, session_id, approved_plan_digest)
+            locks[0].assert_owned()
+            self._receipt_presence = receipt_present
             if not self._receipt_presence:
                 return None
             self._outcome_uncertain = True
@@ -461,15 +463,22 @@ class EmergencyRowLevelMergeService:
         return self._finalize_success(session, result)
 
     def _apply_checked_plan(self, session, prereq, plan, digest, remote, lock_status, session_locks, report_path, started_at, started):
+        db_lock = lock_status["_locks"][0]
         backups = self._legacy.create_pre_merge_backups(session, prereq.context)
         # Persist uncertainty before COMMIT can happen, including process/power loss.
         current = self.store.read_active_session(session.emergency_session_id)
         self.store.write_active_session(replace(current, status="merging", merge_recovery_required=True))
         self._outcome_uncertain = True
-        applied = apply_row_merge_plan(prereq.context.medical_db_path, plan, session_id=session.emergency_session_id, approved_plan_digest=digest)
+        applied = apply_row_merge_plan(
+            prereq.context.medical_db_path, plan, db_lock=db_lock,
+            session_id=session.emergency_session_id, approved_plan_digest=digest,
+        )
         final = self.validate_final_remote_db(prereq.context.medical_db_path)
         if not final.get("ok"):
-            rollback = self._restore_remote_backup(prereq.context.medical_db_path, backups["remote_backup_path"], reason=str(final.get("reason") or "final validation failed"))
+            rollback = self._restore_remote_backup(
+                prereq.context.medical_db_path, backups["remote_backup_path"], db_lock=db_lock,
+                reason=str(final.get("reason") or "final validation failed"),
+            )
             result = self._rollback_result(session, prereq, plan, final, remote, lock_status, session_locks, report_path, started_at, started, backups, rollback)
             return self._record_blocked(session, result)
         fresh = self._legacy.create_fresh_standby_after_merge(prereq.context)
@@ -502,10 +511,13 @@ class EmergencyRowLevelMergeService:
         )
 
     def _rollback_result(self, session, prereq, plan, final, remote, lock_status, session_locks, report_path, started_at, started, backups, rollback):
+        restored = rollback.get("status") == "restored"
+        reason = str(final.get("reason") or "final validation failed")
+        if not restored:
+            reason += f". Не удалось подтвердить восстановление базы. {rollback.get('reason') or ''}"
         return self._result(
-            session_id=session.emergency_session_id, status="rolled_back", error_code="final_validation_failed",
-            error=str(final.get("reason") or "final validation failed"),
-            blockers=[_blocker("final_validation_failed", str(final.get("reason") or ""))], warnings=[*prereq.warnings, *plan.warnings],
+            session_id=session.emergency_session_id, status="rolled_back" if restored else "failed", error_code="final_validation_failed",
+            error=reason, blockers=[_blocker("final_validation_failed", reason)], warnings=[*prereq.warnings, *plan.warnings],
             report_path=report_path, marker_path=prereq.marker_path, dry_run_report_path=prereq.dry_run_report_path,
             remote_backup_path=backups["remote_backup_path"], local_backup_path=backups["local_backup_path"],
             base_last_change_id=int(session.base_last_change_id or 0), local_last_change_id=int(remote.get("local_last_change_id") or 0),
@@ -649,10 +661,13 @@ class EmergencyRowLevelMergeService:
             f"emergency_row_level_merge_{_stamp()}.json",
         )
 
-    def _restore_remote_backup(self, remote_db_path: str, backup_path: str, *, reason: str) -> dict[str, Any]:
+    def _restore_remote_backup(
+        self, remote_db_path: str, backup_path: str, *, reason: str, db_lock: FileWriteLock,
+    ) -> dict[str, Any]:
         try:
-            restore_database(remote_db_path, backup_path)
+            restore_database(remote_db_path, backup_path, db_lock=db_lock)
             validation = validate_medical_db_snapshot(remote_db_path)
+            db_lock.assert_owned()
             if validation.ok:
                 return {"status": "restored", "reason": reason, "remote_last_change_id": int(validation.last_change_id or 0)}
             return {"status": "restore_validation_failed", "reason": validation.reason}
@@ -1398,16 +1413,22 @@ def plan_digest(plan: RowMergePlan) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def apply_row_merge_plan(remote_db_path: str, plan: RowMergePlan, *, session_id: str | None = None, approved_plan_digest: str | None = None) -> dict[str, Any]:
+def apply_row_merge_plan(
+    remote_db_path: str, plan: RowMergePlan, *, db_lock: FileWriteLock,
+    session_id: str | None = None, approved_plan_digest: str | None = None,
+) -> dict[str, Any]:
+    db_lock.assert_owned()
     conn = _connect(remote_db_path, readonly=False)
     id_map: dict[tuple[str, Any], Any] = {}
     applied = 0
     try:
+        db_lock.assert_owned()
         conn.execute("BEGIN IMMEDIATE")
         try:
             if session_id and approved_plan_digest:
                 _ensure_merge_receipts_table(conn)
                 if _has_merge_receipt_conn(conn, session_id, approved_plan_digest):
+                    db_lock.assert_owned()
                     conn.execute("COMMIT")
                     return {"applied_operations": 0, "id_remap_count": 0, "receipt_reused": True}
             for op in reversed([item for item in plan.operations if item.action == "delete"]):
@@ -1429,6 +1450,7 @@ def apply_row_merge_plan(remote_db_path: str, plan: RowMergePlan, *, session_id:
                     "INSERT INTO emergency_merge_receipts(session_id, plan_digest, committed_at) VALUES (?, ?, ?)",
                     (session_id, approved_plan_digest, _now_text()),
                 )
+            db_lock.assert_owned()
             conn.execute("COMMIT")
             return {"applied_operations": applied, "id_remap_count": len(id_map)}
         except Exception:
@@ -1564,11 +1586,8 @@ def _remapped_row(row: dict[str, Any], id_map: dict[tuple[str, Any], Any]) -> di
 
 
 def _connect(path: str, *, readonly: bool) -> sqlite3.Connection:
-    if readonly:
-        uri = build_sqlite_file_uri(path, mode="ro")
-        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None, timeout=10.0)
-    else:
-        conn = sqlite3.connect(os.path.abspath(path), check_same_thread=False, isolation_level=None, timeout=10.0)
+    uri = build_sqlite_file_uri(path, mode="ro" if readonly else "rw")
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None, timeout=10.0)
     configure_connection(conn, readonly=readonly, profile="network")
     return conn
 

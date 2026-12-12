@@ -27,13 +27,17 @@ from rem_card.app.runtime_paths import (
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.version import APP_VERSION
 from rem_card.app.unified_db_schema import SCHEMA_REQUIRED_CLIENT_VERSION
-from rem_card.app.startup_check_worker import StartupCheckAborted, check_startup_cancelled
+from rem_card.app.startup_check_worker import (
+    StartupCheckAborted, check_startup_cancelled, startup_access_waiter,
+)
 from rem_card.app import role_admission
 from rem_card.app.sqlite_shared import (
     NETWORK_SAFE_DB_PROFILE,
     FileWriteLock,
     configure_connection,
+    db_writer_busy,
     describe_sqlite_lock_holder,
+    is_persistent_db_lock,
     run_quick_check,
     validate_sqlite_file,
 )
@@ -90,7 +94,8 @@ class _LockHeartbeat:
 
     def stop(self):
         self._stop.set()
-        self._thread.join(timeout=1.0)
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
 
     def _write(self):
         self.lock.refresh(metadata={"role": self.role, "source": self.source})
@@ -487,8 +492,9 @@ def _acquire_lock_with_wait(
     source: str,
     role: Optional[str],
     baza_dir: str,
-    wait_retry: Callable[[float], None] = time.sleep,
+    wait_retry: Callable[[float], None] | None = None,
 ) -> tuple[FileWriteLock, _LockHeartbeat]:
+    wait_retry = wait_retry or startup_access_waiter()
     lock = FileWriteLock(lock_path, stale_timeout_sec=stale_timeout_sec)
     deadline = time.monotonic() + max(1.0, wait_sec)
     last_log = 0.0
@@ -502,13 +508,17 @@ def _acquire_lock_with_wait(
         )
         if lock.acquire(owner_id=owner_id, source=source):
             heartbeat = _LockHeartbeat(lock, role=role, source=source)
-            heartbeat.start()
-            write_audit_event(
-                f"{source}_lock_acquired",
-                baza_dir=baza_dir,
-                role=role,
-                details={"lock_path": lock_path},
-            )
+            try:
+                heartbeat.start()
+                write_audit_event(
+                    f"{source}_lock_acquired",
+                    baza_dir=baza_dir,
+                    role=role,
+                    details={"lock_path": lock_path},
+                )
+            except BaseException:
+                _release_lock(lock, heartbeat)
+                raise
             return lock, heartbeat
         now = time.time()
         if now - last_log >= 10:
@@ -519,7 +529,7 @@ def _acquire_lock_with_wait(
                 role=role,
                 details={"lock_path": lock_path},
             )
-        wait_retry(min(2.0, max(0.0, deadline - time.monotonic())))
+        (wait_retry or time.sleep)(min(2.0, max(0.0, deadline - time.monotonic())))
     raise TimeoutError(f"Could not acquire {source} lock: {lock_path}")
 
 
@@ -531,9 +541,10 @@ def _remove_stale_startup_lock_if_needed(
     role: Optional[str],
     baza_dir: str,
 ):
-    # A stale heartbeat is an anomaly, not proof that a remote writer stopped.
-    # The shared implementation rechecks the owner before removing a dead local
-    # process's lock. Unreadable files and unverifiable remote owners stay busy.
+    # Persistent db.lock is never removed. Other startup locks still use
+    # owner-checked cleanup of abandoned marker files.
+    if is_persistent_db_lock(lock_path):
+        return
     lock = FileWriteLock(
         lock_path, stale_timeout_sec=stale_timeout_sec,
         allow_expired_lease_cleanup=False, allow_legacy_replica_cleanup=False,
@@ -546,10 +557,12 @@ def _remove_stale_startup_lock_if_needed(
 
 
 def _release_lock(lock: Optional[FileWriteLock], heartbeat: Optional[_LockHeartbeat]):
-    if heartbeat:
-        heartbeat.stop()
-    if lock:
-        lock.release()
+    try:
+        if heartbeat:
+            heartbeat.stop()
+    finally:
+        if lock:
+            lock.release()
 
 
 @measured("startup_database_check")
@@ -569,6 +582,7 @@ def _check_quick_direct(
         return False, "database file does not exist", False
     conn = None
     writer_detected = False
+    probe_error = None
     try:
         uri = build_sqlite_file_uri(db_path, mode="ro")
         with startup_span("startup_database_open", target="central_medical"):
@@ -593,9 +607,15 @@ def _check_quick_direct(
             next_writer_probe = float("-inf")
 
             def yield_to_writer() -> int:
-                nonlocal next_writer_probe, writer_detected
+                nonlocal next_writer_probe, writer_detected, probe_error
                 if time.monotonic() >= next_writer_probe:
-                    writer_detected = os.path.exists(writer_lock_path)
+                    try:
+                        writer_detected = db_writer_busy(writer_lock_path)
+                    except OSError as exc:
+                        # SQLite translates exceptions in progress callbacks to
+                        # SQLITE_INTERRUPT. Keep the actual access failure.
+                        probe_error = exc
+                        return 1
                     next_writer_probe = time.monotonic() + WRITER_LOCK_PROBE_INTERVAL_SEC
                 return int(writer_detected)
 
@@ -610,6 +630,8 @@ def _check_quick_direct(
                 pass
         return ok, result, not ok
     except Exception as exc:
+        if probe_error is not None:
+            return False, f"writer lock unavailable: {probe_error}", False
         if (writer_detected and isinstance(exc, sqlite3.Error)
                 and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT):
             from rem_card.app.startup_snapshot import _WRITER_BUSY
@@ -631,28 +653,26 @@ def _check_quick_with_retries(
     baza_dir: str,
     role: Optional[str],
     attempts: int = 3,
+    under_writer_lock: bool = False,
 ) -> tuple[bool, str, bool]:
-    last_result = ""
-    last_confirmed_corruption = False
-    for attempt in range(1, max(1, attempts) + 1):
-        ok, result, confirmed_corruption = _check_quick(db_path)
+    from rem_card.app.startup_check_worker import current_startup_check_runner
+
+    runner = current_startup_check_runner()
+    # A worker making a snapshot would yield to the lock held by its own
+    # parent. Recovery needs a direct read of the source under that lock.
+    check = getattr(runner, "recheck_under_writer", _check_quick) if under_writer_lock else _check_quick
+    for attempt in range(1, attempts):
+        ok, result, confirmed_corruption = check(db_path)
         if ok or confirmed_corruption or not _is_retryable_availability_error(result):
             return ok, result, confirmed_corruption
-        last_result = result
-        last_confirmed_corruption = confirmed_corruption
         write_audit_event(
             "db_guard_retry",
             baza_dir=baza_dir,
             role=role,
             details={"db_path": db_path, "attempt": attempt, "reason": result},
         )
-        from rem_card.app.startup_check_worker import current_startup_check_runner
-        wait = getattr(current_startup_check_runner(), "wait_retry", None)
-        if wait:
-            wait(2.0)
-        else:
-            time.sleep(2.0)
-    return False, last_result, last_confirmed_corruption
+        (startup_access_waiter() or time.sleep)(2.0)
+    return check(db_path)
 
 
 def _publish_startup_quickcheck_result(db_path: str, *, check_mode="full", full_checked_at_epoch=None) -> None:
@@ -795,6 +815,7 @@ def _apply_network_safe_profile_with_lock(
                 baza_dir=baza_dir,
             )
         with startup_span("db_guard_apply_profile"):
+            db_lock.assert_owned()
             profile = _apply_network_safe_profile(db_path)
         write_audit_event(
             "sqlite_pragmas_applied",
@@ -841,6 +862,7 @@ def _recover_sqlite_rollback_journal(*, baza_dir, db_path, role, owner_id):
             if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
                 return False
         check_startup_cancelled()
+        db_lock.assert_owned()
         uri = build_sqlite_file_uri(db_path, mode="rw")
         with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
             conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
@@ -1097,7 +1119,7 @@ def _active_other_role_locks(baza_dir: str, *, stale_timeout_sec: float = 75.0) 
     return active
 
 
-def _restore_from_source(source_path: str, db_path: str) -> str:
+def _restore_from_source(source_path: str, db_path: str, db_lock: FileWriteLock) -> str:
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     temp_path = f"{db_path}.restore_tmp_{os.getpid()}_{_now_stamp()}"
     shutil.copy2(source_path, temp_path)
@@ -1108,6 +1130,7 @@ def _restore_from_source(source_path: str, db_path: str) -> str:
         except Exception:
             pass
         raise RuntimeError(f"selected recovery source failed temp validation: {reason}")
+    db_lock.assert_owned()
     os.replace(temp_path, db_path)
     ok, reason = validate_sqlite_file(db_path)
     if not ok:
@@ -1161,8 +1184,10 @@ def _recover_shared_db(
             baza_dir=baza_dir,
             role=role,
             attempts=2,
+            under_writer_lock=True,
         )
         if ok_after_lock:
+            db_lock.assert_owned()
             profile = _apply_network_safe_profile(db_path)
             write_audit_event(
                 "db_guard_ok",
@@ -1232,6 +1257,7 @@ def _recover_shared_db(
                 baza_dir=baza_dir,
             )
 
+        db_lock.assert_owned()
         quarantine_path = _quarantine_existing_db_sidecars(
             db_path,
             baza_dir,
@@ -1246,7 +1272,8 @@ def _recover_shared_db(
                 "app_version": APP_VERSION,
             },
         )
-        _restore_from_source(source_path, db_path)
+        _restore_from_source(source_path, db_path, db_lock)
+        db_lock.assert_owned()
         profile = _apply_network_safe_profile(db_path)
         write_audit_event(
             "sqlite_pragmas_applied",
@@ -1273,6 +1300,8 @@ def _recover_shared_db(
             quarantine_path=quarantine_path,
             baza_dir=baza_dir,
         )
+    except StartupCheckAborted:
+        raise
     except Exception as exc:
         write_audit_event(
             "shared_db_auto_recovery_failed",

@@ -9,7 +9,7 @@ import json
 import os
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,18 +73,19 @@ class CentralArchiveConnection:
         lock = FileWriteLock(str(self.root / "archiv" / "db.lock"))
         if not lock.acquire(f"operblock-export:{os.getpid()}", source):
             raise sqlite3.OperationalError("Основная база занята; отправка будет повторена.")
-        cursor = conn.cursor()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            result = operation(cursor)
-            conn.execute("COMMIT")
-            return result
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+            with closing(conn.cursor()) as cursor:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    result = operation(cursor)
+                    lock.assert_owned()
+                    conn.execute("COMMIT")
+                    return result
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
         finally:
-            cursor.close()
             lock.release()
 
     def run_read_operation(self, operation, source="operblock_local_read"):

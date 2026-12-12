@@ -4,6 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 from PySide6.QtWidgets import QApplication
@@ -48,8 +49,24 @@ def test_recovery_keeps_unknown_without_waiting_for_db_lock_and_clears_committed
             assert [(r["operation_id"], r["state"]) for r in coordinator.journal.read()] == [(unresolved, "pending")]
         finally:
             lock.release()
+        assert Path(db.medical_db_lock_path).is_file()
         report, = coordinator.recover()
         assert report["state"] == "failed" and report["retryable"]
+
+
+def test_missing_receipt_stays_unknown_when_writer_probe_fails(tmp_path, monkeypatch):
+    with _isolated_shared_db(tmp_path, monkeypatch, role="nurse") as (db, data):
+        coordinator, (pending_id,) = _interrupted_balances(db, data, tmp_path, [8])
+
+        def disconnected(path):
+            assert path == db.medical_db_lock_path
+            raise OSError("SMB share unavailable")
+
+        monkeypatch.setattr(clinical_write_module, "db_writer_busy", disconnected)
+        report, = coordinator.recover()
+        assert report["operation_id"] == pending_id
+        assert report["state"] == "unknown" and not report["retryable"]
+        assert coordinator.journal.read(pending_id)[0]["state"] == "pending"
 
 
 def test_recovery_shares_one_busy_timeout_and_uses_local_context(tmp_path, monkeypatch):
