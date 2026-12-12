@@ -4,10 +4,20 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _local_rem_card_bootstrap import bootstrap_local_rem_card
+
+    bootstrap_local_rem_card()
+
+from rem_card.app.runtime_log_reader import open_log, unique_segments
 
 
 TS_RE = re.compile(r"(?P<ts>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d{1,6})?)")
@@ -104,8 +114,11 @@ def _iter_input_files(path: Path) -> Iterable[Path]:
     if path.is_file():
         yield path
         return
-    for pattern in ("metrics_*.jsonl", "*.log", "*.txt", "fault*.jsonl", "crash*.log"):
-        yield from sorted(path.rglob(pattern))
+    patterns = ("metrics_*.jsonl", "*.log", "*.txt", "fault*.jsonl")
+    yield from unique_segments(sorted(
+        p for p in path.rglob("*") if p.is_file()
+        and any(p.match(pattern) or p.match(pattern + ".gz") for pattern in patterns)
+    ))
 
 
 def _date_matches(path: Path, date_filter: str | None) -> bool:
@@ -146,13 +159,13 @@ def _load_events(logs: Path, date_filter: str | None) -> list[Event]:
         if not _date_matches(path, date_filter):
             continue
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+            with open_log(path) as lines:
+                for line in lines:
+                    event = _parse_json_metric(line, str(path)) or _parse_text_event(line, str(path))
+                    if event is not None:
+                        events.append(event)
+        except (OSError, EOFError, zlib.error):
             continue
-        for line in lines:
-            event = _parse_json_metric(line, str(path)) or _parse_text_event(line, str(path))
-            if event is not None:
-                events.append(event)
     events.sort(key=lambda item: item.ts or datetime.min)
     return events
 

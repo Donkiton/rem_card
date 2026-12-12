@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import queue
 import socket
@@ -32,7 +33,7 @@ _AGGREGATOR = MetricAggregator()
 _DEFAULT_QUEUE_SIZE = 10000
 _DEFAULT_BATCH_SIZE = 250
 _DEFAULT_FLUSH_INTERVAL_SEC = 1.0
-_DEFAULT_LATEST_CHANGE_MIN_INTERVAL_SEC = 60.0
+_DEFAULT_LATEST_CHANGE_MIN_INTERVAL_SEC = 300.0
 
 
 def _enabled() -> bool:
@@ -96,23 +97,41 @@ def _metrics_path() -> str:
         return _CACHED_PATH
 
 
-def _write_payloads(payloads: list[dict[str, Any]]) -> None:
+def _metric_line(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":")) + "\n"
+
+
+def _write_payloads(payloads: list[dict[str, Any]]) -> bool:
     if not payloads:
-        return
+        return True
     try:
         with _METRICS_LOCK:
             if storage_enabled():
                 append_log_lines(
                     get_writable_runtime_logs_dir(), "metrics",
-                    (json.dumps(payload, ensure_ascii=False, default=str) + "\n" for payload in payloads),
+                    (_metric_line(payload) for payload in payloads),
                     extension="jsonl",
                 )
-                return
+                return True
             with open(_metrics_path(), "a", encoding="utf-8") as fh:
                 for payload in payloads:
-                    fh.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+                    fh.write(_metric_line(payload))
+        return True
     except Exception:
-        pass
+        return False
+
+
+def _write_batch(batch: list[dict[str, Any]]) -> None:
+    if _write_payloads(batch) is not False:
+        return
+    # These events have a short reference in the application log. Recover
+    # their full payload if the independent metrics writer fails after enqueue.
+    for payload in batch:
+        if payload["metric"] in {"central_connection_summary", "daily_backup_diagnostic"}:
+            try:
+                logging.getLogger("RemCard").warning("METRIC_WRITE_FAILED %s", _metric_line(payload).rstrip())
+            except Exception:
+                pass
 
 
 def _take_dropped_metric_payload() -> dict[str, Any] | None:
@@ -144,6 +163,8 @@ def _drain_queue(max_items: int | None = None, *, force_summaries: bool = False)
     if dropped_payload is not None:
         batch.append(dropped_payload)
     for summary in _AGGREGATOR.drain(force=force_summaries):
+        if summary["aggregated_count"] == 0:
+            continue
         batch.append({"ts": _now_iso(), "host": _HOSTNAME, "pid": _PID, **summary})
     return batch
 
@@ -151,12 +172,12 @@ def _drain_queue(max_items: int | None = None, *, force_summaries: bool = False)
 def _metrics_worker() -> None:
     interval = _flush_interval_sec()
     while not _METRICS_STOP.wait(interval):
-        _write_payloads(_drain_queue())
+        _write_batch(_drain_queue())
     while True:
         batch = _drain_queue(max_items=_batch_size(), force_summaries=True)
         if not batch:
             break
-        _write_payloads(batch)
+        _write_batch(batch)
 
 
 def _ensure_worker_started() -> queue.Queue:
@@ -183,7 +204,7 @@ def flush_metrics(timeout: float = 1.0) -> None:
         batch = _drain_queue(max_items=_batch_size(), force_summaries=True)
         if not batch:
             return
-        _write_payloads(batch)
+        _write_batch(batch)
 
 
 def shutdown_metrics(timeout: float = 1.0) -> None:
@@ -228,12 +249,13 @@ def _should_record_metric(name: str, value: Any, fields: dict[str, Any]) -> bool
     return False
 
 
-def record_metric(name: str, value: Any = None, *, force_flush: bool = False, **fields: Any):
+def record_metric(name: str, value: Any = None, *, force_flush: bool = False, **fields: Any) -> bool:
+    """Return whether the metric was accepted (not a durability receipt for async writes)."""
     if not _enabled():
-        return
+        return False
     detailed = _AGGREGATOR.detailed()
     if not (force_flush or detailed) and not _should_record_metric(str(name), value, fields):
-        return
+        return False
     payload = {
         "ts": _now_iso(),
         "metric": str(name),
@@ -245,20 +267,21 @@ def record_metric(name: str, value: Any = None, *, force_flush: bool = False, **
     try:
         if _AGGREGATOR.observe(payload, force_raw=force_flush or detailed):
             _ensure_worker_started()  # Flush summaries even when the app goes idle.
-            return
+            return True
     except Exception:
         pass  # Diagnostics must fail open to the existing detailed writer.
     if _sync_mode() or force_flush:
-        _write_payloads([payload])
-        return
+        return _write_payloads([payload])
     try:
         _ensure_worker_started().put_nowait(payload)
+        return True
     except queue.Full:
         global _DROPPED_METRICS
         with _DROPPED_LOCK:
             _DROPPED_METRICS += 1
     except Exception:
         pass
+    return False
 
 
 def enable_detailed_metrics(seconds: float = MAX_DETAIL_SEC) -> str:

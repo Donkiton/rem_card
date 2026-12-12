@@ -28,10 +28,23 @@ MAX_LOG_FLUSH_TIMEOUT_MS = 2000
 KNOWN_TEXT_PREFIXES = (
     "rem_card", "doctor", "nurse", "nurse_emergency", "operblock",
     "operblock_emergency", "operblock_planned", "path_setup", "startup",
-    "updater", "log_maintenance",
+    "updater", "log_maintenance", "db_wait",
 )
+LOG_SUBDIRS = ("application", "diagnostics", "metrics", "audit", "startup")
+
+
+def log_subdir(prefix: str) -> str:
+    if prefix in {"metrics", "audit"}:
+        return prefix
+    if prefix in {"startup", "updater", "path_setup"}:
+        return "startup"
+    if prefix in {"db_wait", "doctor_navigation", "log_maintenance"}:
+        return "diagnostics"
+    return "application"
+
+
 _WRITERS_LOCK = threading.RLock()
-_WRITERS: dict[tuple[int, str, str, str], "LogSegmentWriter"] = {}
+_WRITERS: dict[tuple[int, str, str, str, bool], "LogSegmentWriter"] = {}
 
 
 def storage_enabled() -> bool:
@@ -72,7 +85,8 @@ class LogSegmentWriter:
     """
 
     def __init__(self, directory: str, prefix: str, extension: str, *, managed: bool = True):
-        self.directory = Path(directory).absolute()
+        self.root = Path(directory).absolute()
+        self.directory = self.root / log_subdir(prefix) if managed else self.root
         self.prefix = safe_log_prefix(prefix)
         self.extension = extension
         if extension not in {"log", "jsonl"}:
@@ -113,7 +127,7 @@ class LogSegmentWriter:
             pass
         self.path = path
         if self.managed:
-            _request_cleanup(self.directory)
+            _request_cleanup(self.root)
 
     def write(self, lines: Iterable[str]) -> Path | None:
         with self._lock:
@@ -173,7 +187,7 @@ def append_log_lines(
         with path.open("a", encoding="utf-8") as stream:
             stream.writelines(lines)
         return path
-    key = (os.getpid(), os.path.normcase(os.path.abspath(directory)), prefix, extension)
+    key = (os.getpid(), os.path.normcase(os.path.abspath(directory)), prefix, extension, managed)
     with _WRITERS_LOCK:
         writer = _WRITERS.get(key)
         if writer is None:
@@ -188,7 +202,7 @@ class RuntimeLogHandler(logging.Handler):
         self.directory = directory
         self.prefix = prefix
         # Verify the destination during logger setup so fallback still works.
-        probe = LogSegmentWriter(directory, prefix, "log", managed=False)
+        probe = LogSegmentWriter(str(Path(directory) / log_subdir(prefix)), prefix, "log", managed=False)
         probe.write([""])
         probe_path = probe.path
         if probe_path is not None:
@@ -219,7 +233,7 @@ class RuntimeLogHandler(logging.Handler):
         self._start_worker()
 
     def _start_worker(self) -> None:
-        self._queue: queue.Queue[tuple[int, str]] = queue.Queue(maxsize=self._queue_size)
+        self._queue: queue.Queue[tuple[str, str]] = queue.Queue(maxsize=self._queue_size)
         self._idle = threading.Event()
         self._idle.set()
         self._closing = threading.Event()
@@ -270,6 +284,15 @@ class RuntimeLogHandler(logging.Handler):
             self._reported_dropped = max(self._reported_dropped, totals[0])
             self._reported_write_errors = max(self._reported_write_errors, totals[1])
 
+    def _write_stream(self, prefix: str, lines: list[str]) -> None:
+        try:
+            append_log_lines(self.directory, prefix, lines)
+        except OSError:
+            if prefix == self.prefix:
+                raise
+            # Keep wait evidence even when its subdirectory is unavailable.
+            append_log_lines(self.directory, self.prefix, lines)
+
     def _write_loop(self) -> None:
         try:
             while True:
@@ -287,16 +310,20 @@ class RuntimeLogHandler(logging.Handler):
                     except queue.Empty:
                         break
                 diagnostics, totals = self._pending_diagnostics()
-                lines = diagnostics + [line for _level, line in batch]
+                groups: dict[str, list[str]] = {}
+                for prefix, line in batch:
+                    groups.setdefault(prefix, []).append(line)
                 try:
-                    append_log_lines(self.directory, self.prefix, lines)
-                except Exception:
-                    # Logging must remain best-effort. The next successful batch
-                    # records how many write attempts were lost.
-                    with self._state_lock:
-                        self._write_errors += 1
-                else:
-                    self._mark_diagnostics_written(totals)
+                    for prefix, lines in groups.items():
+                        try:
+                            self._write_stream(prefix, diagnostics + lines)
+                        except Exception:
+                            # Do not discard other streams in the same batch.
+                            with self._state_lock:
+                                self._write_errors += 1
+                        else:
+                            self._mark_diagnostics_written(totals)
+                            diagnostics = []
                 finally:
                     for _item in batch:
                         self._queue.task_done()
@@ -309,7 +336,8 @@ class RuntimeLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             self._reset_after_fork()
-            item = (record.levelno, self.format(record) + "\n")
+            prefix = "db_wait" if record.name == "RemCard.DBWait" else self.prefix
+            item = (prefix, self.format(record) + "\n")
             with self._state_lock:
                 if not self._accepting:
                     self._dropped += 1

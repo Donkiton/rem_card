@@ -5,6 +5,7 @@ breadcrumbs. Unknown INFO records fail open. Metrics have independent controls.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -231,6 +232,10 @@ class CompactLogPolicy:
                 self._remember(record, now)
                 if _is_routine_info(record):
                     return output
+                reference = getattr(record, "remcard_metric_reference", None)
+                if reference and record.levelno == logging.INFO:
+                    record = copy.copy(record)
+                    record.msg, record.args = reference, ()
                 output.append(record)
                 return output
 

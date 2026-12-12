@@ -71,10 +71,29 @@ def _safe_backup_log(level: str, message: str, *args: Any) -> None:
 
 def _backup_diagnostic(event: str, **fields: Any) -> None:
     payload = {"diagnostic_version": 1, "event": event, **fields}
+    accepted = False
     try:
-        record_metric("daily_backup_diagnostic", 1, **payload)
+        accepted = record_metric("daily_backup_diagnostic", 1, **payload)
     except Exception:
         pass
+    # Short-lived children can exit before the metrics queue drains. Preserve
+    # their full text evidence, along with failures and unknown event types.
+    if (accepted and fields.get("attempt_id") and not fields.get("error_class")
+            and not fields.get("stop_errors") and fields.get("attempt_status") != "failure"
+            and (event in {"attempt_started", "cleanup_started", "stop_begin", "stop_action"}
+                 or (event in {"stop_end", "stop_action_finished"} and fields.get("child_state") == "stopped")
+                 or (event == "cleanup_result" and fields.get("completed"))
+                 or (event == "attempt_result" and fields.get("final_status") == "success")
+                 or (event == "attempt_outcome" and fields.get("attempt_status") == "success"))):
+        try:
+            reference = f"daily_backup_diagnostic event={event} attempt_id={fields['attempt_id']}"
+            for key in ("action", "child_state", "cleanup_pid", "attempt_status"):
+                if fields.get(key):
+                    reference += f" {key}={fields[key]}"
+            logger.info("Daily backup diagnostic: %s", payload, extra={"remcard_metric_reference": reference})
+            return
+        except Exception:
+            pass
     _safe_backup_log("info", "Daily backup diagnostic: %s", payload)
 
 

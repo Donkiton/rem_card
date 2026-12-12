@@ -65,8 +65,13 @@ def _permit(payload, now):
 
 
 def _emit(payload):
+    reference = None
     try:
-        record_metric("central_connection_summary", 1, **payload)
+        accepted = record_metric("central_connection_summary", 1, **payload)
+        if (accepted and payload.get("operation_id") and payload["outcome"] == "ok"
+                and not payload.get("failure_phase") and payload["elapsed_ms"] < SLOW_CONNECTION_MS):
+            reference = (f"central_connection_summary operation_id={payload['operation_id']} "
+                         f"source={payload['source']} elapsed_ms={payload['elapsed_ms']}")
     except Exception:
         pass
     try:
@@ -74,6 +79,7 @@ def _emit(payload):
         logging.getLogger("RemCard.Connection").info(
             "CENTRAL_CONNECTION_SUMMARY %s",
             json.dumps(payload, ensure_ascii=True, separators=(",", ":")),
+            extra={"remcard_metric_reference": reference},
         )
     except Exception:
         pass

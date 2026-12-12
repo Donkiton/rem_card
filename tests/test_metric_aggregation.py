@@ -22,7 +22,7 @@ class Clock:
 
 @pytest.fixture(autouse=True)
 def clean_settings(monkeypatch):
-    monkeypatch.delenv("REMCARD_METRICS_DETAIL_UNTIL", raising=False)
+    monkeypatch.setenv("REMCARD_METRICS_DETAIL_UNTIL", "")
     monkeypatch.setenv("REMCARD_METRICS_AGGREGATION_ENABLED", "1")
 
 
@@ -283,7 +283,7 @@ def test_shutdown_writes_partial_window_and_legacy_analyzer_reads_counts(metrics
         metrics.record_metric("read_duration_ms", value, status="ok", source="central")
     metrics.record_metric("event_loop_pause_ms", 1700)
     metrics.shutdown_metrics()
-    paths = list(tmp_path.glob("metrics_*.jsonl"))
+    paths = list(tmp_path.glob("metrics/metrics_*.jsonl"))
     assert paths
     payloads = [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
     assert sum(p.get("aggregated_count", 0) for p in payloads) == 2
@@ -403,6 +403,62 @@ def test_latest_change_state_is_bounded_without_hiding_new_cursors(metrics, monk
     assert captured[-1]["value"] == 2000
     metrics.record_metric("latest_change_id", 2000, admission_id=1099, source="fallback")
     assert captured[-1]["source"] == "fallback"
+
+
+def test_bed_check_reduces_idle_bytes_and_preserves_every_transition():
+    clock = Clock()
+    agg = policy.MetricAggregator(clock=clock)
+    idle = event("outcome_bed_release_check_ms", 8, status="ok", next_due_in_sec=None)
+    assert not agg.observe(idle)
+    for minute in range(1, 10):
+        clock.now = 60 * minute
+        assert agg.observe(idle)
+        assert not agg.drain()
+    clock.now = 600
+    summary, = agg.drain()
+    assert summary["aggregated_count"] == 9 and summary["duration_max_ms"] == 8
+    assert len(json.dumps(summary)) < 9 * len(json.dumps(idle))
+    for fields in ({"next_due_in_sec": 12}, {"next_due_in_sec": 0}, {"status": "error"},
+                   {"value": 500}, {"value": None}, {"fallback_used": True}):
+        assert not agg.observe({**idle, **fields})
+        assert not agg.observe(idle)
+        assert agg.observe(idle)
+    assert not agg.observe(event("outcome_bed_release_check_ms", 1, status="ok"))
+
+
+def test_unchanged_cursor_heartbeat_respects_change_and_fallback(metrics, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(metrics, "time", SimpleNamespace(monotonic=clock))
+    keep = metrics._should_record_metric
+    central = {"source": "central"}
+    assert keep("latest_change_id", 15, central)
+    clock.now = 299
+    assert not keep("latest_change_id", 15, central)
+    clock.now = 300
+    assert keep("latest_change_id", 15, central)
+    assert keep("latest_change_id", 16, central)
+    assert keep("latest_change_id", 16, {"source": "fallback"})
+    assert keep("latest_change_id", 16, {"source": "fallback"})
+
+
+def test_failed_metric_writer_preserves_diagnostic_in_text(metrics, monkeypatch):
+    target = Mock()
+    monkeypatch.setattr(metrics, "logging", SimpleNamespace(getLogger=lambda *_: target))
+    monkeypatch.setattr(metrics, "_write_payloads", lambda batch: False)
+    metrics._write_batch([event("daily_backup_diagnostic", 1, attempt_id="keep-this"),
+                          event("central_connection_summary", 1, operation_id="connect-this"),
+                          event("another_metric", 1, value_label="unrelated")])
+    assert target.warning.call_count == 2
+    assert "keep-this" in str(target.warning.call_args_list) and "connect-this" in str(target.warning.call_args_list)
+    assert "unrelated" not in str(target.warning.call_args_list)
+
+
+def test_raw_only_summary_not_written_twice(metrics, monkeypatch):
+    written = []
+    monkeypatch.setattr(metrics, "_write_payloads", written.extend)
+    metrics.record_metric("read_duration_ms", 1100, status="error", error_class="OSError")
+    metrics.flush_metrics()
+    assert [row["metric"] for row in written] == ["read_duration_ms"]
 
 
 def test_overflow_of_important_event_queue_remains_visible(metrics, monkeypatch):

@@ -9,6 +9,8 @@ network-harness evidence.
 from __future__ import annotations
 
 import argparse
+import gzip
+import zlib
 import json
 import os
 import sys
@@ -172,6 +174,15 @@ def validate_preconfigured_environment(
     }
 
 
+def _metric_files(root: Path):
+    for directory in (root, root / "metrics"):
+        for path in sorted(directory.glob("metrics*.jsonl*")):
+            if _is_within(path, root) and (path.suffix == ".jsonl" or (
+                path.name.endswith(".jsonl.gz") and not path.with_suffix("").exists()
+            )):
+                yield path
+
+
 def _collect_startup_metrics(local_root: Path) -> dict[str, Any]:
     """Summarize local startup diagnostics without copying clinical payloads."""
     events: list[dict[str, Any]] = []
@@ -184,10 +195,11 @@ def _collect_startup_metrics(local_root: Path) -> dict[str, Any]:
             "error": "metrics log root is outside local state root",
         }
     log_root = configured_log_root
-    for path in sorted(log_root.glob("metrics*.jsonl")):
+    for path in _metric_files(log_root):
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
+            with (gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        except (OSError, EOFError, zlib.error):
             continue
         for line in lines:
             try:
@@ -221,10 +233,11 @@ def _collect_prewarm_metrics(local_root: Path) -> dict[str, Any]:
     if not _is_within(log_root, local_root):
         return {"count": 0, "events": [], "logs_root": "", "error": "outside local state root"}
     accepted = {"card_ui_prewarm_step_ms", "card_ui_prewarm_total_ms"}
-    for path in sorted(log_root.glob("metrics*.jsonl")):
+    for path in _metric_files(log_root):
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
+            with (gzip.open if path.suffix == ".gz" else open)(path, "rt", encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        except (OSError, EOFError, zlib.error):
             continue
         for line in lines:
             try:

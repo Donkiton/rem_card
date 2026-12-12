@@ -119,7 +119,9 @@ try:
     init_crash_handler()
     baza = pathlib.Path(os.environ["REMCARD_BAZA_DIR"])
     touched = [str(path.relative_to(baza)) for path in baza.rglob("*")] if baza.exists() else []
-    logs = [path.name for path in pathlib.Path(os.environ["REMCARD_LOCAL_LOGS_DIR"]).glob("*.log")]
+    for handler in logger.handlers:
+        handler.flush()
+    logs = [path.name for path in pathlib.Path(os.environ["REMCARD_LOCAL_LOGS_DIR"]).rglob("*.log")]
     print(json.dumps({"ok": True, "touched": touched, "logs": logs}, ensure_ascii=False))
 except Exception as exc:
     print(json.dumps({"ok": False, "type": type(exc).__name__, "error": str(exc)}, ensure_ascii=False))

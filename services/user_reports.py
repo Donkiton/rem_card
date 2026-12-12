@@ -9,10 +9,13 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
+
+from rem_card.app.runtime_log_reader import metric_files, open_log, report_files
 
 
 USER_REPORTS_DIR_NAME = "users-reports"
@@ -40,7 +43,11 @@ STATUS_LABELS = {
 }
 
 _LOG_TIMESTAMP_RE = re.compile(
-    r"^(?P<stamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})(?:[,.](?P<fraction>\d{1,6}))?"
+    r"^(?P<stamp>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})(?:[,.](?P<fraction>\d{1,6}))?"
+)
+_METRIC_REFERENCE = re.compile(
+    r"\| (?:central_connection_summary operation_id=(\S+)"
+    r"|daily_backup_diagnostic event=(\S+) attempt_id=(\S+))"
 )
 _ATOMIC_REPLACE_ATTEMPTS = 20
 _ATOMIC_REPLACE_RETRY_SECONDS = 0.05
@@ -182,7 +189,7 @@ def _parse_log_timestamp(line: str) -> datetime | None:
     match = _LOG_TIMESTAMP_RE.match(line or "")
     if not match:
         return None
-    stamp = match.group("stamp")
+    stamp = match.group("stamp").replace("T", " ")
     fraction = (match.group("fraction") or "0").ljust(6, "0")[:6]
     try:
         return datetime.strptime(f"{stamp}.{fraction}", "%Y-%m-%d %H:%M:%S.%f").replace(microsecond=0)
@@ -400,9 +407,8 @@ class UserReportsService:
         for log_dir in self.logs_dirs:
             if not log_dir.is_dir():
                 continue
-            for path in sorted(log_dir.glob("*")):
-                if not path.is_file() or path.suffix.lower() not in {".log", ".txt"}:
-                    continue
+            references = set()
+            for path in report_files(log_dir):
                 try:
                     if path.stat().st_mtime < cutoff_ts:
                         continue
@@ -413,13 +419,54 @@ class UserReportsService:
                 if not extracted:
                     continue
                 found_files += 1
+                for line in extracted:
+                    match = _METRIC_REFERENCE.search(line)
+                    if match:
+                        references.add(match.groups())
                 lines.append(f"===== {path} =====")
                 lines.extend(extracted)
                 lines.append("")
+            if references:
+                for path in metric_files(log_dir):
+                    try:
+                        if path.stat().st_mtime < cutoff_ts:
+                            continue
+                        details = self._referenced_metrics(path, references, start, end)
+                    except (OSError, EOFError, zlib.error) as exc:
+                        lines.append(f"Не удалось прочитать {path}: {exc}")
+                        continue
+                    if details:
+                        lines.extend([f"===== {path} =====", *details, ""])
 
         if found_files == 0:
             lines.append("Логи за последний час не найдены.")
         return "\n".join(lines)
+
+    @staticmethod
+    def _referenced_metrics(path, references, start, end):
+        result = []
+        with open_log(path) as fh:
+            for line in fh:
+                if "daily_backup_diagnostic" not in line and "central_connection_summary" not in line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if data.get("metric") == "central_connection_summary":
+                    key = (str(data.get("operation_id") or ""), None, None)
+                elif data.get("metric") == "daily_backup_diagnostic":
+                    key = (None, str(data.get("event") or ""), str(data.get("attempt_id") or ""))
+                else:
+                    continue
+                stamp = _parse_log_timestamp(str(data.get("ts", "")))
+                if stamp and start <= stamp <= end and key in references:
+                    result.append(line.rstrip("\n"))
+                    if len(result) >= 10000:
+                        break
+        return result
 
     def _extract_log_file_period(self, path: Path, start: datetime, end: datetime) -> list[str]:
         result: list[str] = []
@@ -427,7 +474,7 @@ class UserReportsService:
         saw_timestamp = False
         max_lines = 10000
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            with open_log(path) as fh:
                 for raw_line in fh:
                     line = raw_line.rstrip("\n")
                     stamp = _parse_log_timestamp(line)
@@ -443,7 +490,8 @@ class UserReportsService:
             return [f"Не удалось прочитать {path}: {exc}"]
         if not result and not saw_timestamp:
             try:
-                all_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                with open_log(path) as fh:
+                    all_lines = fh.read().splitlines()
             except Exception as exc:
                 return [f"Не удалось прочитать {path}: {exc}"]
             if all_lines:

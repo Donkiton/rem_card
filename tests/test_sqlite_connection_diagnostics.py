@@ -2,6 +2,7 @@ from collections import OrderedDict, deque
 import json
 import sqlite3
 import threading
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,9 +26,12 @@ def snapshot(database="synthetic", **kwargs):
 def test_alias_mapping_is_explicit_cached_and_has_no_filesystem_probe(monkeypatch):
     def forbidden(*_args, **_kwargs):
         pytest.fail("diagnostics must not probe filesystem or network")
-    monkeypatch.setattr(registry.os, "stat", forbidden)
-    monkeypatch.setattr(registry.os.path, "realpath", forbidden)
-    monkeypatch.setattr(registry.socket, "gethostname", forbidden)
+    # Scope the probes to the registry. Qt teardown and the independent log
+    # writer must still be able to use the real process-wide os.stat.
+    path = Mock(wraps=registry.os.path, realpath=forbidden)
+    monkeypatch.setattr(registry, "os", Mock(wraps=registry.os, stat=forbidden, path=path))
+    monkeypatch.setattr(registry, "ntpath", Mock(wraps=registry.ntpath, realpath=forbidden))
+    monkeypatch.setattr(registry, "socket", Mock(wraps=registry.socket, gethostname=forbidden))
     mapped = r"Z:\PRIVATE\central.db"
     unc = r"\\server\share\private\central.db"
     assert registry.canonical_resource(mapped) != registry.canonical_resource(unc)
