@@ -299,8 +299,11 @@ def _isolated_shared_db(tmp_path, monkeypatch, *, role):
     from rem_card.app.db_runtime_context import build_operblock_offline_runtime_context
     from rem_card.data.dao import db_manager as db_module
 
-    context = replace(build_operblock_offline_runtime_context(str(tmp_path)),
-                      mode="network", is_network=True, emergency_session_id=None)
+    context = replace(
+        build_operblock_offline_runtime_context(str(tmp_path)),
+        mode="network", is_network=True, emergency_session_id=None,
+        medical_db_lock_path=str(tmp_path / "db.lock"),
+    )
     monkeypatch.setattr(db_module, "get_client_id", lambda: "synthetic-clinical-test")
     monkeypatch.setattr(db_module, "LOCAL_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("REMCARD_LOCAL_FIRST_SYNC", "0")
@@ -373,7 +376,8 @@ def test_periodic_backup_validation_does_not_delay_queued_hourly_balance(tmp_pat
             (state, result), = results
             assert state == "committed", result
             assert result["new_value"] == 140.0
-            assert not Path(db.medical_db_lock_path).exists()
+            assert Path(db.medical_db_lock_path).is_file()
+            assert not sqlite_shared.db_writer_busy(db.medical_db_lock_path)
             assert not list(backup_dir.glob("periodic_*.db"))
             with closing(sqlite3.connect(db.db_path)) as central:
                 assert central.execute("SELECT urine, revision FROM fluids").fetchall() == [(140.0, 1)]

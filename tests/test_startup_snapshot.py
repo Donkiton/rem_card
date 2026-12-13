@@ -85,7 +85,7 @@ def test_snapshot_validates_source_without_central_quickcheck_and_without_writes
         ("malformed", False, False),
     ],
 )
-def test_snapshot_recovers_only_a_proven_dead_writer(source, monkeypatch, owner, pid_alive, expect_snapshot):
+def test_snapshot_respects_legacy_writer_until_proven_dead(source, monkeypatch, owner, pid_alive, expect_snapshot):
     from rem_card.app import sqlite_shared
 
     writer_lock = source.with_name("db.lock")
@@ -109,7 +109,8 @@ def test_snapshot_recovers_only_a_proven_dead_writer(source, monkeypatch, owner,
     assert ok is expect_snapshot and not corrupt
     if expect_snapshot:
         assert json.loads(result)["snapshot"] is not None
-        assert not writer_lock.exists()
+        assert writer_lock.is_file()
+        assert not sqlite_shared.db_writer_busy(str(writer_lock))
     else:
         assert "active clinical writer deferred" in result
         assert writer_lock.read_bytes() == original_lock
@@ -380,7 +381,7 @@ def test_direct_fallback_does_not_scan_if_writer_still_active(source, monkeypatc
 
 def test_direct_fallback_yields_to_writer_that_starts_during_quick_check(source, monkeypatch):
     from rem_card.app import startup_db_guard as guard, startup_diagnostics
-    from rem_card.app.sqlite_shared import SQLiteWriteController, configure_connection
+    from rem_card.app.sqlite_shared import SQLiteWriteController, configure_connection, db_writer_busy
 
     lock_path = source.with_name("db.lock")
     controller = SQLiteWriteController(str(source), str(lock_path), "synthetic-nurse")
@@ -413,15 +414,15 @@ def test_direct_fallback_yields_to_writer_that_starts_during_quick_check(source,
             admission_check = pool.submit(snapshots.check_direct_admission, str(source))
             try:
                 assert scan_started.wait(5)
-                assert not lock_path.exists()
+                assert not db_writer_busy(str(lock_path))
                 with controller.transaction(writer, source="synthetic_balance", write_options={"write_budget_ms": 5000}) as cursor:
                     cursor.execute("INSERT INTO example(value) VALUES ('saved once')")
-                    assert lock_path.exists()
+                    assert db_writer_busy(str(lock_path))
                     insert_finished.set()
             finally:
                 insert_finished.set()
             assert admission_check.result(timeout=5) == snapshots._WRITER_BUSY
-        assert not lock_path.exists()
+        assert lock_path.is_file() and not db_writer_busy(str(lock_path))
         assert writer.execute("SELECT COUNT(*) FROM example WHERE value = 'saved once'").fetchone()[0] == 1
         assert writer.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 

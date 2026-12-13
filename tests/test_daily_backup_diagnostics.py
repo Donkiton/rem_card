@@ -315,7 +315,8 @@ def test_copy_progress_stays_throttled_per_time_not_per_page(tmp_path, monkeypat
             pass
     monkeypatch.setattr(daily.sqlite3, "connect", lambda *_a, **_k: Source())
     monkeypatch.setattr(sqlite_shared, "configure_connection", lambda *_a, **_k: None)
-    monkeypatch.setattr(sqlite_shared, "FileWriteLock", lambda *_a, **_k: SimpleNamespace(acquire=lambda *_a: True, release=lambda: None))
+    lock = SimpleNamespace(acquire=lambda *_a: True, assert_owned=lambda: None, release=lambda: None)
+    monkeypatch.setattr(sqlite_shared, "FileWriteLock", lambda *_a, **_k: lock)
     monkeypatch.setattr(daily.os, "makedirs", lambda *_a, **_k: None)
     monkeypatch.setattr(daily.os, "remove", lambda *_a: None)
     monkeypatch.setattr(daily.os.path, "getsize", lambda *_a: 4096)

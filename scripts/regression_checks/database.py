@@ -18,7 +18,7 @@ import time
 def _check_lock_read_unavailable_not_stale(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.sqlite_shared import FileWriteLock, _LOCK_READ_UNAVAILABLE
 
-    lock_path = os.path.join(temp_root, "db.lock")
+    lock_path = os.path.join(temp_root, "settings.db.lock")
     lock1 = FileWriteLock(lock_path, stale_timeout_sec=60.0)
     if not lock1.acquire(owner_id="owner_1", source="check_1"):
         return False, "owner_1 failed to acquire initial lock"
@@ -692,7 +692,7 @@ def _check_main_ui_waits_for_startup_gate(temp_root: str) -> tuple[bool, str]:
 
 def _check_connection_profile_lock_waits_and_times_out(temp_root: str) -> tuple[bool, str]:
     import rem_card.data.dao.db_manager as dbm
-    from rem_card.app.sqlite_shared import FileWriteLock
+    from rem_card.app.sqlite_shared import FileWriteLock, db_writer_busy
 
     lock_path = os.path.join(temp_root, "db.lock")
     original_timeout = dbm.CONNECTION_PROFILE_LOCK_TIMEOUT_SEC
@@ -777,6 +777,8 @@ def _check_connection_profile_lock_waits_and_times_out(temp_root: str) -> tuple[
             thread.join(timeout=1.0)
         if not timed_out:
             return False, "connection profile lock timeout did not raise"
+        if not os.path.isfile(lock_path) or db_writer_busy(lock_path):
+            return False, "connection profile lock was deleted or remained busy after release"
 
         source = (PROJECT_ROOT / "data" / "dao" / "db_manager.py").read_text(encoding="utf-8")
         init_start = source.find("def _init_connections")
@@ -789,13 +791,6 @@ def _check_connection_profile_lock_waits_and_times_out(temp_root: str) -> tuple[
         dbm.CONNECTION_PROFILE_LOCK_TIMEOUT_SEC = original_timeout
         dbm.CONNECTION_PROFILE_LOCK_RETRY_MIN_SEC = original_min
         dbm.CONNECTION_PROFILE_LOCK_RETRY_MAX_SEC = original_max
-        for path in (lock_path,):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
-            except Exception:
-                pass
 
 
 def _check_startup_quickcheck_state_v3(temp_root: str) -> tuple[bool, str]:
@@ -2095,11 +2090,14 @@ def _check_recovery_blocks_active_second_client(temp_root: str) -> tuple[bool, s
 
 def _check_recovery_db_lock_busy_blocks_restore(temp_root: str) -> tuple[bool, str]:
     import rem_card.app.startup_db_guard as guard
+    from rem_card.app.sqlite_shared import FileWriteLock, db_writer_busy
 
     paths = _prepare_recovery_baza(temp_root)
     _create_sqlite_file(os.path.join(paths["backup_dir"], "healthy.db"))
     _write_corrupt_file(paths["db_path"])
-    _write_lock_payload(paths["db_lock"], source="db_write")
+    holder = FileWriteLock(paths["db_lock"])
+    if not holder.acquire(owner_id="active_writer", source="db_write"):
+        return False, "failed to reserve db.lock before recovery"
 
     original_wait = guard.DB_LOCK_WAIT_SEC
     try:
@@ -2110,10 +2108,15 @@ def _check_recovery_db_lock_busy_blocks_restore(temp_root: str) -> tuple[bool, s
             role="doctor",
             failure_reason="quick_check failed: malformed",
         )
+        if not db_writer_busy(paths["db_lock"]):
+            return False, "recovery took away the active writer's lock"
     finally:
         guard.DB_LOCK_WAIT_SEC = original_wait
+        holder.release()
     if result.ok:
         return False, "recovery succeeded while db.lock was busy"
+    if not os.path.isfile(paths["db_lock"]) or db_writer_busy(paths["db_lock"]):
+        return False, "writer release deleted db.lock or failed to free it"
     return True, "ok"
 
 

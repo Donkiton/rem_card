@@ -144,26 +144,25 @@ def _check_opblock_idle_metrics_events_exist(temp_root: str) -> tuple[bool, str]
 
 
 def _check_sqlite_lock_holder_diagnostics_is_read_only(temp_root: str) -> tuple[bool, str]:
-    from rem_card.app.sqlite_shared import describe_sqlite_lock_holder
+    from rem_card.app.sqlite_shared import FileWriteLock, describe_sqlite_lock_holder
 
     lock_path = Path(temp_root, "archiv", "db.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "timestamp": time.time() - 12.5,
-        "pid": 123456,
-        "host": "regression-host",
-        "source": "regression_source",
-    }
-    raw = json.dumps(payload, ensure_ascii=True)
-    lock_path.write_text(raw, encoding="utf-8")
-    result = describe_sqlite_lock_holder(str(lock_path))
-    after = lock_path.read_text(encoding="utf-8")
-    if after != raw:
-        return False, "lock holder diagnostic helper modified lock payload"
-    if not lock_path.exists():
-        return False, "lock holder diagnostic helper removed lock file"
-    if not result.get("readable") or result.get("holder_pid") != 123456:
-        return False, f"lock holder diagnostic payload mismatch: {result}"
+    lock = FileWriteLock(str(lock_path))
+    if not lock.acquire("regression-holder", "regression_source"):
+        return False, "could not acquire diagnostic fixture lock"
+    try:
+        raw = lock_path.read_bytes()
+        result = describe_sqlite_lock_holder(str(lock_path))
+        if not lock_path.is_file() or lock_path.read_bytes() != raw:
+            return False, "lock holder diagnostic helper changed or removed lock payload"
+        if not result.get("readable") or result.get("holder_pid") != os.getpid():
+            return False, f"lock holder diagnostic payload mismatch: {result}"
+    finally:
+        lock.release()
+    free = describe_sqlite_lock_holder(str(lock_path))
+    if free.get("reason") != "unlocked" or free.get("holder_pid") is not None:
+        return False, f"diagnostics reported an owner after release: {free}"
     missing = describe_sqlite_lock_holder(str(lock_path.with_name("missing.lock")))
     if missing.get("readable") or missing.get("reason") != "missing":
         return False, f"missing lock diagnostic result mismatch: {missing}"
@@ -909,7 +908,7 @@ def _metric_reasons(events: list[dict[str, Any]], metric: str) -> list[str]:
 def _check_file_write_lock_same_host_dead_pid_removed(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.sqlite_shared import FileWriteLock
 
-    lock_path = Path(temp_root, "stage4_dead_pid", "db.lock")
+    lock_path = Path(temp_root, "stage4_dead_pid", "operblock_local.db.lock")
     current_host = socket.gethostname()
     dead_pid = 99999999
     _write_stage4_file_lock(lock_path, pid=dead_pid, host=current_host)
@@ -953,7 +952,7 @@ def _check_file_write_lock_same_host_dead_pid_removed(temp_root: str) -> tuple[b
 def _check_file_write_lock_same_host_live_pid_not_removed(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.sqlite_shared import FileWriteLock
 
-    lock_path = Path(temp_root, "stage4_live_pid", "db.lock")
+    lock_path = Path(temp_root, "stage4_live_pid", "operblock_local.db.lock")
     raw = _write_stage4_file_lock(lock_path, pid=os.getpid(), host=socket.gethostname())
     sqlite_shared, events, original_record_metric = _capture_sqlite_shared_metrics()
     try:
@@ -977,7 +976,7 @@ def _check_file_write_lock_same_host_live_pid_not_removed(temp_root: str) -> tup
 def _check_file_write_lock_other_host_not_removed(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.sqlite_shared import FileWriteLock
 
-    lock_path = Path(temp_root, "stage4_other_host", "db.lock")
+    lock_path = Path(temp_root, "stage4_other_host", "operblock_local.db.lock")
     other_host = f"{socket.gethostname()}-other"
     raw = _write_stage4_file_lock(lock_path, pid=99999999, host=other_host)
     sqlite_shared, events, original_record_metric = _capture_sqlite_shared_metrics()
@@ -1005,7 +1004,7 @@ def _check_file_write_lock_other_host_not_removed(temp_root: str) -> tuple[bool,
 def _check_file_write_lock_unknown_pid_not_removed(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.sqlite_shared import FileWriteLock
 
-    lock_path = Path(temp_root, "stage4_unknown_pid", "db.lock")
+    lock_path = Path(temp_root, "stage4_unknown_pid", "operblock_local.db.lock")
     raw = _write_stage4_file_lock(lock_path, pid=99999999, host=socket.gethostname())
     sqlite_shared, events, original_record_metric = _capture_sqlite_shared_metrics()
     original_pid_checker = sqlite_shared.is_local_pid_alive
@@ -1032,7 +1031,7 @@ def _check_file_write_lock_unknown_pid_not_removed(temp_root: str) -> tuple[bool
 def _check_file_write_lock_unreadable_or_parse_error_not_removed(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.sqlite_shared import FileWriteLock
 
-    lock_path = Path(temp_root, "stage4_parse_error", "db.lock")
+    lock_path = Path(temp_root, "stage4_parse_error", "operblock_local.db.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     raw = "{not-json"
     lock_path.write_text(raw, encoding="utf-8")
@@ -1058,7 +1057,7 @@ def _check_file_write_lock_unreadable_or_parse_error_not_removed(temp_root: str)
 def _check_file_write_lock_changed_during_cleanup_not_removed(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.sqlite_shared import FileWriteLock
 
-    lock_path = Path(temp_root, "stage4_changed", "db.lock")
+    lock_path = Path(temp_root, "stage4_changed", "operblock_local.db.lock")
     _write_stage4_file_lock(lock_path, pid=99999999, host=socket.gethostname(), source="old_holder")
     changed_raw = ""
 

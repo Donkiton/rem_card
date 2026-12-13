@@ -259,6 +259,7 @@ class EmergencyModeAMergeService:
                 self.write_merge_report(result)
                 return result
             locks = list(lock_status.get("_locks") or [])
+            db_lock = locks[0]
 
             session_locks = self._recheck_session_locks(prereq.context)
             if not session_locks.get("ok"):
@@ -331,6 +332,7 @@ class EmergencyModeAMergeService:
                 session,
                 prereq.context,
                 temp_info["temp_db_path"],
+                db_lock=db_lock,
             )
             final_validation = self.validate_final_remote_db(
                 prereq.context,
@@ -340,6 +342,7 @@ class EmergencyModeAMergeService:
                 rollback = self.rollback_remote_if_needed(
                     prereq.context,
                     replacement.get("pre_merge_remote_path", ""),
+                    db_lock=db_lock,
                     reason=str(final_validation.get("reason") or "final validation failed"),
                 )
                 result = self._result(
@@ -495,7 +498,12 @@ class EmergencyModeAMergeService:
         if not db_lock.acquire(owner, "emergency_mode_a_merge"):
             return {"ok": False, "reason": f"remote db.lock is active: {context.medical_db_lock_path}", "_locks": []}
         merge_lock = FileWriteLock(emergency_merge_lock_path(context.baza_dir), stale_timeout_sec=10 * 60)
-        if not merge_lock.acquire(owner, "emergency_mode_a_merge"):
+        try:
+            acquired = merge_lock.acquire(owner, "emergency_mode_a_merge")
+        except Exception:
+            db_lock.release()
+            raise
+        if not acquired:
             db_lock.release()
             return {"ok": False, "reason": f"emergency_merge.lock is active: {merge_lock.lock_path}", "_locks": []}
         return {
@@ -576,6 +584,8 @@ class EmergencyModeAMergeService:
         session: EmergencySessionMetadata,
         context: DbRuntimeContext,
         temp_db_path: str,
+        *,
+        db_lock: FileWriteLock,
     ) -> dict[str, str]:
         recheck = self._validate_remote_unchanged(session, context)
         if not recheck.get("ok"):
@@ -583,16 +593,16 @@ class EmergencyModeAMergeService:
         pre_merge_path = _unique_pre_merge_path(context.medical_db_path, session.emergency_session_id)
         remote_moved = False
         try:
-            _replace_file_with_retry(context.medical_db_path, pre_merge_path)
+            _replace_file_with_retry(context.medical_db_path, pre_merge_path, db_lock=db_lock)
             remote_moved = True
-            _replace_file_with_retry(temp_db_path, context.medical_db_path)
+            _replace_file_with_retry(temp_db_path, context.medical_db_path, db_lock=db_lock)
             return {"pre_merge_remote_path": pre_merge_path}
         except Exception:
             if remote_moved and os.path.exists(pre_merge_path):
                 try:
                     if os.path.exists(context.medical_db_path):
-                        self._quarantine_temp(context.medical_db_path, "failed_replace_remote")
-                    _replace_file_with_retry(pre_merge_path, context.medical_db_path)
+                        self._quarantine_temp(context.medical_db_path, "failed_replace_remote", db_lock=db_lock)
+                    _replace_file_with_retry(pre_merge_path, context.medical_db_path, db_lock=db_lock)
                 except OSError:
                     pass
             raise
@@ -631,13 +641,15 @@ class EmergencyModeAMergeService:
             "file_hash": validation.file_hash,
         }
 
-    def rollback_remote_if_needed(self, context: DbRuntimeContext, pre_merge_remote_path: str, *, reason: str) -> dict[str, Any]:
+    def rollback_remote_if_needed(
+        self, context: DbRuntimeContext, pre_merge_remote_path: str, *, reason: str, db_lock: FileWriteLock,
+    ) -> dict[str, Any]:
         if not pre_merge_remote_path or not os.path.exists(pre_merge_remote_path):
             return {"status": "rollback_not_available", "reason": reason}
         try:
             if os.path.exists(context.medical_db_path):
-                self._quarantine_temp(context.medical_db_path, "failed_final_remote")
-            _replace_file_with_retry(pre_merge_remote_path, context.medical_db_path)
+                self._quarantine_temp(context.medical_db_path, "failed_final_remote", db_lock=db_lock)
+            _replace_file_with_retry(pre_merge_remote_path, context.medical_db_path, db_lock=db_lock)
             validation = validate_medical_db_snapshot(context.medical_db_path)
             if validation.ok:
                 return {"status": "restored", "reason": reason, "remote_last_change_id": int(validation.last_change_id or 0)}
@@ -888,12 +900,12 @@ class EmergencyModeAMergeService:
         _ = validate_medical_db_snapshot(temp_path)
         self._quarantine_temp(temp_path, "stale_existing")
 
-    def _quarantine_temp(self, path: str, reason: str) -> str:
+    def _quarantine_temp(self, path: str, reason: str, *, db_lock: FileWriteLock | None = None) -> str:
         if not path or not os.path.exists(path):
             return ""
         target = f"{path}.{reason}.{_stamp()}.{uuid.uuid4().hex[:8]}.quarantine"
         try:
-            _replace_file_with_retry(path, target)
+            _replace_file_with_retry(path, target, db_lock=db_lock)
             return target
         except OSError:
             return ""
@@ -1280,9 +1292,11 @@ def _run_integrity_check_path(path: str) -> tuple[bool, str]:
             conn.close()
 
 
-def _replace_file_with_retry(source: str, target: str) -> None:
+def _replace_file_with_retry(source: str, target: str, *, db_lock: FileWriteLock | None = None) -> None:
     last_error: OSError | None = None
     for attempt in range(20):
+        if db_lock is not None:
+            db_lock.assert_owned()
         try:
             os.replace(source, target)
             return

@@ -60,6 +60,89 @@ def _enter(runner, role="doctor"):
         return guard.run_startup_db_guard(role)
 
 
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_busy_source_waits_only_between_checks(database, attempts):
+    probes, waits = [], []
+
+    def busy(path):
+        probes.append(path)
+        return False, "database is locked", False
+
+    busy.wait_for_access = waits.append
+    with startup_check_runner(busy):
+        result = guard._check_quick_with_retries(
+            str(database), baza_dir=str(database.parent.parent), role="doctor", attempts=attempts)
+    assert result == (False, "database is locked", False)
+    assert probes == [str(database)] * attempts
+    assert waits == [2.0] * (attempts - 1)
+
+
+@pytest.fixture
+def cancel_during_access_wait():
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    from rem_card.ui.shared.startup_check import role_startup_check_runner
+
+    app = QApplication.instance() or QApplication([])
+    cancel = threading.Event()
+
+    def preparing(message):
+        if message == "Восстановление доступа к общей базе данных…":
+            # Only a responsive GUI loop will process this cancellation.
+            QTimer.singleShot(0, cancel.set)
+
+    yield role_startup_check_runner(cancel, preparing)
+    app.processEvents()
+
+
+def test_exclusive_sqlite_before_snapshot_shows_access_wait_and_accepts_cancel(database, cancel_during_access_wait):
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(StartupCheckAborted, match="Вход отменён"):
+            _enter(cancel_during_access_wait)
+        assert writer.in_transaction
+    assert admission.recent_admission(str(database))[0] is None
+
+
+@pytest.mark.parametrize("stage", ["profile", "migration"])
+def test_bootstrap_writer_wait_accepts_cancel_and_closes_partial_connection(
+        database, cancel_during_access_wait, monkeypatch, stage):
+    from dataclasses import replace
+    from rem_card.app import schema_migration_guard
+    from rem_card.app.db_runtime_context import build_emergency_runtime_context
+    from rem_card.app.sqlite_shared import FileWriteLock, db_writer_busy
+    from rem_card.data.dao import db_manager
+
+    context = replace(build_emergency_runtime_context(str(database.parent.parent)),
+                      mode="network", is_network=True, is_emergency=False)
+    monkeypatch.setattr(db_manager, "get_client_id", lambda: "synthetic")
+    monkeypatch.setattr(db_manager, "CONNECTION_PROFILE_LOCK_TIMEOUT_SEC", 1.0)
+    monkeypatch.setattr(schema_migration_guard, "database_upgrades_disabled", lambda: False)
+    monkeypatch.setattr(schema_migration_guard, "SCHEMA_MIGRATION_LOCK_TIMEOUT_SEC", 1.0)
+    blocker = FileWriteLock(context.medical_db_lock_path)
+    opened = []
+
+    def block_after_profile(manager):
+        opened.append(manager._remcard_conn)
+        assert blocker.acquire("other", "clinical")
+
+    monkeypatch.setattr(db_manager.DatabaseManager, "_verify_quick_integrity_or_restore", block_after_profile)
+    if stage == "profile":
+        assert blocker.acquire("other", "clinical")
+    try:
+        with startup_check_runner(cancel_during_access_wait), pytest.raises(StartupCheckAborted) as error:
+            db_manager.DatabaseManager(str(database), runtime_context=context, role="doctor")
+        assert error.value.reason == "cancelled" and not error.value.cleanup_failed
+        assert db_writer_busy(context.medical_db_lock_path)
+        if stage == "migration":
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                opened[0].execute("SELECT 1")
+        else:
+            assert not opened
+    finally:
+        blocker.release()
+
+
 def test_ordinary_writes_reuse_full_scan_and_keep_original_timestamp(database):
     runner = _runner()
     assert _enter(runner).ok

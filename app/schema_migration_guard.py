@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Iterator, Optional
 
 from rem_card.app.sqlite_shared import FileWriteLock, backup_connection
+from rem_card.app.startup_check_worker import startup_access_waiter
 from rem_card.app.startup_db_guard import _compare_client_versions, update_client_policy_min_version
 from rem_card.app.unified_db_schema import (
     SCHEMA_REQUIRED_CLIENT_VERSION,
@@ -54,7 +55,7 @@ def _wait_for_migration_lock(lock: FileWriteLock, owner_id: str, source: str, re
             return
         remaining = deadline - time.monotonic()
         if remaining > 0:
-            time.sleep(min(retry_delay, remaining))
+            (startup_access_waiter() or time.sleep)(min(retry_delay, remaining))
     raise sqlite3.OperationalError("Could not acquire db lock for schema migration")
 
 
@@ -73,13 +74,17 @@ def _acquire_file_lock(lock_path: str, owner_id: str, source: str, logger: loggi
 
 
 @contextmanager
-def _plain_write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+def _plain_write_transaction(conn: sqlite3.Connection, lock: FileWriteLock | None) -> Iterator[None]:
     if conn.in_transaction:
         yield
         return
+    if lock is not None:
+        lock.assert_owned()
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
+        if lock is not None:
+            lock.assert_owned()
         conn.execute("COMMIT")
     except Exception:
         if conn.in_transaction:
@@ -90,6 +95,7 @@ def _plain_write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
 def _run_schema_migration(
     conn: sqlite3.Connection, logger: logging.Logger, controller: Any, source: str,
     allow_local_schema_upgrades: bool = False,
+    file_lock: FileWriteLock | None = None,
 ):
     def apply_and_validate():
         ensure_unified_schema(conn, logger=logger, allow_local_schema_upgrades=allow_local_schema_upgrades)
@@ -100,7 +106,7 @@ def _run_schema_migration(
         with controller.transaction(conn, source=source):
             apply_and_validate()
         return
-    with _plain_write_transaction(conn):
+    with _plain_write_transaction(conn, file_lock):
         apply_and_validate()
 
 
@@ -170,6 +176,7 @@ def _ensure_after_lock(
     controller: Any,
     source: str,
     allow_local_schema_upgrades: bool = False,
+    file_lock: FileWriteLock | None = None,
 ) -> SchemaMigrationResult:
     if is_unified_schema_ready(conn):
         policy_updated = _update_policy(
@@ -195,7 +202,7 @@ def _ensure_after_lock(
         baza_dir=baza_dir,
         source=source,
     )
-    _run_schema_migration(conn, logger, controller, source, allow_local_schema_upgrades)
+    _run_schema_migration(conn, logger, controller, source, allow_local_schema_upgrades, file_lock)
     return SchemaMigrationResult(migrated=True, backup_path=backup_path, policy_updated=policy_updated)
 
 
@@ -265,6 +272,7 @@ def ensure_unified_schema_with_migration_backup(
             baza_dir=baza_dir,
             logger=logger,
             controller=None,
+            file_lock=lock,
             source=source,
             allow_local_schema_upgrades=allow_local_schema_upgrades,
         )

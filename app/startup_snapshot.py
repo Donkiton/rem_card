@@ -19,6 +19,7 @@ import time
 from contextlib import closing
 from typing import Callable
 
+from rem_card.app.sqlite_shared import db_writer_busy
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 
 _owned_workspaces: set[str] = set()
@@ -170,9 +171,12 @@ def _source_state(path: str) -> tuple[dict, dict]:
         return read_admission_state(conn, path), state
 
 
-def _wait_for_writer(lock_path: str) -> bool:
+def _wait_for_writer(lock_path: str, progress=None) -> bool:
     deadline = time.monotonic() + 2.0
-    while os.path.exists(lock_path):
+    while db_writer_busy(lock_path):
+        if progress:
+            progress({"stage": "writer_wait"})
+            progress = None
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.1)
@@ -187,12 +191,12 @@ def _direct_without_seed(path: str, original: dict, progress, *,
     from rem_card.app.startup_diagnostics import startup_event
     rotation = os.path.join(os.path.dirname(path), "db_rotation.lock")
     writer = os.path.join(os.path.dirname(path), "db.lock")
-    if not _wait_for_writer(writer):
+    if not _wait_for_writer(writer, progress):
         return _WRITER_BUSY
     current, _ = _source_state(path)
     if current != original or os.path.exists(rotation):
         return False, "database is locked: source changed before direct check", False
-    if os.path.exists(writer):
+    if db_writer_busy(writer):
         return _WRITER_BUSY
     if progress:
         progress({"stage": "direct_check"})

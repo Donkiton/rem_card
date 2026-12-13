@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import sqlite3
 import uuid
 from dataclasses import asdict, dataclass, field, replace
@@ -21,6 +20,7 @@ from rem_card.app.emergency_paths import active_session_dir
 from rem_card.app.emergency_restore_probe import (
     emergency_merge_lock_path,
     merge_ready_marker_path,
+    probe_medical_writer,
 )
 from rem_card.app.emergency_remote_identity import remote_identity_paths_match, validate_remote_identity_error
 from rem_card.app.emergency_store import EmergencyLocalStore
@@ -256,7 +256,7 @@ class EmergencyMergeDryRunService:
 
     def check_merge_locks(self, context: DbRuntimeContext | None = None) -> dict[str, Any]:
         context = context or self._network_context()
-        db_lock = _probe_lock_file_available(context.medical_db_lock_path)
+        db_lock = probe_medical_writer(context.medical_db_lock_path)
         merge_lock = emergency_merge_lock_path(context.baza_dir)
         merge_active = os.path.exists(merge_lock)
         return {
@@ -727,25 +727,6 @@ def _remote_identity_error(
 
 def _path_identity_compatible(base_path: str, remote_path: str) -> bool:
     return remote_identity_paths_match(base_path, remote_path)
-
-
-def _probe_lock_file_available(lock_path: str) -> str:
-    directory = os.path.dirname(lock_path)
-    if not os.path.isdir(directory):
-        return f"lock directory unavailable: {directory}"
-    payload = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}:dry_run"
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.remove(lock_path)
-        return ""
-    except FileExistsError:
-        return f"active lock: {lock_path}"
-    except OSError as exc:
-        return str(exc)
 
 
 def _existing_session_locks(directory: str) -> list[str]:

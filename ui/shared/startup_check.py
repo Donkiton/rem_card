@@ -10,6 +10,9 @@ from rem_card.app.startup_check_worker import run_startup_probe
 from rem_card.app.startup_check_worker import StartupCheckAborted
 
 
+_RECOVERING_ACCESS = "Восстановление доступа к общей базе данных…"
+
+
 def responsive_startup_wait(cancel, seconds):
     deadline = time.monotonic() + seconds
     loop = QEventLoop()
@@ -79,6 +82,8 @@ def responsive_startup_probe(path, cancel, *, probe=None, progress_state=None, p
             if stage == "backup" and total:
                 percent = max(0, min(100, int(100 * (total - value["remaining"]) / total)))
                 preparing(f"Создание копии базы: {percent}%…")
+            elif stage == "writer_wait":
+                preparing(_RECOVERING_ACCESS)
             elif stage in {"quick_check", "source_corruption_confirmation", "direct_check"}:
                 preparing("Проверка целостности базы…")
             elif stage == "source_confirmation":
@@ -100,6 +105,8 @@ def responsive_startup_probe(path, cancel, *, probe=None, progress_state=None, p
 
 def role_startup_check_runner(cancel, preparing):
     """Use the same cancellable child for full scans and cheap admission reads."""
+    gui_thread = threading.get_ident()
+
     def probe(path, mode):
         progress = [None]
         return responsive_startup_probe(path, cancel, probe=lambda path, cancel: run_startup_probe(
@@ -131,7 +138,7 @@ def role_startup_check_runner(cancel, preparing):
             raise StartupCheckAborted()
 
     def recover_rollback_journal(operation):
-        preparing("Восстановление незавершённой транзакции базы…")
+        preparing(_RECOVERING_ACCESS)
         result = _run_responsive_startup_work(operation)
         check_cancelled()
         return result
@@ -140,9 +147,18 @@ def role_startup_check_runner(cancel, preparing):
         if cancel.wait(seconds):
             raise StartupCheckAborted()
 
+    def wait_for_access(seconds):
+        if threading.get_ident() != gui_thread:
+            return wait_recovery_lock(seconds)
+        check_cancelled()
+        preparing(_RECOVERING_ACCESS)
+        responsive_startup_wait(cancel, seconds)
+
     check.check_cancelled = check_cancelled
     check.recover_rollback_journal = recover_rollback_journal
     check.wait_recovery_lock = wait_recovery_lock
+    check.wait_for_access = wait_for_access
+    check.recheck_under_writer = lambda path: probe(path, None)
     check.startup_snapshot = None
     check.full_checked_at_epoch = None
     check.requires_confirmation = False
@@ -153,5 +169,4 @@ def role_startup_check_runner(cancel, preparing):
         check.startup_snapshot = None
     check.discard_snapshot = discard_snapshot
     check.admission_probe = admission_probe
-    check.wait_retry = lambda seconds: responsive_startup_wait(cancel, seconds)
     return check

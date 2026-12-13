@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from contextlib import closing
 import ctypes
 from ctypes import wintypes
 import json
 import os
+import socket
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -14,6 +17,84 @@ from types import SimpleNamespace
 import pytest
 
 from rem_card.app import closing_instance
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process handles and jobs")
+@pytest.mark.parametrize("hot_journal", [False, True])
+def test_force_button_releases_shared_writer_for_another_workstation(tmp_path, monkeypatch, hot_journal, request):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QPushButton
+    from rem_card.app import startup_db_guard
+    from rem_card.app.sqlite_shared import SQLiteWriteController, db_writer_busy
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    archive = tmp_path / "archiv"
+    archive.mkdir()
+    path = archive / "db.lock"
+    database = archive / "rao_journal.db"
+    with closing(sqlite3.connect(database, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE records (value BLOB)")
+        conn.execute("INSERT INTO records VALUES ('confirmed')")
+    script = textwrap.dedent("""
+        import sqlite3, sys, time
+        from pathlib import Path
+        from rem_card.app.closing_instance import ClosingInstance
+        from rem_card.app.sqlite_shared import FileWriteLock
+        root = Path(sys.argv[1])
+        instance = ClosingInstance(root, "force-writer")
+        lock = FileWriteLock(str(root / "archiv" / "db.lock"))
+        assert lock.acquire("doctor", "force-test")
+        if sys.argv[2] == "hot":
+            db = sqlite3.connect(root / "archiv" / "rao_journal.db")
+            db.execute("PRAGMA cache_size=2")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE records SET value='uncommitted'")
+            db.executemany("INSERT INTO records VALUES (zeroblob(4000))", [()] * 24)
+        assert instance.publish(time.monotonic())
+        print("ready", flush=True)
+        time.sleep(20)
+    """)
+    monkeypatch.setattr(closing_instance, "MANUAL_CLOSE_DELAY_SEC", 0)
+    monkeypatch.setattr(socket, "gethostname", lambda: "second-workstation")
+    monkeypatch.setattr(startup_db_guard, "resolve_baza_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(startup_db_guard, "_load_or_create_client_policy", lambda *_: None)
+    controller = SQLiteWriteController(str(database), str(path), "nurse")
+    nurse = sqlite3.connect(database, isolation_level=None)
+    request.addfinalizer(nurse.close)
+    assert nurse.execute("SELECT COUNT(*) FROM records").fetchone() == (1,)
+    args = [sys.executable, "-c", script, str(tmp_path), "hot" if hot_journal else "idle"]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as previous:
+        try:
+            assert previous.stdout.readline().strip() == "ready"
+            original = path.stat()
+            assert db_writer_busy(path)
+            assert not controller.lock.acquire("nurse", "blocked")
+            target = closing_instance.ClosingObservation.open(tmp_path, "force-writer")
+            assert target and target.force_available
+
+            def click_force():
+                buttons = app.activeModalWidget().findChildren(QPushButton)
+                next(button for button in buttons if button.text() == "Принудительно закрыть").click()
+
+            QTimer.singleShot(0, click_force)
+            closing_instance.show_closing_dialog(target)
+            assert previous.wait(timeout=5) == 2
+        finally:
+            if previous.poll() is None:
+                previous.kill()
+
+    assert not db_writer_busy(path)
+    assert (archive / "rao_journal.db-journal").exists() == hot_journal
+    # An already open role can write before anybody signs back in.
+    with controller.transaction(nurse, source="nurse_mark") as cursor:
+        cursor.execute("INSERT INTO records VALUES ('nurse')")
+    assert nurse.execute("SELECT value FROM records").fetchall() == [("confirmed",), ("nurse",)]
+    assert nurse.execute("PRAGMA quick_check").fetchone() == ("ok",)
+    assert startup_db_guard.run_startup_db_guard(role="nurse").ok
+    assert not (archive / "rao_journal.db-journal").exists()
+    assert os.path.samestat(original, path.stat())
+    assert not db_writer_busy(path)
 
 
 def _hold_marker_exclusively(api, path):

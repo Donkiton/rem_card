@@ -441,7 +441,9 @@ def test_broken_parent_and_child_summary_sink_does_not_change_commit(tmp_path, m
         client.close()
     with sqlite3.connect(source) as connection:
         assert connection.execute("SELECT COUNT(*) FROM worker_items").fetchone() == (2,)
-    assert not (tmp_path / "db.lock").exists()
+    from rem_card.app.sqlite_shared import db_writer_busy
+    assert (tmp_path / "db.lock").is_file()
+    assert not db_writer_busy(tmp_path / "db.lock")
 
 
 @pytest.fixture

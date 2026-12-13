@@ -10,6 +10,7 @@ import threading
 import pytest
 
 from rem_card.app import startup_db_guard
+from rem_card.app.sqlite_shared import db_writer_busy
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 
 
@@ -70,7 +71,8 @@ def test_startup_recovers_hot_journal_in_place_under_application_locks(tmp_path,
     assert not admitted.recovered  # SQLite rolls back without a backup restore
     assert locks[:2] == [str(tmp_path / "locks" / "recovery.lock"), str(archive / "db.lock")]
     assert not journal.exists()
-    assert not (archive / "db.lock").exists()
+    assert (archive / "db.lock").is_file()
+    assert not db_writer_busy(str(archive / "db.lock"))
     with closing(sqlite3.connect(database)) as conn:
         assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
         assert conn.execute("SELECT value FROM records").fetchall() == [("confirmed",)]
@@ -109,8 +111,6 @@ def test_hot_journal_lock_wait_keeps_qt_responsive_and_cancels_safely(tmp_path, 
     write_path = archive / "db.lock"
     blocked_path = recovery_path if blocked_lock == "recovery" else write_path
     blocker = FileWriteLock(str(blocked_path))
-    if blocked_lock == "write":
-        assert blocker.cleanup_abandoned(source="regression-test")
     assert blocker.acquire(owner_id="live-test-process", source="regression-test")
 
     monkeypatch.setattr(startup_db_guard, "resolve_baza_dir", lambda: str(tmp_path))
@@ -147,11 +147,12 @@ def test_hot_journal_lock_wait_keeps_qt_responsive_and_cancels_safely(tmp_path, 
             startup_db_guard.run_startup_db_guard(role="doctor")
         assert waiting_thread and qt_ticks_while_waiting
         assert waiting_thread[0] != qt_ticks_while_waiting[0] == threading.get_ident()
-        assert any("Восстановление" in text for text in progress)
+        assert "Восстановление доступа к общей базе данных…" in progress
         assert archive.joinpath("rao_journal.db-journal").is_file()
         assert blocked_path.is_file()
         if blocked_lock == "write":
             assert not recovery_path.exists()
+            assert db_writer_busy(str(write_path))
     finally:
         timer.stop()
         safety_timer.stop()

@@ -29,7 +29,7 @@ from rem_card.app.emergency_validation import (
     validate_settings_db_snapshot,
 )
 from rem_card.app.local_metrics import record_metric
-from rem_card.app.sqlite_shared import NETWORK_SAFE_DB_PROFILE
+from rem_card.app.sqlite_shared import NETWORK_SAFE_DB_PROFILE, db_writer_busy
 from rem_card.app.startup_db_guard import _compare_client_versions
 from rem_card.app.version import APP_VERSION
 
@@ -484,7 +484,7 @@ class EmergencyRestoreProbe:
         return None
 
     def _check_locks(self, context: DbRuntimeContext) -> tuple[str, str] | None:
-        db_lock_failure = _probe_lock_file_available(context.medical_db_lock_path)
+        db_lock_failure = probe_medical_writer(context.medical_db_lock_path)
         if db_lock_failure:
             return "db_lock_active", db_lock_failure
         merge_lock = emergency_merge_lock_path(context.baza_dir)
@@ -850,21 +850,10 @@ def _path_identity_compatible(base_path: str, remote_path: str) -> bool:
     return remote_identity_paths_match(base_path, remote_path)
 
 
-def _probe_lock_file_available(lock_path: str) -> str:
-    directory = os.path.dirname(lock_path)
-    if not os.path.isdir(directory):
-        return f"lock directory is unavailable: {directory}"
-    payload = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
+def probe_medical_writer(lock_path: str) -> str:
+    """Report a busy or inaccessible writer before attempting a remote merge."""
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.remove(lock_path)
-        return ""
-    except FileExistsError:
-        return f"db.lock is active: {lock_path}"
+        return f"db.lock is active: {lock_path}" if db_writer_busy(lock_path) else ""
     except OSError as exc:
         return str(exc)
 

@@ -72,6 +72,7 @@ from rem_card.app.runtime_paths import (
 )
 from rem_card.app.schema_migration_guard import ensure_unified_schema_with_migration_backup
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
+from rem_card.app.startup_check_worker import StartupCheckAborted, startup_access_waiter
 from rem_card.app.startup_db_guard import (
     is_confirmed_db_corruption_reason,
     is_retryable_db_availability_reason,
@@ -434,8 +435,20 @@ class DatabaseManager:
         self._central_read_conns: dict[threading.Thread, sqlite3.Connection] = {}
 
         self._measure_startup_phase("connection_profile_ms", self._init_connections)
-        self._verify_quick_integrity_or_restore()
-        self._measure_startup_phase("schema_init_ms", self._init_unified_schema)
+        try:
+            self._verify_quick_integrity_or_restore()
+            self._measure_startup_phase("schema_init_ms", self._init_unified_schema)
+        except StartupCheckAborted as exc:
+            # Bootstrap has no container to close this connection yet.
+            if self._remcard_conn is not None:
+                try:
+                    connection_diagnostics.close_connection(self._remcard_conn)
+                except Exception:
+                    exc.cleanup_failed = True
+                    logger.exception("Could not close the database after cancelling startup")
+                else:
+                    self._remcard_conn = self._journal_conn = None
+            raise
         self._ensure_cycle_meta_initialized()
         self._measure_startup_phase("cache_cleanup_ms", lambda: self._cleanup_local_cache_artifacts(force=True))
         self._start_outbox_replay()
@@ -1146,7 +1159,7 @@ class DatabaseManager:
                 remaining,
                 random.uniform(CONNECTION_PROFILE_LOCK_RETRY_MIN_SEC, CONNECTION_PROFILE_LOCK_RETRY_MAX_SEC),
             )
-            time.sleep(delay)
+            (startup_access_waiter() or time.sleep)(delay)
 
     @staticmethod
     def _describe_file_lock_holder(lock: FileWriteLock) -> str:

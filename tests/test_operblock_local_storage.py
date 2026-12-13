@@ -10,6 +10,7 @@ from rem_card.app.operblock_local_storage import (
 )
 from rem_card.app.operblock_local_destination import CentralArchiveConnection
 from rem_card.app.operblock_local_sync import _export_worker, completed_pending_count
+from rem_card.app.sqlite_shared import db_writer_busy
 
 
 class LocalStorageTest(_fixtures.OperBlockOfflineMigrationTest):
@@ -47,6 +48,18 @@ class LocalStorageTest(_fixtures.OperBlockOfflineMigrationTest):
         with self.assertRaises(sqlite3.OperationalError):
             CentralArchiveConnection(str(target))
         self.assertFalse(target.exists())
+
+    def test_closed_export_connection_releases_central_lock(self):
+        root = self.root / "network"
+        archive = root / "archiv"
+        archive.mkdir(parents=True)
+        with closing(sqlite3.connect(archive / "rao_journal.db")) as conn:
+            self.central._remcard_conn.backup(conn)
+        gateway = CentralArchiveConnection(str(root))
+        gateway.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            gateway.run_write_operation(lambda cursor: self.fail("closed connection"))
+        self.assertFalse(db_writer_busy(archive / "db.lock"))
 
     def test_real_gateway_worker_exports_and_retries_without_duplicate(self):
         self._case()

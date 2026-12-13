@@ -7,7 +7,7 @@ import time
 from unittest.mock import patch
 from pathlib import Path
 
-from rem_card.app.sqlite_shared import FileWriteLock
+from rem_card.app.sqlite_shared import FileWriteLock, db_writer_busy
 from rem_card.app.startup_db_guard import _LockHeartbeat, _remove_stale_startup_lock_if_needed
 
 
@@ -29,16 +29,23 @@ class StartupDbLockHeartbeatTests(unittest.TestCase):
                 path.write_text(json.dumps(payload), encoding="utf-8")
                 before = path.read_bytes()
                 self._clean(path)
+                self.assertTrue(db_writer_busy(path))
+                self.assertFalse(FileWriteLock(str(path)).acquire("nurse", "db_profile"))
                 self.assertEqual(path.read_bytes(), before)
 
-    def test_confirmed_dead_local_owner_is_recovered(self):
+    def test_confirmed_dead_local_owner_is_recovered_on_acquire_without_deleting_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "db.lock")
             path.write_text(json.dumps({"host": socket.gethostname(), "pid": 12345,
                                         "timestamp": time.time(), "lock_token": "dead"}), encoding="utf-8")
             with patch("rem_card.app.sqlite_shared.is_local_pid_alive", return_value=False):
+                original = path.stat()
                 self._clean(path)
-            self.assertFalse(path.exists())
+                lock = FileWriteLock(str(path))
+                self.assertTrue(lock.acquire("new-owner", "db_profile"))
+                self.assertTrue(lock.release())
+            self.assertTrue(os.path.samestat(original, path.stat()))
+            self.assertFalse(db_writer_busy(str(path)))
 
     def test_unknown_local_owner_is_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -47,6 +54,8 @@ class StartupDbLockHeartbeatTests(unittest.TestCase):
                                         "timestamp": time.time() - 7200, "lock_token": "unknown"}), encoding="utf-8")
             with patch("rem_card.app.sqlite_shared.is_local_pid_alive", return_value=None):
                 self._clean(path)
+                self.assertTrue(db_writer_busy(path))
+                self.assertFalse(FileWriteLock(str(path)).acquire("nurse", "db_profile"))
             self.assertTrue(path.exists())
 
     def test_heartbeat_preserves_token_and_lock_can_be_released(self):
@@ -68,7 +77,8 @@ class StartupDbLockHeartbeatTests(unittest.TestCase):
                 heartbeat.stop()
 
             self.assertTrue(startup_lock.release())
-            self.assertFalse(lock_path.exists())
+            self.assertTrue(lock_path.is_file())
+            self.assertFalse(db_writer_busy(str(lock_path)))
 
             connection_lock = FileWriteLock(str(lock_path), stale_timeout_sec=120)
             self.assertTrue(connection_lock.acquire("connection-owner", "connection_profile"))
@@ -132,7 +142,7 @@ class ReplicaLeaseAbandonmentTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires Windows deletion by handle")
     def test_writer_published_after_last_path_check_is_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory, "db.lock")
+            path = Path(directory, "snapshot.lock")
             dead = {"host": socket.gethostname(), "pid": 12345,
                     "source": "status_outcome_details", "lock_token": "dead"}
             replacement = {**dead, "pid": os.getpid(), "lock_token": "active"}

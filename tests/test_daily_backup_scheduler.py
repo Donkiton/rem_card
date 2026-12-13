@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from rem_card.app import daily_backup_scheduler as daily
-from rem_card.app.sqlite_shared import FileWriteLock, validate_sqlite_file
+from rem_card.app.sqlite_shared import FileWriteLock, db_writer_busy, validate_sqlite_file
 from rem_card.data.dao import db_manager as dbm
 
 
@@ -89,12 +89,12 @@ def test_database_lock_is_released_before_validation_hash_and_pruning(tmp_path: 
         return original_copy(*args, **kwargs)
 
     def checked_validate(path: str):
-        assert not db_lock.exists(), "central DB lock leaked into backup validation"
+        assert db_lock.is_file() and not db_writer_busy(str(db_lock)), "central DB lock leaked into backup validation"
         assert not snapshot_lease.exists(), "rotation reader lease leaked into local validation"
         return original_validate(path)
 
     def checked_sha(path: str):
-        assert not db_lock.exists(), "central DB lock leaked into backup hashing"
+        assert db_lock.is_file() and not db_writer_busy(str(db_lock)), "central DB lock leaked into backup hashing"
         return original_sha(path)
 
     monkeypatch.setattr(daily, "_bounded_sqlite_copy", checked_copy)
@@ -186,7 +186,7 @@ def test_worker_failure_preserves_verify_phase_before_finalization(tmp_path: Pat
     assert all(message["failure_stage"] == "verify_local" for message in finalize)
     outcome = next(item for item in diagnostics if item.get("event") == "worker_outcome")
     assert outcome["failure_stage"] == "verify_local" and outcome["error_class"] == "OSError"
-    assert not Path(config["database_lock_path"]).exists()
+    assert Path(config["database_lock_path"]).is_file() and not db_writer_busy(config["database_lock_path"])
     assert not Path(daily._daily_paths(config)["reservation"]).exists()
 
 
@@ -255,7 +255,7 @@ def test_copy_budget_yields_shared_locks_and_defers_without_publishing(tmp_path:
     assert capture.value["failure_stage"] == "copy"
     assert not Path(paths["done"]).exists()
     assert not Path(paths["backup"]).exists()
-    assert not Path(config["database_lock_path"]).exists()
+    assert Path(config["database_lock_path"]).is_file() and not db_writer_busy(config["database_lock_path"])
     assert not Path(paths["snapshot_lease"]).exists()
     assert not Path(paths["reservation"]).exists()
     assert not Path(paths["staging"]).exists()
@@ -275,7 +275,7 @@ def test_unrelated_timeout_keeps_failure_classification(tmp_path: Path, monkeypa
 
     assert capture.value["status"] == "failure"
     assert capture.value["error_class"] == "TimeoutError"
-    assert not (tmp_path / "db.lock").exists()
+    assert (tmp_path / "db.lock").is_file() and not db_writer_busy(str(tmp_path / "db.lock"))
 
 
 def test_publication_failure_keeps_last_good_backup_and_cleans_owned_staging(
@@ -520,15 +520,16 @@ def test_dead_worker_cleanup_preserves_foreign_or_replacement_owner(tmp_path: Pa
     )
     assert not lock_path.exists()
 
+    lock_path = tmp_path / "db.lock"
     database_lock = {**base, "source": daily.DAILY_DATABASE_LOCK_SOURCE}
     lock_path.write_text(json.dumps(database_lock), encoding="utf-8")
-    assert daily.cleanup_confirmed_dead_worker_reservation(
+    assert not daily.cleanup_confirmed_dead_worker_reservation(
         str(lock_path),
         worker_pid=dead_pid,
         job_token="replacement",
         owner_source=daily.DAILY_DATABASE_LOCK_SOURCE,
     )
-    assert not lock_path.exists()
+    assert json.loads(lock_path.read_bytes()) == database_lock
 
 
 def test_cleanup_refuses_to_remove_staging_while_worker_is_alive(tmp_path: Path) -> None:
@@ -618,6 +619,7 @@ def _hold_daily_copy_lock(config, sender):
     """A real child dies without finally, like an interrupted network copy."""
     paths = daily._daily_paths(config)
     owner = f"daily-backup-job:{config['job_token']}"
+    held = []
     for path, source in (
         (paths["reservation"], daily.DAILY_BACKUP_SOURCE),
         (config["database_lock_path"], daily.DAILY_DATABASE_LOCK_SOURCE),
@@ -626,6 +628,7 @@ def _hold_daily_copy_lock(config, sender):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         lock = FileWriteLock(path)
         assert lock.acquire(owner, source)
+        held.append(lock)
     # A deliberately unstoppable worker must outlive a parent that timed out
     # before spawn/import completed. Losing progress transport is not the
     # controlled child exit used by these ownership/cleanup scenarios.
@@ -677,7 +680,7 @@ def test_unstoppable_copy_fixture_keeps_locks_after_progress_pipe_is_closed(tmp_
         while not attempted.exists() and process.is_alive() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert attempted.exists() and process.is_alive()
-        assert (tmp_path / "db.lock").exists()
+        assert db_writer_busy(str(tmp_path / "db.lock"))
     finally:
         Path(str(source) + ".exit-child").touch()
         process.join(5)
@@ -720,7 +723,7 @@ def test_permission_error_after_killing_copy_reaps_real_owned_database_lock(tmp_
     try:
         result = scheduler._run_worker("2026-10-23")
         assert result["reason"] == "worker_timeout"
-        assert not (tmp_path / "db.lock").exists()
+        assert not db_writer_busy(str(tmp_path / "db.lock"))
         assert not list((tmp_path / "health").glob("*.lock"))
         assert not scheduler._has_owned_resources()
         # Cleanup must restore another workstation's ability to write, without
@@ -752,14 +755,14 @@ def test_scheduler_keeps_failed_stop_owner_and_reaps_after_child_later_dies(tmp_
             time.sleep(0.02)
         assert scheduler._thread.is_alive()
         assert scheduler._process is workers[0]
-        assert (tmp_path / "db.lock").exists()
+        assert db_writer_busy(str(tmp_path / "db.lock"))
         assert len(workers) == 1
         Path(str(source) + ".exit-child").touch()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not scheduler._completed_date:
             time.sleep(0.02)
         assert scheduler._completed_date
-        assert not (tmp_path / "db.lock").exists()
+        assert (tmp_path / "db.lock").is_file() and not db_writer_busy(str(tmp_path / "db.lock"))
         assert scheduler._thread.is_alive()
     finally:
         Path(str(source) + ".exit-child").touch()
@@ -781,7 +784,7 @@ def test_public_stop_deadline_preserves_a_child_that_cannot_be_stopped(tmp_path,
         assert scheduler.stop(timeout_sec=0.05) is False
         assert time.monotonic() - started < 0.3
         assert scheduler._process is workers[0]
-        assert (tmp_path / "db.lock").exists()
+        assert db_writer_busy(str(tmp_path / "db.lock"))
     finally:
         Path(str(source) + ".exit-child").touch()
         assert scheduler.stop(timeout_sec=3)
@@ -839,7 +842,8 @@ def test_unstoppable_cleanup_child_is_owned_and_reused_until_it_finishes(tmp_pat
         Path(job["staging_path"] + ".allow-cleanup").touch()
         children[0].join(5)
         assert scheduler.stop(timeout_sec=3)
-        assert not Path(job["database_lock_path"]).exists()
+        assert Path(job["database_lock_path"]).is_file()
+        assert not db_writer_busy(job["database_lock_path"])
         assert not Path(job["staging_path"]).exists()
         assert len(children) == 1
     finally:

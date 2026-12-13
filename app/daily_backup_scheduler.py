@@ -406,6 +406,7 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
             if now >= copy_deadline:
                 raise DailyBackupCopyBudgetExceeded("copy_budget_exhausted")
             if now - last_progress >= 0.5 or remaining == 0:
+                database_lock.assert_owned()
                 last_progress = now
                 _emit_progress(
                     progress_callback,
@@ -939,9 +940,9 @@ def cleanup_confirmed_dead_worker_reservation(
     owner_user_id: str | None = None,
 ) -> bool:
     """Remove only this job's local dead-child lock; never clean by age."""
-    from rem_card.app.sqlite_shared import is_local_pid_alive
+    from rem_card.app.sqlite_shared import is_local_pid_alive, is_persistent_db_lock
 
-    if worker_pid <= 0 or is_local_pid_alive(worker_pid) is not False:
+    if is_persistent_db_lock(lock_path) or worker_pid <= 0 or is_local_pid_alive(worker_pid) is not False:
         return False
     first = _read_lock_payload(lock_path)
     if first is None:
@@ -1041,12 +1042,16 @@ def _dead_worker_artifacts_released(
     *, reservation_path: str, database_lock_path: str, snapshot_lease_path: str,
     staging_paths: tuple[str, ...], worker_pid: int, job_token: str,
 ) -> bool:
+    from rem_card.app.sqlite_shared import is_persistent_db_lock
+
     for path, source in (
         (reservation_path, DAILY_BACKUP_SOURCE),
         (database_lock_path, DAILY_DATABASE_LOCK_SOURCE),
         (snapshot_lease_path, DAILY_SNAPSHOT_LEASE_SOURCE),
     ):
-        if not path:
+        # A dead worker has no handle to release. Its diagnostic record can
+        # remain, and a subsequent writer must acquire the OS lock itself.
+        if not path or is_persistent_db_lock(path):
             continue
         if not _owned_lock_released(
             path, worker_pid=worker_pid, owner_source=source,
