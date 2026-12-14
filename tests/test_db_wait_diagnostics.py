@@ -399,3 +399,18 @@ def test_broken_commit_candidate_collection_does_not_block_original_rollback(eve
                 diagnostics._active.pop('broken', None)
             raise error
     assert caught.value is error
+
+
+def test_replica_wait_snapshot_identifies_live_scan_and_redacts_unknown_table(events, monkeypatch):
+    monkeypatch.setattr(diagnostics, "THRESHOLD_SEC", 0)
+    with diagnostics.observe("replica_snapshot") as op:
+        with diagnostics.replica_read_step("change_log", "central", "prefix"):
+            assert op.payload["replica_read"]["table"] == "change_log"
+        with diagnostics.replica_read_step("PrivatePatient", "local", "fetch", rows=128, size=6400):
+            diagnostics._snapshot()
+        assert "replica_read" not in op.payload
+    snapshot = next(payload for name, payload in events if name == "DB_WAIT_SNAPSHOT")
+    item = next(row for row in snapshot["operations"] if row["operation_id"] == op.id)
+    assert item["replica_read"] == dict(table="other", side="local", step="fetch", rows=128, bytes=6400)
+    assert "PrivatePatient" not in repr(events)
+    assert op.payload["replica_central_read_ms"] >= 0 and op.payload["replica_local_read_ms"] >= 0

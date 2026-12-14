@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from rem_card.app.incident_diagnostics import measured
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.async_patient_navigation import cancel_card_date_lookup
 from PySide6.QtCore import QTimer
@@ -8,6 +9,7 @@ from rem_card.app.logger import logger
 from rem_card.ui.shared.loading_overlay import show_app_loading
 
 class DoctorPatientCardMixin:
+    @measured("card_view_ms", "load_patient_card", role="doctor")
     def load_patient_card(
         self,
         admission_id,

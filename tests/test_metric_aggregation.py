@@ -458,7 +458,9 @@ def test_raw_only_summary_not_written_twice(metrics, monkeypatch):
     monkeypatch.setattr(metrics, "_write_payloads", written.extend)
     metrics.record_metric("read_duration_ms", 1100, status="error", error_class="OSError")
     metrics.flush_metrics()
-    assert [row["metric"] for row in written] == ["read_duration_ms"]
+    assert [row["metric"] for row in written] == ["read_duration_ms", "diagnostic_health"]
+    assert written[0]["incident"]["failed"]
+    assert written[1]["counters"]["errors"] >= 1
 
 
 def test_overflow_of_important_event_queue_remains_visible(metrics, monkeypatch):

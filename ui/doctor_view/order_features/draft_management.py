@@ -11,6 +11,7 @@ from rem_card.data.dto.remcard_dto import AdministrationDTO
 from rem_card.data.dto.remcard_dto import OrderDTO
 from rem_card.data.dto.remcard_dto import OrderStatus
 from rem_card.data.dto.remcard_dto import OrderType
+from rem_card.app.clinical_timing import requested
 from rem_card.services.clinical_write import clinical_write, is_retryable_clinical_failure
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED
 from rem_card.services.order_domain_service import NURSE_MARK_NOT_EXECUTED
@@ -693,6 +694,7 @@ class DraftManagementMixin:
         return self._draft_save_context() in self._unknown_draft_save_contexts
 
     def finalize_card(self):
+        save_started = time.perf_counter()
         if not self.admission_id or self._forced_read_only: return
         if self._draft_save_context() in self._detached_draft_writes:
             return
@@ -738,9 +740,9 @@ class DraftManagementMixin:
         payload = self._build_local_draft_payload()
         if not payload:
             return
-        self._submit_local_draft(payload, save_context)
+        self._submit_local_draft(payload, save_context, save_started=save_started)
 
-    def _submit_local_draft(self, payload, save_context, accepted=None):
+    def _submit_local_draft(self, payload, save_context, accepted=None, save_started=None):
         target_admission_id = self.admission_id
         target_shift_date = self.shift_date
         service = self.service
@@ -755,6 +757,7 @@ class DraftManagementMixin:
             expected_active_order_ids=payload["expected_active_order_ids"],
         )
 
+        requested(operation, save_started)
         operation.on_journaled = lambda _: self._update_draft_intake_indicator(save_context)
 
         def after_success(result):

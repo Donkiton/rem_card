@@ -19,6 +19,7 @@ from ...shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.app.local_metrics import record_metric
 from rem_card.services.read_coordinator import OrdersRefreshCancelled
+from rem_card.app.clinical_timing import requested
 from rem_card.services.clinical_write import clinical_write
 from rem_card.services.shift_service import ShiftService
 from rem_card.services.orders_sync_observability import record_orders_sync_event
@@ -2089,6 +2090,7 @@ class NurseOrdersWidget(QWidget):
     def eventFilter(self, obj, event):
         from PySide6.QtCore import QEvent
         if obj is self.table_view.viewport() and event.type() == QEvent.MouseButtonPress:
+            mark_started = time.perf_counter()
             index = self.table_view.indexAt(event.pos())
             if index.isValid():
                 # Клик по ячейкам с назначениями (не первая колонка)
@@ -2165,6 +2167,7 @@ class NurseOrdersWidget(QWidget):
                                 str(event.button()),
                             )
                             self._admin_only_snapshot_until = time.monotonic() + self._admin_only_snapshot_window_sec
+                            requested(operation, mark_started)
                             self._submit_table_mark(index, admin, next_mark, operation, click_seq)
                             return True
         return super().eventFilter(obj, event)

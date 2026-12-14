@@ -153,6 +153,13 @@ def test_progress_distinguishes_read_copy_upload_and_verify_without_record_data(
                        "done_marker", "prune", "worker_finalize"]
     assert all(event["attempt_id"] == config["job_token"] for event in progress)
     assert all("sensitive row" not in repr(item) for item in progress)
+    copied = [item for item in progress if item["stage"] == "copy" and item["state"] == "progress"][-1]
+    assert copied["pages_remaining"] == 0 and copied["pages_per_sec"] > 0
+    assert copied["copy_max_gap_ms"] >= 0 and copied["copy_interval_pages_per_sec"] > 0
+    finished = {item["stage"]: item for item in progress if item["state"] == "completed"}
+    assert finished["upload"]["upload_bytes_per_sec"] > 0 and finished["upload"]["flush_ms"] >= 0
+    assert finished["upload"]["fsync_ms"] >= 0 and finished["verify_upload"]["upload_hash_ms"] >= 0
+    assert finished["verify_local"]["verify_ms"] >= 0 and finished["verify_local"]["hash_ms"] >= 0
     assert all("path" not in key for item in progress for key in item)
 
 
@@ -253,6 +260,10 @@ def test_copy_budget_yields_shared_locks_and_defers_without_publishing(tmp_path:
 
     assert capture.value["status"] == "deferred" and capture.value["reason"] == "copy_budget_exhausted"
     assert capture.value["failure_stage"] == "copy"
+    assert capture.value["failure_copy_pages_total"] > 0
+    assert capture.value["failure_copy_pages_remaining"] is not None
+    assert capture.value["failure_copy_pages_per_sec"] >= 0
+    assert capture.value["failure_stage_state"] == "budget_exhausted"
     assert not Path(paths["done"]).exists()
     assert not Path(paths["backup"]).exists()
     assert Path(config["database_lock_path"]).is_file() and not db_writer_busy(config["database_lock_path"])

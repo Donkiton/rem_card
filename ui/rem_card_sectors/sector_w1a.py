@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel, QFrame, QScrollArea, QSizePolicy, QWidget, QVBoxLayout
 
 from rem_card.app.logger import logger
+from rem_card.app.clinical_timing import requested
 from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED
 from rem_card.ui.shared.async_call import AsyncCallThread
@@ -785,6 +786,7 @@ class SectorW1a(BaseSectorWidget):
         on_success(result)
 
     def handle_status_change(self, admin_id, mark):
+        mark_started = time.perf_counter()
         if not self._display_enabled:
             return
         if mark not in (NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED):
@@ -809,6 +811,8 @@ class SectorW1a(BaseSectorWidget):
         else:
             operation = clinical_write(service, "set_nurse_order_mark", admin_id, mark, expected_version=version, marked_at=datetime.now())
             description = f"nurse_order_panel_mark:w1a:{admin_id}"
+
+        requested(operation, mark_started)
 
         def submit():
             if self._is_shutting_down or service is not self.service or not self._display_enabled:

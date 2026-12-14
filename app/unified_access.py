@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from rem_card.app.incident_diagnostics import access_error, measured, tick_ns, timed_call
+
 
 FORMAT_VERSION = 1
 _VALID_STATES = frozenset({"open", "draining", "maintenance"})
@@ -161,6 +163,7 @@ class _ByteLock:
         if fd is None:
             return
         self._fd = None
+        started = tick_ns()
         try:
             if os.name == "nt":
                 import msvcrt
@@ -173,9 +176,18 @@ class _ByteLock:
                 import fcntl
 
                 fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            exc.release_step = "unlock"
+            exc.release_ms = round((tick_ns() - started) / 1e6, 3)
+            raise
         finally:
             self._overlapped = None
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as exc:
+                exc.release_step = "close"
+                exc.release_ms = round((tick_ns() - started) / 1e6, 3)
+                raise
 
 
 @contextmanager
@@ -291,6 +303,7 @@ class MaintenanceStore:
             raise ValueError("active state has no operation ownership")
         return dict(payload)
 
+    @measured("network_path_ms", "state_open_read")
     def _read_state_unlocked(self, *, allow_initial: bool = False) -> dict[str, Any]:
         if not self.root.is_dir():
             return self._unknown("root_unavailable")
@@ -301,7 +314,8 @@ class MaintenanceStore:
             if self.control_dir.exists() and not allow_initial:
                 return self._unknown("state_missing_after_initialization")
             return self._initial_open_state()
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            access_error("state_open_read", exc)
             return self._unknown("malformed_or_unreadable_state")
 
     @contextmanager
@@ -320,18 +334,20 @@ class MaintenanceStore:
             finally:
                 lock.release()
 
+    @measured("network_path_ms", "access_read")
     def read(self) -> dict[str, Any]:
         """Read a snapshot without creating control files on a pristine root."""
-        if not self.root.is_dir():
+        if not timed_call("network_path_ms", "root_directory", self.root.is_dir):
             return self._unknown("root_unavailable")
-        if not self.state_guard_path.is_file():
+        if not timed_call("network_path_ms", "guard_stat", self.state_guard_path.is_file):
             if self.state_path.exists() or self.control_dir.exists():
                 return self._unknown("state_guard_missing")
             return self._initial_open_state()
         try:
             with self._state_guard(create=False):
                 return self._read_state_unlocked()
-        except (OSError, UnifiedAccessError):
+        except (OSError, UnifiedAccessError) as exc:
+            access_error("state_guard", exc)
             return self._unknown("state_guard_unavailable")
 
     def _write_state_unlocked(self, payload: dict[str, Any]) -> None:
@@ -667,6 +683,7 @@ class SessionLease:
                 raise
             return True
 
+    @measured("session_release_ms", "lease_release")
     def release(self) -> None:
         gate = self._gate
         self._gate = None

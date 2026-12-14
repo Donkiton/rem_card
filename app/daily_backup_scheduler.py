@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from rem_card.app.local_metrics import record_metric
+from rem_card.app.incident_diagnostics import clock_seconds
 from rem_card.app.logger import logger
 from rem_card.app import sqlite_connection_diagnostics as connection_lifetimes
 from rem_card.app.db_wait_diagnostics import observe, bind_connection, mark_stage
@@ -34,9 +35,15 @@ DAILY_DATABASE_LOCK_SOURCE = "daily_central_backup_copy"
 DAILY_SNAPSHOT_LEASE_SOURCE = "daily_central_backup_snapshot"
 DAILY_BACKUP_KIND = "daily_central"
 _DAILY_NAME_RE = re.compile(r"^daily_.+_(\d{4}-\d{2}-\d{2})\.db$")
+_PROGRESS_FIELDS = (
+    "copy_max_gap_ms", "copy_interval_pages_per_sec", "copy_budget_left_ms", "copy_restarts",
+    "upload_max_gap_ms", "upload_bytes_per_sec", "upload_bytes_copied", "snapshot_bytes",
+    "flush_ms", "fsync_ms", "fsync_errno", "verify_ms", "hash_ms", "upload_hash_ms",
+)
 _FAILURE_DIAGNOSTIC_FIELDS = (
     "failure_stage", "failure_stage_state", "failure_stage_wait_ms", "failure_reported_elapsed_ms",
-    "failure_copy_pages_remaining", "failure_copy_pages_total", "failure_copy_progress_age_ms",
+    "failure_copy_pages_remaining", "failure_copy_pages_total", "failure_copy_pages_per_sec",
+    "failure_copy_progress_age_ms",
     "failure_error_class", "cleanup_failure_stage", "cleanup_error_class",
 )
 
@@ -397,26 +404,45 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
         target = sqlite3.connect(staging_path, check_same_thread=False, isolation_level=None, timeout=1.0)
         copy_deadline = time.monotonic() + max(0.25, float(config.get("copy_budget_sec", 8.0)))
         copy_started = time.monotonic()
+        speed_started = clock_seconds()
         last_progress = copy_started
+        last_callback = last_sample = speed_started
+        last_pages = restarts = 0
+        max_gap = 0.0
         _emit_progress(progress_callback, "copy", "started", **progress_identity)
 
         def _progress(_status: int, remaining: int, total: int) -> None:
-            nonlocal last_progress
+            nonlocal last_progress, last_callback, max_gap, last_pages, last_sample, restarts
             now = time.monotonic()
-            if now >= copy_deadline:
-                raise DailyBackupCopyBudgetExceeded("copy_budget_exhausted")
-            if now - last_progress >= 0.5 or remaining == 0:
-                database_lock.assert_owned()
+            tick = clock_seconds()
+            max_gap = max(max_gap, tick - last_callback)
+            last_callback = tick
+            expired = now >= copy_deadline
+            if expired or now - last_progress >= 0.5 or remaining == 0:
+                if not expired:
+                    database_lock.assert_owned()
                 last_progress = now
+                elapsed = tick - speed_started
+                pages = max(0, total - remaining)
+                restarts += int(pages < last_pages)
+                speed = max(0, pages - last_pages) / max(1e-9, tick-last_sample)
+                last_pages, last_sample = pages, tick
                 _emit_progress(
                     progress_callback,
                     "copy",
-                    "progress",
+                    "budget_exhausted" if expired else "progress",
                     **progress_identity,
-                    elapsed_ms=round((now - copy_started) * 1000, 3),
+                    elapsed_ms=round(elapsed * 1000, 3),
+                    copy_max_gap_ms=round(max_gap * 1000, 3), copy_restarts=restarts,
+                    copy_interval_pages_per_sec=round(speed, 2),
+                    copy_budget_left_ms=round(max(0, copy_deadline-now)*1000, 3),
                     pages_remaining=max(0, int(remaining)),
                     pages_total=max(0, int(total)),
+                    pages_per_sec=round(max(0, total - remaining) / elapsed, 2)
+                    if elapsed > 0 and total > 0 else None,
                 )
+            if expired:
+                raise DailyBackupCopyBudgetExceeded("copy_budget_exhausted")
 
         with observe("daily_backup", database=database_path, connection=source, stage="backup_copy"), \
                 connection_lifetimes.statement_scope(source, source="daily_backup"):
@@ -431,7 +457,7 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
             "copy",
             "completed",
             **progress_identity,
-            elapsed_ms=round((time.monotonic() - copy_started) * 1000, 3),
+            elapsed_ms=round((clock_seconds() - speed_started) * 1000, 3),
             size_bytes=os.path.getsize(staging_path),
         )
     finally:
@@ -462,7 +488,9 @@ def _upload_local_staging(
         pass
     started = time.monotonic()
     last_progress = started
-    copied = 0
+    copied = last_bytes = 0
+    upload_started = last_chunk = last_sample = clock_seconds()
+    max_gap = 0.0
     total = os.path.getsize(local_path)
     progress_identity = {"attempt_id": attempt_id, "backup_date": backup_date}
     _emit_progress(progress_callback, "upload", "started", size_bytes=total, **progress_identity)
@@ -474,6 +502,9 @@ def _upload_local_staging(
                     break
                 target.write(chunk)
                 copied += len(chunk)
+                tick = clock_seconds()
+                max_gap = max(max_gap, tick-last_chunk)
+                last_chunk = tick
                 now = time.monotonic()
                 if now - last_progress >= 0.5 or copied == total:
                     last_progress = now
@@ -483,14 +514,24 @@ def _upload_local_staging(
                         "progress",
                         **progress_identity,
                         elapsed_ms=round((now - started) * 1000, 3),
-                        bytes_copied=copied,
+                        upload_bytes_per_sec=round((copied-last_bytes)/max(1e-9, tick-last_sample), 2),
+                        upload_max_gap_ms=round(max_gap*1000, 3),
+                        upload_bytes_copied=copied, bytes_copied=copied,
                         size_bytes=total,
                     )
+                    last_bytes, last_sample = copied, tick
+            _emit_progress(progress_callback, "upload", "flush", **progress_identity)
+            flush_started = clock_seconds()
             target.flush()
+            flush_ms = round((clock_seconds()-flush_started)*1000, 3)
+            _emit_progress(progress_callback, "upload", "fsync", flush_ms=flush_ms, **progress_identity)
+            fsync_started = clock_seconds()
+            fsync_errno = None
             try:
                 os.fsync(target.fileno())
-            except OSError:
-                pass
+            except OSError as exc:
+                fsync_errno = exc.errno
+            fsync_ms = round((clock_seconds()-fsync_started)*1000, 3)
     except Exception:
         try:
             os.remove(publication_path)
@@ -503,7 +544,8 @@ def _upload_local_staging(
         "completed",
         **progress_identity,
         elapsed_ms=round((time.monotonic() - started) * 1000, 3),
-        size_bytes=copied,
+        size_bytes=copied, flush_ms=flush_ms, fsync_ms=fsync_ms, fsync_errno=fsync_errno,
+        upload_bytes_per_sec=round(copied/max(1e-9, clock_seconds()-upload_started), 2),
     )
 
 
@@ -704,7 +746,9 @@ def _perform_daily_backup(
 
         verify_started = time.monotonic()
         _emit_progress(progress_callback, "verify_local", "started", **progress_identity)
+        validation = clock_seconds()
         valid, reason = validate_sqlite_file(local_staging_path)
+        verify_ms = round((clock_seconds()-validation)*1000, 3)
         if not valid:
             invalid_path = _quarantine_failed_staging(
                 local_staging_path,
@@ -718,14 +762,17 @@ def _perform_daily_backup(
                 "invalid_path": invalid_path,
                 "backup_path": backup_path,
             }
+        _emit_progress(progress_callback, "verify_local", "hash", verify_ms=verify_ms, **progress_identity)
+        hashing = clock_seconds()
         sha256 = _sha256(local_staging_path)
+        hash_ms = round((clock_seconds()-hashing)*1000, 3)
         _emit_progress(
             progress_callback,
             "verify_local",
             "completed",
             **progress_identity,
             elapsed_ms=round((time.monotonic() - verify_started) * 1000, 3),
-            size_bytes=os.path.getsize(local_staging_path),
+            size_bytes=os.path.getsize(local_staging_path), verify_ms=verify_ms, hash_ms=hash_ms,
         )
 
         _upload_local_staging(
@@ -736,7 +783,9 @@ def _perform_daily_backup(
         )
         verify_upload_started = time.monotonic()
         _emit_progress(progress_callback, "verify_upload", "started", **progress_identity)
+        hashing = clock_seconds()
         uploaded_sha256 = _sha256(publication_staging_path)
+        upload_hash_ms = round((clock_seconds()-hashing)*1000, 3)
         if uploaded_sha256 != sha256:
             raise OSError("daily backup upload digest mismatch")
         _emit_progress(
@@ -745,7 +794,7 @@ def _perform_daily_backup(
             "completed",
             **progress_identity,
             elapsed_ms=round((time.monotonic() - verify_upload_started) * 1000, 3),
-            size_bytes=os.path.getsize(publication_staging_path),
+            size_bytes=os.path.getsize(publication_staging_path), upload_hash_ms=upload_hash_ms,
         )
         _emit_progress(progress_callback, "publish", "started", **progress_identity)
         os.replace(publication_staging_path, backup_path)
@@ -846,6 +895,7 @@ def _daily_backup_worker(config: dict[str, Any], result_connection: Any) -> None
             "failure_reported_elapsed_ms": _diagnostic_number(latest_progress.get("elapsed_ms")),
             "failure_copy_pages_remaining": _diagnostic_number(copy_progress.get("pages_remaining")),
             "failure_copy_pages_total": _diagnostic_number(copy_progress.get("pages_total")),
+            "failure_copy_pages_per_sec": _diagnostic_number(copy_progress.get("pages_per_sec")),
             "failure_copy_progress_age_ms": round(max(0.0, now - copy_progress_at) * 1000, 3)
             if copy_progress_at is not None else None,
         }
@@ -1251,7 +1301,7 @@ class DailyBackupScheduler:
         now = time.monotonic()
         snapshot = {key: context.get(key) for key in (
             "attempt_id", "backup_date", "child_pid", "stage", "stage_state",
-            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total",
+            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total", "copy_pages_per_sec",
             "attempt_status", "attempt_reason", "outcome_origin", "publication_status", "prune_status",
         )}
         snapshot.update({key: context[key] for key in _FAILURE_DIAGNOSTIC_FIELDS if key in context})
@@ -1263,6 +1313,10 @@ class DailyBackupScheduler:
             started = context.get(source)
             snapshot[key] = round(max(0.0, now - started) * 1000, 3) if started is not None else None
         snapshot["progress_received"] = context.get("_progress_received_at") is not None
+        snapshot["stage_durations_ms"] = dict(context.get("stage_durations_ms", {}))
+        snapshot.update({key: context[key] for key in _PROGRESS_FIELDS if key in context})
+        if snapshot.get("attempt_elapsed_ms") is not None:
+            snapshot["worker_budget_left_ms"] = round(max(0, self.worker_timeout_sec*1000-snapshot["attempt_elapsed_ms"]), 3)
         return snapshot
 
     def _diagnose(self, event: str, *, attempt_id: str | None = None, **fields: Any) -> None:
@@ -1289,9 +1343,15 @@ class DailyBackupScheduler:
                 context.update(publication_status="ready", prune_status="pending")
             elif stage == "prune" and context.get("publication_status") == "ready":
                 context["prune_status"] = context["stage_state"]
+        if message.get("state") == "completed" and stage and len(context.get("stage_durations_ms", {})) < 16:
+            context.setdefault("stage_durations_ms", {})[stage] = _diagnostic_number(message.get("elapsed_ms"))
+        context.update({key: _diagnostic_number(message[key]) for key in _PROGRESS_FIELDS if key in message})
+        if stage == "copy" and "size_bytes" in message:
+            context["snapshot_bytes"] = _diagnostic_number(message["size_bytes"])
         if stage == "copy" and "pages_remaining" in message:
             context.update(copy_pages_remaining=_diagnostic_number(message.get("pages_remaining")),
                            copy_pages_total=_diagnostic_number(message.get("pages_total")),
+                           copy_pages_per_sec=_diagnostic_number(message.get("pages_per_sec")),
                            _copy_progress_received_at=now)
 
     def _due(self, now: datetime) -> tuple[str, str]:
@@ -1710,9 +1770,11 @@ class DailyBackupScheduler:
         for key in (
             "attempt_id", "attempt_status", "attempt_reason", "outcome_origin", "child_pid",
             "progress_received", "attempt_elapsed_ms", "stage_wait_ms", "last_progress_age_ms",
-            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total", "copy_progress_age_ms",
+            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total", "copy_pages_per_sec",
+            "copy_progress_age_ms",
             "publication_status", "prune_status",
-        ) + _FAILURE_DIAGNOSTIC_FIELDS:
+            "stage_durations_ms", "worker_budget_left_ms",
+        ) + _FAILURE_DIAGNOSTIC_FIELDS + _PROGRESS_FIELDS:
             if key in diagnostic:
                 fields[key] = diagnostic[key]
         try:

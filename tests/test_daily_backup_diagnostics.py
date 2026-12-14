@@ -93,7 +93,8 @@ def _install_worker(monkeypatch, scheduler, messages, *, cleanup_completed=True)
 def test_timeout_snapshot_distinguishes_no_progress_from_stalled_copy(tmp_path, monkeypatch, telemetry, with_progress):
     scheduler = _scheduler(tmp_path)
     messages = [{"message_type": "progress", "attempt_id": ATTEMPT, "stage": "copy",
-                 "state": "progress", "elapsed_ms": 120.0, "pages_remaining": 300, "pages_total": 400}] if with_progress else []
+                 "state": "progress", "elapsed_ms": 120.0, "pages_remaining": 300, "pages_total": 400,
+                 "pages_per_sec": 833.33}] if with_progress else []
     clock, _process = _install_worker(monkeypatch, scheduler, messages)
     def cleanup(*_a, **_k):
         clock.now += 0.5
@@ -123,6 +124,9 @@ def test_timeout_snapshot_distinguishes_no_progress_from_stalled_copy(tmp_path, 
         assert outcome["stage"] == "worker_start"
         assert outcome["last_progress_age_ms"] is None and outcome["copy_pages_remaining"] is None
     assert len(telemetry) <= 12
+    scheduler._record_result(result, schedule_reason="night_window")
+    summary = next(fields for name, fields in telemetry if name == "daily_central_backup_result")
+    assert summary["copy_pages_per_sec"] == (833.33 if with_progress else None)
 
 
 def test_cleanup_pending_preserves_successful_attempt_and_correlation(tmp_path, monkeypatch, telemetry):

@@ -1554,3 +1554,45 @@ def test_unified_doctor_outage_does_not_wait_for_monitor_in_gui(monkeypatch):
         ('role_stopped', None),
         ('closed', None),
     ]
+
+
+def test_control_directory_probe_is_off_gui_and_existing_watch_is_reused(shell, monkeypatch, tmp_path):
+    owner = threading.get_ident()
+    probes = []
+    calls = []
+
+    class Control:
+        def __str__(self):
+            return str(tmp_path)
+
+        def is_dir(self):
+            probes.append(threading.get_ident())
+            return True
+
+    shell.store = SimpleNamespace(control_dir=Control(), read=lambda: state("open", 1))
+    monkeypatch.setattr(shell, "_async", lambda *args: calls.append(args))
+    shell._access_received(state("open", 0))
+    assert not probes
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as pool:
+        for _ in range(2):
+            shell.refresh_access()
+            fn, done, _ = calls.pop()
+            done(pool.submit(fn).result(timeout=2))
+    assert len(probes) == 1 and owner not in probes
+    assert str(tmp_path) in shell._watcher.directories()
+
+
+def test_stale_access_callback_cannot_register_previous_database(shell, monkeypatch, tmp_path):
+    calls = []
+    shell.store = SimpleNamespace(control_dir=tmp_path, read=lambda: state("open", 22))
+    monkeypatch.setattr(shell, "_async", lambda *args: calls.append(args))
+    shell.refresh_access()
+    fn, done, failed = calls.pop()
+    result = fn()
+    shell.store = SimpleNamespace(control_dir=tmp_path / "other")
+    done(result)
+    failed(OSError())
+    assert str(tmp_path) not in shell._watcher.directories()
+    assert shell._last_generation != 22
+    assert not shell._central_unavailable

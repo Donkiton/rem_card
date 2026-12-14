@@ -529,12 +529,15 @@ def _sync_snapshot_with_network_lease(
     progress_callback: Callable[[str], None] | None = None,
     backup_progress_callback: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    with observe("replica_snapshot", resource=message.get("central_db_path"), stage="replica_lease_wait"):
-        return _sync_snapshot_with_network_lease_observed(
+    with observe("replica_snapshot", resource=message.get("central_db_path"), stage="replica_lease_wait") as op:
+        op.payload["sync_id"] = message.get("sync_id")
+        result = _sync_snapshot_with_network_lease_observed(
             message,
             progress_callback=progress_callback,
             backup_progress_callback=backup_progress_callback,
         )
+        op.payload.update(sync_mode=result.get("sync_mode"), replica_fallback=result.get("full_reason"))
+        return result
 
 
 @observed_copy("network_lease")
@@ -684,6 +687,9 @@ def _sync_snapshot_with_network_lease_observed(
             if result["status"] != "full_required":
                 return result
             fallback_reason, fallback_metrics = _delta_fallback_details(result)
+            active = current_operation()
+            if active is not None:
+                active.payload["replica_fallback"] = fallback_reason
             # An untracked table can change without advancing the notification
             # cursor. A rejected delta therefore cannot use the old fast skip.
             message = {**message, "local_state": {}}
@@ -1216,6 +1222,7 @@ class LocalReplicaWorkerClient:
             raise LocalReplicaWorkerTimeout(effective_timeout, stage="mutex_wait")
         try:
             last_stage = "worker_start"
+            sync_id = uuid.uuid4().hex
             mark_stage(last_stage)
             try:
                 self._ensure_started()
@@ -1239,7 +1246,7 @@ class LocalReplicaWorkerClient:
                     self._active_temp_path = temp_db_path
                 pipe.send(
                     {
-                        "cmd": "sync",
+                        "cmd": "sync", "sync_id": sync_id,
                         "central_db_path": self.central_db_path,
                         "local_db_path": self.local_db_path,
                         "temp_db_path": os.path.abspath(temp_db_path),
@@ -1307,6 +1314,7 @@ class LocalReplicaWorkerClient:
                         continue
                     break
             except LocalReplicaWorkerTimeout:
+                self._record_interruption(sync_id, last_stage, effective_timeout, "timeout")
                 if self._terminate():
                     _remove_with_sidecars(temp_db_path)
                 raise
@@ -1315,6 +1323,7 @@ class LocalReplicaWorkerClient:
                     exitcode = getattr(self._process, "exitcode", None)
                 except (OSError, ValueError):
                     exitcode = None
+                self._record_interruption(sync_id, last_stage, effective_timeout, type(exc).__name__, exitcode)
                 if self._terminate():
                     _remove_with_sidecars(temp_db_path)
                 raise LocalReplicaWorkerError(
@@ -1327,9 +1336,18 @@ class LocalReplicaWorkerClient:
             if not response.get("ok"):
                 _remove_with_sidecars(temp_db_path)
                 raise _worker_response_error(response, last_stage)
-            return dict(response)
+            return dict(response, sync_id=sync_id)
         finally:
             self._mutex.release()
+
+    def _record_interruption(self, sync_id, stage, budget, outcome, exitcode=None):
+        try:
+            from rem_card.app.local_metrics import record_metric
+            record_metric("replica_worker_interrupted", 1, sync_id=sync_id, stage=stage, outcome=outcome,
+                          worker_pid=getattr(self._process, "pid", None), worker_exitcode=exitcode,
+                          budget_ms=round(budget * 1000))
+        except Exception:
+            pass
 
     def close(self, *, timeout_sec: float = 0.5) -> bool:
         self._closing.set()

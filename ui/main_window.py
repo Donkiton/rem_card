@@ -1120,8 +1120,8 @@ class MainWindow(QMainWindow):
 
         interval_ms = max(100, int(float(os.environ.get("REMCARD_UI_WATCHDOG_INTERVAL_MS", "250"))))
         self._event_loop_watchdog_threshold_ms = max(
-            500.0,
-            min(1000.0, float(os.environ.get("REMCARD_UI_WATCHDOG_THRESHOLD_MS", "750"))),
+            250.0,
+            min(1000.0, float(os.environ.get("REMCARD_UI_WATCHDOG_THRESHOLD_MS", "250"))),
         )
         self._event_loop_watchdog_cooldown_sec = max(
             0.0,
@@ -1148,6 +1148,7 @@ class MainWindow(QMainWindow):
         )
         hard_watchdog = UIHeartbeatWatchdog(
             threshold_sec=hard_threshold_sec,
+            sample_after_sec=interval_ms / 1000 + 0.25, poll_interval_sec=0.1,
             cooldown_sec=hard_cooldown_sec,
             dump_callback=lambda stalled_sec: dump_current_thread_stacks(
                 reason=f"ui_hang_{stalled_sec:.1f}s"

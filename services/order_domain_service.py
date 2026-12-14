@@ -8,7 +8,7 @@ from typing import List, Optional, Dict
 from ..data.dto.remcard_dto import OrderDTO, AdministrationDTO
 from ..data.dao.db_manager import DatabaseManager
 from rem_card.app.logger import logger
-from rem_card.app.write_operation_diagnostics import transaction_body_step
+from rem_card.app.write_operation_diagnostics import current_write_diagnostic_context, transaction_body_step
 from rem_card.services.shift_service import ShiftService
 from rem_card.app.local_metrics import record_metric
 from rem_card.services.orders_sync_observability import record_orders_sync_event
@@ -956,7 +956,8 @@ class OrderDomainService:
                     row=row,
                 )
             self._sync_transfusion_for_admin(cursor, admin_id)
-            logger.info(f"[NurseAction] Admin ID {admin_id} mark set to {mark} at {now_str}.")
+            logger.info("[NurseAction] mark update pending commit accepted_write_id=%s",
+                        current_write_diagnostic_context().get("accepted_write_id", ""))
             if return_ack:
                 with transaction_body_step("administration_receipt_select"):
                     after = self._fetch_admin_for_nurse_update(cursor, admin_id, include_change_id=True)
@@ -1002,7 +1003,8 @@ class OrderDomainService:
                     row=row,
                 )
             self._sync_transfusion_for_admin(cursor, admin_id)
-            logger.info(f"[NurseAction] Admin ID {admin_id} mark cleared.")
+            logger.info("[NurseAction] mark removal pending commit accepted_write_id=%s",
+                        current_write_diagnostic_context().get("accepted_write_id", ""))
             if return_ack:
                 with transaction_body_step("administration_receipt_select"):
                     after = self._fetch_admin_for_nurse_update(cursor, admin_id, include_change_id=True)

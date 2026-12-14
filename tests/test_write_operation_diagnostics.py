@@ -74,7 +74,10 @@ def test_successful_queue_transaction_and_accepted_outcome_are_correlated_and_pr
     assert transaction["accepted_write_id"] == outcome["accepted_write_id"] == queued["accepted_write_id"] == accepted
     assert transaction["task_id"] == outcome["task_id"] == queued["task_id"]
     assert transaction["request_id"] == outcome["request_id"] == "a" * 32
-    assert transaction["database_outcome"] == "committed"
+    assert transaction["database_outcome"] == queued["database_outcome"] == "committed"
+    assert queued["queue_outcome"] == "succeeded" and queued["accepted_outcome"] == "committed"
+    assert not queued["outcome_unknown"]
+    assert outcome["clinical_operation_id"] == transaction["operation_id"] == "c" * 32
     assert {"connection_guard", "file_lock", "begin", "body", "commit", "lock_release"} <= transaction["phases"].keys()
     assert all(row["total_ms"] >= 0 for row in transaction["phases"].values())
     assert connection.execute("SELECT value FROM marks").fetchall() == [("private_value",)]
@@ -441,3 +444,47 @@ def test_phase_or_error_observation_failure_cannot_replace_original_failure(data
     assert raised.value is original
     assert not connection.in_transaction
     assert connection.execute("SELECT * FROM marks").fetchall() == []
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_queue_distinguishes_rollback_and_missing_ack(database, events, ambiguous):
+    connection, controller = database
+    queue = shared.LocalWriteQueue()
+    service = SimpleNamespace(_runtime_role="doctor", _runtime_session_id="a" * 32)
+    accepted = data_service.DataService._register_accepted_write(service, "orders_finalize")
+    conn = _AmbiguousCommit(connection) if ambiguous else connection
+
+    def execute():
+        with controller.transaction(conn, source="orders_finalize") as cursor:
+            cursor.execute("INSERT INTO marks VALUES ('temporary')")
+            if not ambiguous:
+                raise ValueError("invalid")
+
+    def failed(exc):
+        data_service.DataService._set_write_outcome(service, accepted, "unknown" if ambiguous else "failed", exc)
+
+    try:
+        with diagnostics.write_diagnostic_scope({"accepted_write_id": accepted}):
+            queue.submit(execute, "orders_finalize", on_error=failed, retryable=False)
+    finally:
+        assert queue.shutdown(2)
+    queued, = [e for e in events if e["metric"] == "write_queue_diagnostic"]
+    assert queued["database_outcome"] == ("unknown" if ambiguous else "rolled_back")
+    assert queued["queue_outcome"] == "failed"
+    assert queued["accepted_outcome"] == ("unknown" if ambiguous else "failed")
+    assert queued["outcome_unknown"] is ambiguous
+
+
+def test_reverted_nurse_mark_never_emits_success(nurse_mark_database, monkeypatch):
+    from rem_card.services import order_domain_service
+
+    conn, service = nurse_mark_database
+    messages = []
+    monkeypatch.setattr(order_domain_service.logger, "info", lambda text, *a, **kw: messages.append(text))
+    with pytest.raises(ValueError, match="outer rollback"):
+        with service.db.remcard_transaction():
+            service.set_nurse_status(1, NURSE_MARK_EXECUTED, expected_version=0)
+            raise ValueError("outer rollback")
+    assert conn.execute("SELECT version FROM administrations").fetchone()[0] == 0
+    assert not any("mark set to" in line for line in messages)
+    assert any("pending commit" in line for line in messages)

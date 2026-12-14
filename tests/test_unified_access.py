@@ -240,6 +240,7 @@ def test_network_unlock_error_still_closes_descriptor_and_is_reported(tmp_path, 
     with pytest.raises(OSError) as error:
         lock.release()
     assert error.value.winerror == 59
+    assert error.value.release_step == "unlock" and error.value.release_ms >= 0
     with pytest.raises(OSError):
         os.fstat(fd)
     assert lock._fd is None

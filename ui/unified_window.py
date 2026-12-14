@@ -239,6 +239,7 @@ class UnifiedWindow(QMainWindow):
 
         self.store = MaintenanceStore(self.root)
         self._last_generation = -1
+        self._last_state_request = False
         # Watch parent as well: state file is atomically replaced, and control may be created later.
         if self._watcher.directories():
             self._watcher.removePaths(self._watcher.directories())
@@ -1231,6 +1232,8 @@ class UnifiedWindow(QMainWindow):
         self._candidate = None
         self._begin_application_exit()
         lifecycle_event("session_release_failed", session_id=self.session_id, role=self.role,
+                        release_step=getattr(exc, "release_step", "unknown"),
+                        release_ms=getattr(exc, "release_ms", None),
                         error_class=type(exc).__name__, winerror=getattr(exc, "winerror", None))
 
     def _finish_drained(self):
@@ -1309,7 +1312,33 @@ class UnifiedWindow(QMainWindow):
         if self._local_only or self._requires_fresh_runtime or self._closing or self.store is None or self._last_state_request:
             return
         self._last_state_request = True
+        store = self.store
+        control = str(store.control_dir)
+        needs_watch = control not in self._watcher.directories()
+
+        def read_access():
+            state = store.read()
+            # Only the background reader may probe SMB. An existing watch
+            # needs no extra stat on every refresh.
+            try:
+                watch = needs_watch and state.get("state") != "unknown" and store.control_dir.is_dir()
+            except OSError:
+                # The independent periodic refresh stays active without notifications.
+                watch = False
+            return state, watch
+
+        def received(result):
+            if self.store is not store or self._closing:
+                return
+            state, watch = result
+            self._access_received(state)
+            if (watch and self.store is store and not self._closing and not self._local_only
+                    and control not in self._watcher.directories()):
+                self._watcher.addPath(control)
+
         def failure(exc):
+            if self.store is not store or self._closing:
+                return
             self._last_state_request = False
             self._set_welcome_access_state("Состояние доступа неизвестно. Проверьте соединение.", True)
             self._central_unavailable = True
@@ -1317,7 +1346,7 @@ class UnifiedWindow(QMainWindow):
                 self.cancel_role_entry()
             if self.container and not self._leaving and not self._local_only:
                 self.request_role_exit(force=True)
-        self._async(self.store.read, self._access_received, failure)
+        self._async(read_access, received, failure)
 
     def _route_unreachable_access(self, state):
         if state.get("state") == "unknown" and state.get("error") == "root_unavailable":
@@ -1366,8 +1395,6 @@ class UnifiedWindow(QMainWindow):
         admission_blocked = blocked and not (self._local_administrator and state.get("state") in {"draining", "maintenance"})
         if admission_blocked and self._entry_cancel is not None:
             self.cancel_role_entry()
-        if state.get("state") != "unknown" and self.store.control_dir.is_dir() and str(self.store.control_dir) not in self._watcher.directories():
-            self._watcher.addPath(str(self.store.control_dir))
         if not self._leaving:
             self._show_access_state(state, blocked, admission_blocked)
         if admission_blocked and self.container and not self._leaving:

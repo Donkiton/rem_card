@@ -1,3 +1,4 @@
+from rem_card.app.incident_diagnostics import measured
 from rem_card.ui.shared.window_transition import after_window_transition
 import os
 import socket
@@ -2229,6 +2230,7 @@ class NurseMainWidget(QWidget):
             return
         self.load_patient_card(admission_id, target_date)
 
+    @measured("card_view_ms", "load_patient_card", role="nurse")
     def load_patient_card(self, admission_id, date):
         if self._is_closing:
             return
@@ -2995,6 +2997,7 @@ class NurseMainWidget(QWidget):
         self.layout_manager.set_patient_selection_mode("beds")
         return True
 
+    @measured("card_view_ms", "show_beds_mode", role="nurse")
     def show_beds_mode(self):
         if self._is_closing:
             return

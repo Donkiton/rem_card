@@ -29,7 +29,7 @@ from rem_card.app.db_availability import DatabaseClosedError
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.unified_access import _ByteLock
 from rem_card.app.write_operation_diagnostics import (
-    WriteOperationDiagnostics, current_write_diagnostic_context,
+    WriteOperationDiagnostics, current_write_diagnostic_context, transaction_cursor,
     write_diagnostic_fields, write_diagnostic_scope, write_operation_family,
 )
 
@@ -1185,6 +1185,9 @@ class _DbLockTiming:
                 lock_holder_host=host if isinstance(host, str) and re.fullmatch(r"[\w.-]{1,253}", host) else None,
                 lock_holder_source=write_operation_family(owner.get("source")) if owner else None,
                 lock_holder_token=_diagnostic_lock_token(owner.get("lock_token")),
+                lock_holder_operation_id=_diagnostic_lock_token(owner.get("operation_id")),
+                lock_holder_role=write_operation_family(owner.get("role")),
+                lock_holder_confidence="reported" if owner.get("lock_token") else "unknown",
                 phases_ms={name: round(ms, 3) for name, ms in self.phases_ms.items()},
                 **self._metric_fields(),
             )
@@ -2844,7 +2847,7 @@ class SQLiteWriteController:
             conn.execute("BEGIN IMMEDIATE")
             connection_diagnostics.transaction_started(conn, "write", source=state.source)
             mark_stage("transaction_body")
-            cursor = conn.cursor()
+            cursor = transaction_cursor(conn)
             _write_metric(
                 "sqlite_write_lock_acquired",
                 1,
@@ -3183,7 +3186,7 @@ class SQLiteWriteController:
             if conn.in_transaction:
                 trace.nested = True
                 trace.database_outcome = "unknown"
-                cursor = conn.cursor()
+                cursor = transaction_cursor(conn)
                 if not _retain_cursor_on_success:
                     connection_diagnostics.cursor_opened(conn, cursor, source=source)
                 try:
@@ -3464,9 +3467,11 @@ class LocalWriteQueue:
                             diagnostic.stage("task_execute")
                             if task.deadline is not None and time.perf_counter() >= task.deadline:
                                 raise QueuedWriteDeadlineExceeded("Queued write budget exhausted before execution")
-                            trace.database_outcome = "unknown"
+                            trace.database_outcome = "unobserved"
+                            trace.queue_outcome = "running"
                             with trace.phase("execute"):
                                 result = task.func()
+                            trace.queue_outcome = "succeeded"
                             diagnostic.stage("success_callback")
                             if task.on_success:
                                 try:
@@ -3490,6 +3495,7 @@ class LocalWriteQueue:
                                     delay = min(delay, max(0.0, task.deadline - time.perf_counter()))
                                 time.sleep(delay)
                                 continue
+                            trace.queue_outcome = "failed"
                             diagnostic.stage("task_failed")
                             trace.note_error(exc, stage="execute")
                             if task.on_error:
@@ -3501,6 +3507,7 @@ class LocalWriteQueue:
                                 self.logger.error("Queued SQLite write failed for %s: %s", task.description, exc)
                             break
                         except Exception as exc:
+                            trace.queue_outcome = "failed"
                             diagnostic.stage("task_failed")
                             trace.note_error(exc, stage="execute")
                             if task.on_error:

@@ -5,13 +5,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import re
+import sqlite3
 import time
 
 from rem_card.app.local_metrics import record_metric
+from rem_card.app.incident_diagnostics import tick_ns
 
 
 SLOW_WRITE_MS = 500.0
 _CONTEXT = ContextVar("write_operation_diagnostic_context", default={})
+_QUEUE_TRACE = ContextVar("write_queue_trace", default=None)
 _TRANSACTION_BODY = ContextVar("write_operation_diagnostic_body", default=None)
 _ID_FIELDS = ("accepted_write_id", "request_id", "operation_id", "session_id", "task_id")
 
@@ -28,6 +31,12 @@ def _opaque_id(value) -> str:
     if re.fullmatch(r"[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", text):
         return text
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+def note_accepted_outcome(accepted_write_id, state):
+    trace = _QUEUE_TRACE.get()
+    if trace is not None and trace.context.get("accepted_write_id") == accepted_write_id:
+        trace.accepted_outcome = state
 
 
 def current_write_diagnostic_context() -> dict:
@@ -119,6 +128,49 @@ def transaction_body_step(step: str):
         _ignore_observation(trace.record_body_step, step, started)
 
 
+def sql_timing(trace, sql, started, step="statement"):
+    # Never retain SQL, its identifiers, parameters, or a hash of clinical text.
+    if trace is None:
+        return
+    verb = str(sql)[:24].strip().split(" ", 1)[0].upper()
+    if verb not in {"INSERT", "UPDATE", "DELETE", "SELECT", "REPLACE"}:
+        verb = "OTHER"
+    key = f"{step}.{verb}"
+    if len(trace.sql_steps) >= 48 and key not in trace.sql_steps:
+        key = "other"
+    row = trace.sql_steps.setdefault(key, {"count": 0, "total_ms": 0, "max_ms": 0})
+    elapsed = round((tick_ns() - started) / 1e6, 3)
+    row["count"] += 1
+    row["total_ms"] = round(row["total_ms"] + elapsed, 3)
+    row["max_ms"] = max(row["max_ms"], elapsed)
+    row["remaining_budget_ms"] = trace.remaining_budget_ms()
+
+
+class _TimedCursor(sqlite3.Cursor):
+    def _observed(self, function, sql, *args, **kwargs):
+        body = _TRANSACTION_BODY.get()
+        if body is None:
+            return function(sql, *args, **kwargs)
+        trace, observation = body
+        started = tick_ns()
+        try:
+            return function(sql, *args, **kwargs)
+        finally:
+            _ignore_observation(sql_timing, trace, sql, started, observation.payload.get("write_step", "statement"))
+
+    def execute(self, sql, *args, **kwargs):
+        return self._observed(super().execute, sql, *args, **kwargs)
+
+    def executemany(self, sql, *args, **kwargs):
+        return self._observed(super().executemany, sql, *args, **kwargs)
+
+
+def transaction_cursor(conn):
+    if type(conn) is sqlite3.Connection and _CONTEXT.get().get("accepted_write_id"):
+        return conn.cursor(factory=_TimedCursor)
+    return conn.cursor()
+
+
 class WriteOperationDiagnostics:
     def __init__(self, source, metadata=None, *, clock=None, deadline=None):
         self.clock = clock or time.perf_counter
@@ -129,6 +181,7 @@ class WriteOperationDiagnostics:
         self.family = write_operation_family(source)
         self.phases = {}
         self.body_steps = {}
+        self.sql_steps = {}
         self.stage = "prepare"
         self.failure_stage = ""
         self.error = {}
@@ -140,6 +193,8 @@ class WriteOperationDiagnostics:
         self.queue_wait_ms = None
         self.retry_count = 0
         self.confirmation_result = ""
+        self.accepted_outcome = ""
+        self.queue_outcome = ""
 
     def _now(self):
         try:
@@ -195,13 +250,16 @@ class WriteOperationDiagnostics:
     def record_body_step(self, step, started):
         elapsed = max(0.0, (self._now() - started) * 1000.0)
         row = self.body_steps.setdefault(step, {"count": 0, "total_ms": 0.0})
+        row["remaining_budget_ms"] = self.remaining_budget_ms()
         row["count"] += 1
+        row["max_ms"] = max(row.get("max_ms", 0), round(elapsed, 3))
         row["total_ms"] = round(row["total_ms"] + elapsed, 3)
 
     def _record_phase(self, stage, started, deadline=None):
         elapsed = max(0.0, (self._now() - started) * 1000.0)
         row = self.phases.setdefault(stage, {"count": 0, "total_ms": 0.0})
         row["count"] += 1
+        row["max_ms"] = max(row.get("max_ms", 0), round(elapsed, 3))
         row["total_ms"] = round(row["total_ms"] + elapsed, 3)
         row["remaining_budget_ms"] = self.remaining_budget_ms(deadline)
 
@@ -217,8 +275,12 @@ class WriteOperationDiagnostics:
             if not self.error and not self.recovered_error and elapsed < SLOW_WRITE_MS:
                 return
             result_fields = {"outcome_unknown": self.database_outcome == "unknown", **self.error}
+            if metric == "write_queue_diagnostic":
+                result_fields.update(queue_outcome=self.queue_outcome, accepted_outcome=self.accepted_outcome)
+                if self.accepted_outcome:
+                    result_fields["outcome_unknown"] = self.accepted_outcome == "unknown"
             safe_write_metric(metric, elapsed, schema_version=1, operation=self.family,
-                **self.context, phases=self.phases, failure_stage=self.failure_stage,
+                **self.context, phases=self.phases, sql_steps=self.sql_steps, failure_stage=self.failure_stage,
                 database_outcome=self.database_outcome, nested=self.nested,
                 retries=self.retry_count, queue_wait_ms=self.queue_wait_ms,
                 remaining_budget_ms=self.remaining_budget_ms(), **result_fields,
@@ -229,10 +291,19 @@ class WriteOperationDiagnostics:
 
     @contextmanager
     def summary(self, metric):
+        token = _QUEUE_TRACE.set(self) if metric == "write_queue_diagnostic" else None
         try:
             yield self
         except BaseException as exc:
             _ignore_observation(self.note_error, exc)
             raise
         finally:
+            if token is not None:
+                _QUEUE_TRACE.reset(token)
+            elif not self.nested:
+                # A nested scope cannot confirm its parent transaction.
+                queue = _QUEUE_TRACE.get()
+                if (queue is not None and queue.queue_outcome == "running"
+                        and queue.context.get("task_id") == self.context.get("task_id")):
+                    queue.database_outcome = self.database_outcome
             _ignore_observation(self.finish, metric)

@@ -9,6 +9,7 @@ import atexit
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from rem_card.app import incident_diagnostics as incidents
 from rem_card.app.metric_aggregation import MAX_DETAIL_SEC, MetricAggregator
 from rem_card.app.runtime_paths import get_writable_runtime_logs_dir
 from rem_card.app.runtime_log_storage import append_log_lines, storage_enabled
@@ -124,12 +125,18 @@ def _write_payloads(payloads: list[dict[str, Any]]) -> bool:
 def _write_batch(batch: list[dict[str, Any]]) -> None:
     if _write_payloads(batch) is not False:
         return
-    # These events have a short reference in the application log. Recover
-    # their full payload if the independent metrics writer fails after enqueue.
+    _fallback(batch)
+
+
+def _fallback(batch):
+    # Keep evidence even when the independent metrics writer fails after enqueue.
+    incidents.count("write_failed", len(batch))
     for payload in batch:
-        if payload["metric"] in {"central_connection_summary", "daily_backup_diagnostic"}:
+        if payload.get("incident") or payload["metric"] in {"central_connection_summary", "daily_backup_diagnostic"}:
             try:
-                logging.getLogger("RemCard").warning("METRIC_WRITE_FAILED %s", _metric_line(payload).rstrip())
+                evidence = incidents.fallback_fields(payload)
+                logging.getLogger("RemCard").warning("METRIC_WRITE_FAILED %s", _metric_line(evidence).rstrip())
+                incidents.count("fallback_attempts")
             except Exception:
                 pass
 
@@ -160,12 +167,18 @@ def _drain_queue(max_items: int | None = None, *, force_summaries: bool = False)
         except queue.Empty:
             break
     dropped_payload = _take_dropped_metric_payload()
-    if dropped_payload is not None:
-        batch.append(dropped_payload)
     for summary in _AGGREGATOR.drain(force=force_summaries):
         if summary["aggregated_count"] == 0:
             continue
         batch.append({"ts": _now_iso(), "host": _HOSTNAME, "pid": _PID, **summary})
+    try:
+        report = incidents.health(_now_iso(), force=force_summaries)
+        if report:
+            batch.append(report)
+    except Exception:
+        pass
+    if dropped_payload is not None:
+        batch.append(dropped_payload)
     return batch
 
 
@@ -265,17 +278,31 @@ def record_metric(name: str, value: Any = None, *, force_flush: bool = False, **
     }
     payload.update(fields)
     try:
-        if _AGGREGATOR.observe(payload, force_raw=force_flush or detailed):
+        incidents.enrich(payload)
+    except Exception:
+        incidents.count("diagnostic_errors")
+    try:
+        if _AGGREGATOR.observe(payload, force_raw=force_flush or detailed or bool(payload.get("incident"))):
             _ensure_worker_started()  # Flush summaries even when the app goes idle.
             return True
     except Exception:
         pass  # Diagnostics must fail open to the existing detailed writer.
     if _sync_mode() or force_flush:
-        return _write_payloads([payload])
+        saved = _write_payloads([payload])
+        if saved is False:
+            _fallback([payload])
+        return saved
     try:
         _ensure_worker_started().put_nowait(payload)
         return True
     except queue.Full:
+        if payload.get("incident"):
+            incidents.count("queue_overflow")
+            saved = _write_payloads([payload])
+            if saved is False:
+                _fallback([payload])
+            return saved
+        incidents.count("dropped")
         global _DROPPED_METRICS
         with _DROPPED_LOCK:
             _DROPPED_METRICS += 1
