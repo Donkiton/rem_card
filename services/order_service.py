@@ -6,6 +6,7 @@ from typing import List, Mapping, Optional, Sequence
 
 from rem_card.data.dao.sync_cursor import normalize_sync_cursor
 from rem_card.app.logger import logger
+from rem_card.app.write_operation_diagnostics import transaction_body_step
 from rem_card.services.concurrency import DataConflictError
 from rem_card.services.order_domain_service import OrderDomainService
 from rem_card.services.shift_service import ShiftService
@@ -452,13 +453,14 @@ class OrderService:
         if local_order_id <= 0:
             if pending_delete or status in {OrderStatus.DELETED.value, OrderStatus.CANCELLED.value}:
                 return None
-            real_order_id = self._insert_local_draft_order(
-                cursor,
-                admission_id,
-                start,
-                order,
-                desired_sort_order,
-            )
+            with transaction_body_step("order_insert"):
+                real_order_id = self._insert_local_draft_order(
+                    cursor,
+                    admission_id,
+                    start,
+                    order,
+                    desired_sort_order,
+                )
             return local_order_id, real_order_id
 
         current = current_orders.get(local_order_id)
@@ -472,13 +474,14 @@ class OrderService:
             sort_order=desired_sort_order,
             status=status,
         ):
-            self._update_local_draft_order(
-                cursor,
-                order,
-                local_order_id,
-                desired_sort_order,
-                status,
-            )
+            with transaction_body_step("order_update"):
+                self._update_local_draft_order(
+                    cursor,
+                    order,
+                    local_order_id,
+                    desired_sort_order,
+                    status,
+                )
         return local_order_id, local_order_id
 
     def _commit_local_draft_orders(
@@ -663,18 +666,19 @@ class OrderService:
             baseline = normalized_baseline.get((local_order_id, planned_key))
             if self._draft_admin_token(current) != self._draft_admin_token(baseline):
                 self._raise_order_conflict(local_order_id, reason="administration_version_mismatch")
-        self._insert_local_draft_admin(
-            cursor,
-            real_order_id,
-            planned_key,
-            desired,
-            current,
-            desired_status,
-            desired_role,
-            desired_chain,
-            desired_volume,
-            current_mark,
-        )
+        with transaction_body_step("order_admin_insert"):
+            self._insert_local_draft_admin(
+                cursor,
+                real_order_id,
+                planned_key,
+                desired,
+                current,
+                desired_status,
+                desired_role,
+                desired_chain,
+                desired_volume,
+                current_mark,
+            )
 
     def _commit_local_draft_admins(
         self,
@@ -731,16 +735,17 @@ class OrderService:
         dirty_order_ids = {order_id for order_id, _ in normalized_dirty}
 
         with self.dao.db.remcard_transaction(source="orders_commit_local_draft") as cursor:
-            start, end = self._resolve_shift_bounds(cursor, admission_id, shift_date)
-            self._assert_order_revisions(cursor, expected_revisions)
-            self._assert_active_order_ids_match(
-                cursor,
-                admission_id,
-                start,
-                end,
-                expected_active_order_ids,
-            )
-            effective_orders, existing_ids, current_orders = self._load_local_draft_orders(cursor, orders)
+            with transaction_body_step("draft_load_and_validate"):
+                start, end = self._resolve_shift_bounds(cursor, admission_id, shift_date)
+                self._assert_order_revisions(cursor, expected_revisions)
+                self._assert_active_order_ids_match(
+                    cursor,
+                    admission_id,
+                    start,
+                    end,
+                    expected_active_order_ids,
+                )
+                effective_orders, existing_ids, current_orders = self._load_local_draft_orders(cursor, orders)
             if deleted_order_ids is None:
                 # Direct callers may still pass the original in-memory draft objects.
                 deleted_ids = {int(order.id) for order in effective_orders if getattr(order, "_pending_delete", False)}
@@ -759,9 +764,10 @@ class OrderService:
                 deleted_ids,
             )
 
-            current_admins = self._fetch_latest_committed_admins(
-                cursor, dirty_order_ids.intersection(existing_ids), start, end,
-            )
+            with transaction_body_step("draft_admin_select"):
+                current_admins = self._fetch_latest_committed_admins(
+                    cursor, dirty_order_ids.intersection(existing_ids), start, end,
+                )
             temporary_chain_groups = self._collect_temporary_admin_chains(
                 normalized_dirty,
                 normalized_desired,
@@ -798,16 +804,18 @@ class OrderService:
                 if relevant and changed and local_id in order_id_map:
                     transfusion_ids.append(order_id_map[local_id])
             if transfusion_ids:
-                self._domain_service.sync_transfusions_for_admission(
-                    cursor, int(admission_id), order_ids=transfusion_ids,
-                )
-            if return_change_cursor or return_projection:
-                cursor.execute("SELECT COALESCE(MAX(id), 0) FROM change_log WHERE admission_id = ?", (admission_id,))
-                change_id = int(cursor.fetchone()[0])
-                if return_projection:
-                    return order_id_map, change_id, self._committed_draft_projection(
-                        cursor, admission_id, shift_date, start, end, order_id_map, current_admins, normalized_dirty,
+                with transaction_body_step("draft_transfusions"):
+                    self._domain_service.sync_transfusions_for_admission(
+                        cursor, int(admission_id), order_ids=transfusion_ids,
                     )
+            if return_change_cursor or return_projection:
+                with transaction_body_step("draft_projection"):
+                    cursor.execute("SELECT COALESCE(MAX(id), 0) FROM change_log WHERE admission_id = ?", (admission_id,))
+                    change_id = int(cursor.fetchone()[0])
+                    if return_projection:
+                        return order_id_map, change_id, self._committed_draft_projection(
+                            cursor, admission_id, shift_date, start, end, order_id_map, current_admins, normalized_dirty,
+                        )
                 return order_id_map, change_id
             return order_id_map
 

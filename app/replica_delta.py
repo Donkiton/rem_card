@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 from rem_card.app import sqlite_connection_diagnostics as connection_lifetimes
+from rem_card.app.db_wait_diagnostics import replica_read_step
 
 
 PROTOCOL_VERSION = 1
@@ -398,10 +399,24 @@ def _validate_collection_baseline(
     }, None
 
 
+def _prefix_count(conn, cursor, watermark):
+    # A distant cursor is cheaper to count directly. For a small tail SQLite
+    # can count the whole b-tree without stepping through each historical row.
+    # Keep exact counts even after pruning, gaps and nonstandard nullable IDs.
+    if watermark - cursor > 5000:
+        return int(_scalar(conn, "SELECT COUNT(*) FROM change_log WHERE id<=?", (cursor,)) or 0)
+    return int(_scalar(conn, """
+        SELECT (SELECT COUNT(*) FROM change_log)
+             - (SELECT COUNT(*) FROM change_log WHERE id > ?)
+             - (SELECT COUNT(*) FROM change_log WHERE id IS NULL)
+    """, (cursor,)))
+
+
 def _read_log_prefix(
     source_conn: sqlite3.Connection,
     local_conn: sqlite3.Connection,
     context: dict[str, Any],
+    check_cancel=None,
 ) -> tuple[dict[str, int] | None, dict[str, Any] | None]:
     state = context["source_state"]
     cursor = context["local_cursor"]
@@ -412,12 +427,13 @@ def _read_log_prefix(
         return None, _full_required("change_log_prefix_diverged", state)
     if watermark and source_min > cursor + 1:
         return None, _full_required("change_log_gap", state)
-    source_count = int(
-        _scalar(source_conn, "SELECT COUNT(*) FROM change_log WHERE id<=?", (cursor,)) or 0
-    )
-    local_count = int(
-        _scalar(local_conn, "SELECT COUNT(*) FROM change_log WHERE id<=?", (cursor,)) or 0
-    )
+    _cancel(check_cancel)
+    with replica_read_step("change_log", "central", "prefix"):
+        source_count = _prefix_count(source_conn, cursor, watermark)
+    _cancel(check_cancel)
+    with replica_read_step("change_log", "local", "prefix"):
+        local_count = _prefix_count(local_conn, cursor, cursor)
+    _cancel(check_cancel)
     retained_extra = 0
     if source_min > local_min:
         retained_extra = int(
@@ -514,7 +530,7 @@ def _prepare_collection(
     context, error = _validate_collection_baseline(source_conn, local_conn, check_cancel)
     if error:
         return None, error
-    prefix, error = _read_log_prefix(source_conn, local_conn, context)
+    prefix, error = _read_log_prefix(source_conn, local_conn, context, check_cancel)
     if error:
         return None, error
     events, error, event_bytes = _read_events(
@@ -644,14 +660,18 @@ def _reconciled_table_change(
 ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], int, int, int]:
     bounds = _fused_preflight_bounds(source_conn, local_conn, table, info, scan_remaining, check_cancel)
     if bounds is not None:
-        source_count, source_bytes = _count_and_estimate_bytes(source_conn, table, info, bounds[0], check_cancel)
+        with replica_read_step(table, "central", "size"):
+            source_count, source_bytes = _count_and_estimate_bytes(source_conn, table, info, bounds[0], check_cancel)
         if source_bytes > scan_byte_remaining:
             # No local sizing/count query is justified after a proven refusal.
             raise _ReconciliationBudgetExceeded("reconciliation_byte_limit", table, source_count, 0)
-        local_count, local_bytes = _count_and_estimate_bytes(local_conn, table, info, bounds[1], check_cancel)
+        with replica_read_step(table, "local", "size"):
+            local_count, local_bytes = _count_and_estimate_bytes(local_conn, table, info, bounds[1], check_cancel)
     else:
-        source_count = int(_scalar(source_conn, f"SELECT COUNT(*) FROM {_quote(table)}") or 0)
-        local_count = int(_scalar(local_conn, f"SELECT COUNT(*) FROM {_quote(table)}") or 0)
+        with replica_read_step(table, "central", "count"):
+            source_count = int(_scalar(source_conn, f"SELECT COUNT(*) FROM {_quote(table)}") or 0)
+        with replica_read_step(table, "local", "count"):
+            local_count = int(_scalar(local_conn, f"SELECT COUNT(*) FROM {_quote(table)}") or 0)
     scanned = source_count + local_count
     if scanned > scan_remaining:
         raise ReplicaDeltaError(f"reconciliation_scan_limit:{table}:{source_count}:{local_count}")
@@ -660,27 +680,34 @@ def _reconciled_table_change(
         # Empty tables need neither two byte scans nor two ordered row scans.
         return [], [], 0, 0, 0
     if bounds is None:
-        source_bytes = _estimate_source_bytes(source_conn, table, info, check_cancel=check_cancel)
+        with replica_read_step(table, "central", "size"):
+            source_bytes = _estimate_source_bytes(source_conn, table, info, check_cancel=check_cancel)
         if source_bytes > scan_byte_remaining:
             raise ReplicaDeltaError(f"reconciliation_byte_limit:{table}:{source_count}:{local_count}")
-        local_bytes = _estimate_source_bytes(local_conn, table, info, check_cancel=check_cancel)
+        with replica_read_step(table, "local", "size"):
+            local_bytes = _estimate_source_bytes(local_conn, table, info, check_cancel=check_cancel)
     if source_bytes + local_bytes > scan_byte_remaining:
         raise ReplicaDeltaError(f"reconciliation_byte_limit:{table}:{source_count}:{local_count}")
     upserts, deletes, estimated = _stream_table_difference(
-        source_conn, local_conn, table, info, max_rows, byte_remaining, check_cancel
+        source_conn, local_conn, table, info, max_rows, byte_remaining, check_cancel,
+        source_bytes, local_bytes,
     )
     return upserts, deletes, scanned, estimated, source_bytes + local_bytes
 
 
-def _ordered_table_rows(conn, table, info, check_cancel):
+def _ordered_table_rows(conn, table, info, check_cancel, side, size):
     """Keep memory bounded while comparing every historical row, not just tails."""
     order = ", ".join(f"{_quote(column)} COLLATE BINARY" for column in info["key_columns"])
-    cursor = conn.execute(f"SELECT {_select_list(info)} FROM {_quote(table)} ORDER BY {order}")
+    fetched = 0
+    with replica_read_step(table, side, "ordered_select", rows=0, size=size):
+        cursor = conn.execute(f"SELECT {_select_list(info)} FROM {_quote(table)} ORDER BY {order}")
     previous_key = None
     try:
         while True:
             _cancel(check_cancel)
-            batch = cursor.fetchmany(128)
+            with replica_read_step(table, side, "fetch", rows=fetched, size=size):
+                batch = cursor.fetchmany(128)
+            fetched += len(batch)
             if not batch:
                 break
             for row in batch:
@@ -717,9 +744,10 @@ def _sqlite_key_order(key):
     return tuple(result)
 
 
-def _stream_table_difference(source_conn, local_conn, table, info, max_rows, byte_remaining, check_cancel):
-    source_rows = _ordered_table_rows(source_conn, table, info, check_cancel)
-    local_rows = _ordered_table_rows(local_conn, table, info, check_cancel)
+def _stream_table_difference(source_conn, local_conn, table, info, max_rows, byte_remaining, check_cancel,
+                             source_bytes, local_bytes):
+    source_rows = _ordered_table_rows(source_conn, table, info, check_cancel, "central", source_bytes)
+    local_rows = _ordered_table_rows(local_conn, table, info, check_cancel, "local", local_bytes)
     upserts, deletes = [], []
     estimated = 0
     try:

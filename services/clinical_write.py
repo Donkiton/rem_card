@@ -19,6 +19,7 @@ from time import monotonic
 from rem_card.app.clinical_write_journal import database_generation, protect_bytes, unprotect_bytes, unprotect_payload
 from rem_card.app.db_access_classifier import classify_database_access
 from rem_card.app.logger import logger
+from rem_card.app.write_operation_diagnostics import transaction_body_step
 from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteBeginBusyError, db_writer_busy
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.data.dto import lab_orders_dto, procedures_dto, remcard_dto
@@ -421,7 +422,8 @@ class ClinicalWriteCoordinator:
             raise
 
         def mutate(cursor):
-            receipt = self._order_receipt(cursor, operation_id)
+            with transaction_body_step("receipt_lookup"):
+                receipt = self._order_receipt(cursor, operation_id)
             if receipt is not None:
                 return self._decode_order_projection(receipt, own_legacy)
             target, method, args, kwargs = self._validated_command(row, decoded=decoded)
@@ -452,13 +454,15 @@ class ClinicalWriteCoordinator:
                 raise ClinicalWriteRejected("Действие не применено. Проверьте данные в карте перед повторным вводом.")
             # A dependent save needs the exact projection that was committed.
             # Keep it atomic with the receipt without touching pending.db here.
-            result_json = self._encode_order_projection(result) if (
-                method == "commit_local_order_draft_for_refresh" and isinstance(result, dict) and "draft_projection" in result
-            ) else "null"
-            cursor.execute(
-                "INSERT INTO runtime_write_receipts (operation_id, source, node_id, role, result_json) VALUES (?, ?, ?, ?, ?)",
-                (operation_id, f"clinical:{method}", self.db._node_id, self.role, result_json),
-            )
+            with transaction_body_step("receipt_encode"):
+                result_json = self._encode_order_projection(result) if (
+                    method == "commit_local_order_draft_for_refresh" and isinstance(result, dict) and "draft_projection" in result
+                ) else "null"
+            with transaction_body_step("receipt_insert"):
+                cursor.execute(
+                    "INSERT INTO runtime_write_receipts (operation_id, source, node_id, role, result_json) VALUES (?, ?, ?, ?, ?)",
+                    (operation_id, f"clinical:{method}", self.db._node_id, self.role, result_json),
+                )
             if preceding is not None:
                 result = dict(result, preceding_projection=preceding)
             return result

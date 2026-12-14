@@ -630,3 +630,30 @@ def test_huge_value_with_excess_rows_still_rejects_before_sizing(text_value, mon
     result = collect_delta(source, local, max_scan_rows=4, max_scan_bytes=1024 * 1024, max_fraction=1)
     assert result["reason"] == "reconciliation_scan_limit"
     assert result["metrics"]["source_rows"] == result["metrics"]["local_rows"] == 11
+
+
+@pytest.mark.parametrize("declaration", ["INTEGER PRIMARY KEY", "INTEGER"])
+def test_prefix_count_matches_exact_range_with_gaps_retention_and_distant_cursor(declaration):
+    from contextlib import closing
+    from rem_card.app.replica_delta import _prefix_count
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute(f"CREATE TABLE change_log(id {declaration})")
+        for values in ([], [1, 2, 10, 105, 19003], [30000, 30005, 30009], [None]):
+            conn.execute("DELETE FROM change_log")
+            conn.executemany("INSERT INTO change_log VALUES (?)", [(i,) for i in values])
+            watermark = conn.execute("SELECT COALESCE(MAX(id), 0) FROM change_log").fetchone()[0]
+            for cursor in (0, 1, 2, 9, 104, watermark - 1, watermark):
+                exact = conn.execute("SELECT COUNT(*) FROM change_log WHERE id<=?", (cursor,)).fetchone()[0]
+                assert _prefix_count(conn, cursor, watermark) == exact
+
+
+def test_prefix_fast_path_does_not_step_through_history():
+    from contextlib import closing
+    from rem_card.app.replica_delta import _prefix_count
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE change_log(id INTEGER PRIMARY KEY)")
+        conn.executemany("INSERT INTO change_log VALUES (?)", ((i,) for i in range(33500)))
+        conn.set_progress_handler(lambda: 1, 1000)
+        assert _prefix_count(conn, 33490, 33499) == 33491

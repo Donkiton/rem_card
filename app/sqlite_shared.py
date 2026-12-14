@@ -3464,9 +3464,11 @@ class LocalWriteQueue:
                             diagnostic.stage("task_execute")
                             if task.deadline is not None and time.perf_counter() >= task.deadline:
                                 raise QueuedWriteDeadlineExceeded("Queued write budget exhausted before execution")
-                            trace.database_outcome = "unknown"
+                            trace.database_outcome = "unobserved"
+                            trace.queue_outcome = "running"
                             with trace.phase("execute"):
                                 result = task.func()
+                            trace.queue_outcome = "succeeded"
                             diagnostic.stage("success_callback")
                             if task.on_success:
                                 try:
@@ -3490,6 +3492,7 @@ class LocalWriteQueue:
                                     delay = min(delay, max(0.0, task.deadline - time.perf_counter()))
                                 time.sleep(delay)
                                 continue
+                            trace.queue_outcome = "failed"
                             diagnostic.stage("task_failed")
                             trace.note_error(exc, stage="execute")
                             if task.on_error:
@@ -3501,6 +3504,7 @@ class LocalWriteQueue:
                                 self.logger.error("Queued SQLite write failed for %s: %s", task.description, exc)
                             break
                         except Exception as exc:
+                            trace.queue_outcome = "failed"
                             diagnostic.stage("task_failed")
                             trace.note_error(exc, stage="execute")
                             if task.on_error:

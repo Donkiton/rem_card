@@ -15,6 +15,7 @@ import os
 import re
 import socket
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -161,6 +162,7 @@ class _ByteLock:
         if fd is None:
             return
         self._fd = None
+        started = time.perf_counter()
         try:
             if os.name == "nt":
                 import msvcrt
@@ -173,9 +175,18 @@ class _ByteLock:
                 import fcntl
 
                 fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError as exc:
+            exc.release_step = "unlock"
+            exc.release_ms = round((time.perf_counter() - started) * 1000, 3)
+            raise
         finally:
             self._overlapped = None
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as exc:
+                exc.release_step = "close"
+                exc.release_ms = round((time.perf_counter() - started) * 1000, 3)
+                raise
 
 
 @contextmanager

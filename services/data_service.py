@@ -22,7 +22,7 @@ from rem_card.app.network_write_worker import NetworkWriteWorkerTimeout
 from rem_card.app.sqlite_shared import LocalWriteQueue, OPBLOCK_INTERACTIVE_WRITE_LOCK_TIMEOUT_MS
 from rem_card.app.write_operation_diagnostics import (
     current_write_diagnostic_context, write_diagnostic_fields, write_diagnostic_scope,
-    write_error_fields, write_operation_family,
+    note_accepted_outcome, write_error_fields, write_operation_family,
 )
 from rem_card.app.runtime_outage import (
     RuntimeNetworkOutageWriteBlockedError,
@@ -288,6 +288,8 @@ class DataService(QObject):
             current = current_write_diagnostic_context()
             if current.get("accepted_write_id") == operation_id:
                 fields.update(current)
+            if fields.get("operation_id"):
+                fields["clinical_operation_id"] = fields["operation_id"]
             fields["operation_id"] = operation_id  # Preserve the accepted-outcome event's identity.
             fields["accepted_write_id"] = operation_id
             fields.update(outcome.get("diagnostic_error") or {})
@@ -327,6 +329,7 @@ class DataService(QObject):
                 self._unknown_active_write = True
             self._write_outcome_condition.notify_all()
         if changed:
+            note_accepted_outcome(operation_id, state)
             DataService._record_write_outcome_metric(self, operation_id, state)
 
     @staticmethod
@@ -1904,7 +1907,9 @@ class DataService(QObject):
             "active_write_in_progress": active_count > 0,
             "unconfirmed_write_count": int(self._unconfirmed_write_count),
         }
-        if active_count > 0 and outcome_unknown:
+        # A concurrent read failure cannot determine a queued write's outcome.
+        # The registry still tracks pending and genuinely unknown operations.
+        if active_count > 0 and outcome_unknown and (write_description or worker_timeout is not None):
             self._unknown_active_write = True
         self.block_new_writes_for_runtime_outage(info)
         if not self._outage_signal_emitted:

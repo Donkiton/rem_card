@@ -36,7 +36,8 @@ DAILY_BACKUP_KIND = "daily_central"
 _DAILY_NAME_RE = re.compile(r"^daily_.+_(\d{4}-\d{2}-\d{2})\.db$")
 _FAILURE_DIAGNOSTIC_FIELDS = (
     "failure_stage", "failure_stage_state", "failure_stage_wait_ms", "failure_reported_elapsed_ms",
-    "failure_copy_pages_remaining", "failure_copy_pages_total", "failure_copy_progress_age_ms",
+    "failure_copy_pages_remaining", "failure_copy_pages_total", "failure_copy_pages_per_sec",
+    "failure_copy_progress_age_ms",
     "failure_error_class", "cleanup_failure_stage", "cleanup_error_class",
 )
 
@@ -397,26 +398,32 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
         target = sqlite3.connect(staging_path, check_same_thread=False, isolation_level=None, timeout=1.0)
         copy_deadline = time.monotonic() + max(0.25, float(config.get("copy_budget_sec", 8.0)))
         copy_started = time.monotonic()
+        speed_started = time.perf_counter()
         last_progress = copy_started
         _emit_progress(progress_callback, "copy", "started", **progress_identity)
 
         def _progress(_status: int, remaining: int, total: int) -> None:
             nonlocal last_progress
             now = time.monotonic()
-            if now >= copy_deadline:
-                raise DailyBackupCopyBudgetExceeded("copy_budget_exhausted")
-            if now - last_progress >= 0.5 or remaining == 0:
-                database_lock.assert_owned()
+            expired = now >= copy_deadline
+            if expired or now - last_progress >= 0.5 or remaining == 0:
+                if not expired:
+                    database_lock.assert_owned()
                 last_progress = now
+                elapsed = time.perf_counter() - speed_started
                 _emit_progress(
                     progress_callback,
                     "copy",
-                    "progress",
+                    "budget_exhausted" if expired else "progress",
                     **progress_identity,
-                    elapsed_ms=round((now - copy_started) * 1000, 3),
+                    elapsed_ms=round(elapsed * 1000, 3),
                     pages_remaining=max(0, int(remaining)),
                     pages_total=max(0, int(total)),
+                    pages_per_sec=round(max(0, total - remaining) / elapsed, 2)
+                    if elapsed > 0 and total > 0 else None,
                 )
+            if expired:
+                raise DailyBackupCopyBudgetExceeded("copy_budget_exhausted")
 
         with observe("daily_backup", database=database_path, connection=source, stage="backup_copy"), \
                 connection_lifetimes.statement_scope(source, source="daily_backup"):
@@ -431,7 +438,7 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
             "copy",
             "completed",
             **progress_identity,
-            elapsed_ms=round((time.monotonic() - copy_started) * 1000, 3),
+            elapsed_ms=round((time.perf_counter() - speed_started) * 1000, 3),
             size_bytes=os.path.getsize(staging_path),
         )
     finally:
@@ -846,6 +853,7 @@ def _daily_backup_worker(config: dict[str, Any], result_connection: Any) -> None
             "failure_reported_elapsed_ms": _diagnostic_number(latest_progress.get("elapsed_ms")),
             "failure_copy_pages_remaining": _diagnostic_number(copy_progress.get("pages_remaining")),
             "failure_copy_pages_total": _diagnostic_number(copy_progress.get("pages_total")),
+            "failure_copy_pages_per_sec": _diagnostic_number(copy_progress.get("pages_per_sec")),
             "failure_copy_progress_age_ms": round(max(0.0, now - copy_progress_at) * 1000, 3)
             if copy_progress_at is not None else None,
         }
@@ -1251,7 +1259,7 @@ class DailyBackupScheduler:
         now = time.monotonic()
         snapshot = {key: context.get(key) for key in (
             "attempt_id", "backup_date", "child_pid", "stage", "stage_state",
-            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total",
+            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total", "copy_pages_per_sec",
             "attempt_status", "attempt_reason", "outcome_origin", "publication_status", "prune_status",
         )}
         snapshot.update({key: context[key] for key in _FAILURE_DIAGNOSTIC_FIELDS if key in context})
@@ -1292,6 +1300,7 @@ class DailyBackupScheduler:
         if stage == "copy" and "pages_remaining" in message:
             context.update(copy_pages_remaining=_diagnostic_number(message.get("pages_remaining")),
                            copy_pages_total=_diagnostic_number(message.get("pages_total")),
+                           copy_pages_per_sec=_diagnostic_number(message.get("pages_per_sec")),
                            _copy_progress_received_at=now)
 
     def _due(self, now: datetime) -> tuple[str, str]:
@@ -1710,7 +1719,8 @@ class DailyBackupScheduler:
         for key in (
             "attempt_id", "attempt_status", "attempt_reason", "outcome_origin", "child_pid",
             "progress_received", "attempt_elapsed_ms", "stage_wait_ms", "last_progress_age_ms",
-            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total", "copy_progress_age_ms",
+            "stage_reported_elapsed_ms", "copy_pages_remaining", "copy_pages_total", "copy_pages_per_sec",
+            "copy_progress_age_ms",
             "publication_status", "prune_status",
         ) + _FAILURE_DIAGNOSTIC_FIELDS:
             if key in diagnostic:

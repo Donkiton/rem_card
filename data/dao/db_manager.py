@@ -77,6 +77,7 @@ from rem_card.app.startup_db_guard import (
     is_confirmed_db_corruption_reason,
     is_retryable_db_availability_reason,
     recover_shared_db_with_locks,
+    recover_runtime_read_journal,
 )
 from rem_card.app.unified_db_schema import (
     SCHEMA_FASTPATH_META_KEY,
@@ -3134,6 +3135,63 @@ class DatabaseManager:
             notify_direct_central_success()
         return result
 
+    def _run_central_read(self, diagnostic, fetch, *, cancel_check=None):
+        def read_once():
+            with DatabaseManager._central_read_priority_scope(self, cancel_check=cancel_check):
+                scoped = self._scoped_central_read_connection()
+                if scoped is not None:
+                    bind_connection(scoped)
+                    diagnostic.bind(scoped, scope="scoped")
+                    return fetch(scoped)
+                conn = self._open_readonly_central_connection()
+                try:
+                    bind_connection(conn)
+                    diagnostic.bind(conn, scope="short_lived", known_readonly=True)
+                    return fetch(conn)
+                finally:
+                    DatabaseManager._close_central_read_handle(conn)
+
+        try:
+            result = read_once()
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK
+                    or not DatabaseManager._recover_read_journal(self, diagnostic, cancel_check)):
+                raise
+            # One retry, using the original scope. Never replace a snapshot or replay a write.
+            result = read_once()
+        return self._confirmed_central_read_result(result)
+
+    def _recover_read_journal(self, diagnostic, cancel_check):
+        runtime = getattr(self, "runtime_context", None)
+        role = getattr(self, "_runtime_role", "")
+        if (getattr(runtime, "mode", "") != "network" or role not in {"doctor", "nurse"}
+                or self._closed or self.db_path != runtime.medical_db_path
+                or self.baza_dir != runtime.baza_dir):
+            return False
+        scoped = self._scoped_central_read_connection()
+        if scoped is not None and getattr(scoped, "in_transaction", True):
+            return False
+        cancel = cancel_check or getattr(self._thread_state, "central_read_cancel_check", None)
+        state = {}
+        if DatabaseManager._read_cancel_requested(cancel, state):
+            raise DatabaseManager._cancelled_read_exception(state)
+        started = time.perf_counter()
+        recovered = False
+        failure = ""
+        try:
+            recovered = recover_runtime_read_journal(
+                baza_dir=self.baza_dir, db_path=self.db_path, role=role, owner_id=uuid4().hex,
+            )
+        except Exception as error:
+            failure = type(error).__name__
+        with suppress(Exception):
+            record_metric("central_read_journal_recovery_ms", round((time.perf_counter() - started) * 1000, 3),
+                          role=role, source=diagnostic.source, phase=diagnostic.phase, sqlite_errorcode=776,
+                          status="verified" if recovered else "failed", error_class=failure)
+        if DatabaseManager._read_cancel_requested(cancel, state):
+            raise DatabaseManager._cancelled_read_exception(state)
+        return recovered and not self._closed
+
     @observed_call("central_read_execute")
     def _fetch_all_central(self, query, params=(), *, use_write_connection: bool = False, cancel_check=None):
         # Чтения внутри текущей транзакции должны видеть незакоммиченные строки.
@@ -3150,19 +3208,12 @@ class DatabaseManager:
                     read_diagnostic.bind(conn, scope="write_connection")
                     with self.write_controller.connection_guard(conn):
                         return self._confirmed_central_read_result(self._fetch_all_with_cancel(conn, query, params, cancel_check=cancel_check, read_diagnostic=read_diagnostic))
-            with DatabaseManager._central_read_priority_scope(self, cancel_check=cancel_check):
-                scoped_conn = self._scoped_central_read_connection()
-                if scoped_conn is not None:
-                    bind_connection(scoped_conn)
-                    read_diagnostic.bind(scoped_conn, scope="scoped")
-                    return self._confirmed_central_read_result(self._fetch_all_with_cancel(scoped_conn, query, params, cancel_check=cancel_check, read_diagnostic=read_diagnostic))
-                conn = self._open_readonly_central_connection()
-                bind_connection(conn)
-                read_diagnostic.bind(conn, scope="short_lived", known_readonly=True)
-                try:
-                    return self._confirmed_central_read_result(self._fetch_all_with_cancel(conn, query, params, cancel_check=cancel_check, read_diagnostic=read_diagnostic))
-                finally:
-                    DatabaseManager._close_central_read_handle(conn)
+            return DatabaseManager._run_central_read(
+                self, read_diagnostic,
+                lambda conn: self._fetch_all_with_cancel(
+                    conn, query, params, cancel_check=cancel_check, read_diagnostic=read_diagnostic,
+                ), cancel_check=cancel_check,
+            )
         except Exception as exc:
             read_diagnostic.report(exc)
             if is_database_unavailable_error(exc):
@@ -3184,21 +3235,10 @@ class DatabaseManager:
                     with self.write_controller.connection_guard(conn):
                         row = DatabaseManager._fetch_one_from_connection(conn, query, params, read_diagnostic)
                         return self._confirmed_central_read_result(row)
-            with DatabaseManager._central_read_priority_scope(self):
-                scoped_conn = self._scoped_central_read_connection()
-                if scoped_conn is not None:
-                    bind_connection(scoped_conn)
-                    read_diagnostic.bind(scoped_conn, scope="scoped")
-                    row = DatabaseManager._fetch_one_from_connection(scoped_conn, query, params, read_diagnostic)
-                    return self._confirmed_central_read_result(row)
-                conn = self._open_readonly_central_connection()
-                bind_connection(conn)
-                read_diagnostic.bind(conn, scope="short_lived", known_readonly=True)
-                try:
-                    row = DatabaseManager._fetch_one_from_connection(conn, query, params, read_diagnostic)
-                    return self._confirmed_central_read_result(row)
-                finally:
-                    DatabaseManager._close_central_read_handle(conn)
+            return DatabaseManager._run_central_read(
+                self, read_diagnostic,
+                lambda conn: DatabaseManager._fetch_one_from_connection(conn, query, params, read_diagnostic),
+            )
         except Exception as exc:
             read_diagnostic.report(exc)
             if is_database_unavailable_error(exc):

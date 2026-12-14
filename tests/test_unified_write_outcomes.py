@@ -613,3 +613,29 @@ class UnifiedWriteOutcomeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_direct_read_failure_does_not_make_confirmed_concurrent_write_unknown():
+    service = _service_harness()
+    service.network_outage_detected = _Signal()
+    service._outage_signal_emitted = False
+    service.block_new_writes_for_runtime_outage = lambda _info: None
+    started, resume = threading.Event(), threading.Event()
+
+    def operation():
+        started.set()
+        assert resume.wait(3)
+
+    try:
+        assert service.enqueue_write("ensure_initial_patient_status", operation)
+        assert started.wait(2)
+        DataService._handle_database_access_failure(
+            service, OSError("network path is unavailable"), source="direct_central:remcard_read_all",
+        )
+        assert service.network_outage_detected.values
+        assert service.unsettled_writes()[0]["state"] == "pending"
+    finally:
+        resume.set()
+        assert service.shutdown(timeout=3, application_exit=True)
+    assert service.write_outcomes()[0]["state"] == "committed"
+    assert not service._unknown_active_write

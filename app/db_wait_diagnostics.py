@@ -21,6 +21,14 @@ SNAPSHOT_INTERVAL_SEC = 60.0
 MAX_ACTIVE = 128
 MAX_READ_CANDIDATES = 4
 MAX_DATABASE_SNAPSHOTS = 8
+_REPLICA_TABLES = frozenset("""
+    change_log meta sync_applied_ops runtime_write_receipts schema_migrations
+    patients admissions beds operations ivl_episodes transfusions clinical_events
+    devices respiratory_support lab_data drugs vitals vital_settings fluids orders
+    administrations patient_status_events order_audit_log procedures lab_orders
+    procedure_consents procedure_cvc procedure_lumbar_puncture procedure_transfusion
+    medical_audit_log diet_templates diet_plan diet_plan_versions oral_intake_events operating_tables
+""".split())
 _lock = threading.RLock()
 _active = {}
 _thread = None
@@ -154,6 +162,30 @@ def current_operation():
     with _lock:
         current = [op for op in _active.values() if op.payload['thread_id'] == threading.get_ident()]
         return current[-1] if current else None
+
+
+@contextmanager
+def replica_read_step(table, side, step, *, rows=None, size=None):
+    """Keep the live SQL step and cumulative times inside existing wait reports."""
+    op = current_operation()
+    if op is None or op.payload["source"] != "replica_snapshot":
+        yield
+        return
+    started = time.perf_counter()
+    label = table if table in _REPLICA_TABLES else "other"
+    with _lock:
+        op.payload["replica_read"] = dict(table=label, side=side, step=step, rows=rows, bytes=size)
+    try:
+        yield
+    finally:
+        elapsed = (time.perf_counter() - started) * 1000
+        with _lock:
+            op.payload.pop("replica_read", None)
+            key = f"replica_{side}_read_ms"
+            op.payload[key] = round(op.payload.get(key, 0) + elapsed, 3)
+            if elapsed > op.payload.get("replica_slowest_ms", 0):
+                op.payload.update(replica_slowest_ms=round(elapsed, 3), replica_slowest_table=label,
+                                  replica_slowest_step=step, replica_slowest_side=side)
 
 
 def _attach_read_candidates(payload, operation, now, reason):

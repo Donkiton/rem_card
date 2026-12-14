@@ -12,6 +12,7 @@ from rem_card.app.local_metrics import record_metric
 
 SLOW_WRITE_MS = 500.0
 _CONTEXT = ContextVar("write_operation_diagnostic_context", default={})
+_QUEUE_TRACE = ContextVar("write_queue_trace", default=None)
 _TRANSACTION_BODY = ContextVar("write_operation_diagnostic_body", default=None)
 _ID_FIELDS = ("accepted_write_id", "request_id", "operation_id", "session_id", "task_id")
 
@@ -28,6 +29,12 @@ def _opaque_id(value) -> str:
     if re.fullmatch(r"[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", text):
         return text
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+def note_accepted_outcome(accepted_write_id, state):
+    trace = _QUEUE_TRACE.get()
+    if trace is not None and trace.context.get("accepted_write_id") == accepted_write_id:
+        trace.accepted_outcome = state
 
 
 def current_write_diagnostic_context() -> dict:
@@ -140,6 +147,8 @@ class WriteOperationDiagnostics:
         self.queue_wait_ms = None
         self.retry_count = 0
         self.confirmation_result = ""
+        self.accepted_outcome = ""
+        self.queue_outcome = ""
 
     def _now(self):
         try:
@@ -217,6 +226,10 @@ class WriteOperationDiagnostics:
             if not self.error and not self.recovered_error and elapsed < SLOW_WRITE_MS:
                 return
             result_fields = {"outcome_unknown": self.database_outcome == "unknown", **self.error}
+            if metric == "write_queue_diagnostic":
+                result_fields.update(queue_outcome=self.queue_outcome, accepted_outcome=self.accepted_outcome)
+                if self.accepted_outcome:
+                    result_fields["outcome_unknown"] = self.accepted_outcome == "unknown"
             safe_write_metric(metric, elapsed, schema_version=1, operation=self.family,
                 **self.context, phases=self.phases, failure_stage=self.failure_stage,
                 database_outcome=self.database_outcome, nested=self.nested,
@@ -229,10 +242,19 @@ class WriteOperationDiagnostics:
 
     @contextmanager
     def summary(self, metric):
+        token = _QUEUE_TRACE.set(self) if metric == "write_queue_diagnostic" else None
         try:
             yield self
         except BaseException as exc:
             _ignore_observation(self.note_error, exc)
             raise
         finally:
+            if token is not None:
+                _QUEUE_TRACE.reset(token)
+            elif not self.nested:
+                # A nested scope cannot confirm its parent transaction.
+                queue = _QUEUE_TRACE.get()
+                if (queue is not None and queue.queue_outcome == "running"
+                        and queue.context.get("task_id") == self.context.get("task_id")):
+                    queue.database_outcome = self.database_outcome
             _ignore_observation(self.finish, metric)
