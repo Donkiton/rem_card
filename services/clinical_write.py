@@ -19,7 +19,7 @@ from time import monotonic
 from rem_card.app.clinical_write_journal import database_generation, protect_bytes, unprotect_bytes, unprotect_payload
 from rem_card.app.db_access_classifier import classify_database_access
 from rem_card.app.logger import logger
-from rem_card.app.write_operation_diagnostics import transaction_body_step
+from rem_card.app.write_operation_diagnostics import transaction_body_step, safe_write_metric, write_diagnostic_fields
 from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteBeginBusyError, db_writer_busy
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.data.dto import lab_orders_dto, procedures_dto, remcard_dto
@@ -662,7 +662,11 @@ class ClinicalWriteCoordinator:
         state = row["state"]
         retryable = bool(row["retryable"])
         if state in {"pending", "unknown", "failed"}:
+            started = monotonic()
             confirmed = probe.receipt(row["operation_id"])
+            safe_write_metric("clinical_receipt_probe", round((monotonic()-started)*1000, 3),
+                              result="confirmed" if confirmed else "unavailable" if confirmed is None else "absent",
+                              **write_diagnostic_fields({"operation_id": row["operation_id"]}))
             if confirmed:
                 return "confirmed", False
             if state in {"pending", "unknown"} and confirmed is None:

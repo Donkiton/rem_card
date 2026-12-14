@@ -250,6 +250,12 @@ def apply_log_cleanup(plan: dict, roots: list[str], *, text_retention_days: int 
     remaining = inventory_logs(roots)
     result["ordinary_bytes"] = sum(f.size for f in remaining if f.kind != "audit")
     result["budget_bytes"] = fresh["budget_bytes"]
+    for kind in ("text", "metrics"):
+        oldest = min((f.mtime_ns for f in remaining if f.kind == kind), default=None)
+        result[kind + "_oldest_file_days"] = (
+            round(max(0, time.time() - oldest / 1e9) / 86400, 2) if oldest is not None else None
+        )
+    result["budget_evictions_planned"] = sum(item["reason"] == "budget" for item in fresh["candidates"])
     result["over_budget"] = result["ordinary_bytes"] > fresh["budget_bytes"]
     return result
 

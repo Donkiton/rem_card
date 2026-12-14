@@ -9,6 +9,7 @@ from .order_mark_state import OrderMarkState
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.app.logger import logger
+from rem_card.app.clinical_timing import requested
 from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED
 from rem_card.services import persistent_snapshot_cache
@@ -708,6 +709,7 @@ class CurrentNurseOrdersWidget(QWidget):
         )
 
     def handle_status_change(self, admin_id, mark):
+        mark_started = time.perf_counter()
         if getattr(self, "_is_shutting_down", False):
             return
         row = next((item for item in self._all_data if int(item.get("id") or 0) == int(admin_id)), None)
@@ -729,6 +731,8 @@ class CurrentNurseOrdersWidget(QWidget):
         else:
             operation = clinical_write(service, "set_nurse_order_mark", admin_id, mark, expected_version=version, marked_at=datetime.now())
             description = f"nurse_order_panel_mark:{admin_id}"
+
+        requested(operation, mark_started)
 
         def submit():
             if self._is_shutting_down or service is not self.service or context != self._cache_key():

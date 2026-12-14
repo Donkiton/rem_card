@@ -13,7 +13,8 @@ import sqlite3
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 from rem_card.app import sqlite_connection_diagnostics as connection_lifetimes
-from rem_card.app.db_wait_diagnostics import replica_read_step
+from rem_card.app.db_wait_diagnostics import replica_counts, replica_read_step
+from rem_card.app.incident_diagnostics import tick_ns
 
 
 PROTOCOL_VERSION = 1
@@ -285,7 +286,10 @@ def _rows_for_entity_ids(
             f"SELECT {_select_list(info)} FROM {_quote(table)} "
             f"WHERE {selector_sql} IN ({placeholders})"
         )
-        rows.extend(tuple(row) for row in conn.execute(sql, tuple(batch)))
+        with replica_read_step(table, "central", "select", rows=len(rows)):
+            cursor = conn.execute(sql, tuple(batch))
+        with replica_read_step(table, "central", "fetch", rows=len(rows)):
+            rows.extend(tuple(row) for row in cursor)
     return rows
 
 
@@ -434,6 +438,7 @@ def _read_log_prefix(
     with replica_read_step("change_log", "local", "prefix"):
         local_count = _prefix_count(local_conn, cursor, cursor)
     _cancel(check_cancel)
+    replica_counts("change_log", central_prefix_rows=source_count, local_prefix_rows=local_count)
     retained_extra = 0
     if source_min > local_min:
         retained_extra = int(
@@ -505,6 +510,7 @@ def _classify_events(
     if partial:
         return None, _full_required("unsupported_change_protocol", context["source_state"])
     event_ids: dict[str, set[Any]] = {}
+    counts = {}
     previous_id = context["local_cursor"]
     for event in event_rows:
         event_id, entity_name, entity_id, _admission, action, *_tail = event
@@ -517,6 +523,11 @@ def _classify_events(
         previous_id = int(event_id)
         if table in tracked:
             event_ids.setdefault(table, set()).add(entity_id)
+            actions = counts.setdefault(table, {})
+            actions[action] = actions.get(action, 0) + 1
+    for table, actions in counts.items():
+        replica_counts(table, event_inserts=actions.get("insert", 0), event_updates=actions.get("update", 0),
+                       event_deletes=actions.get("delete", 0))
     return {"tracked": tracked, "event_ids": event_ids}, None
 
 
@@ -533,9 +544,9 @@ def _prepare_collection(
     prefix, error = _read_log_prefix(source_conn, local_conn, context, check_cancel)
     if error:
         return None, error
-    events, error, event_bytes = _read_events(
-        source_conn, context, max_events, max_bytes
-    )
+    with replica_read_step("change_log", "central", "events"):
+        events, error, event_bytes = _read_events(source_conn, context, max_events, max_bytes)
+    replica_counts("change_log", event_rows=len(events or ()), event_estimated_bytes=event_bytes)
     if error:
         return None, error
     table_names = set(_table_names(source_conn))
@@ -561,17 +572,14 @@ def _tracked_table_change(
     selector = _event_selector(table, info)
     if selector is None or len(info["key_columns"]) != 1:
         raise ReplicaDeltaError("unsupported_change_key")
-    estimated = _estimate_source_bytes(
-        source_conn,
-        table,
-        info,
-        selector=selector,
-        entity_ids=ids,
-        check_cancel=check_cancel,
-    )
+    with replica_read_step(table, "central", "size"):
+        estimated = _estimate_source_bytes(source_conn, table, info, selector=selector,
+                                           entity_ids=ids, check_cancel=check_cancel)
+    replica_counts(table, central_estimated_bytes=estimated, requested_keys=len(ids))
     if estimated > byte_remaining:
         raise ReplicaDeltaError("payload_byte_limit")
     rows = _rows_for_entity_ids(source_conn, table, info, selector, ids, check_cancel)
+    replica_counts(table, central_rows=len(rows))
     columns = _storage_columns(info)
     found = {
         row[0] if selector == _ROWID_SENTINEL else row[columns.index(selector)]
@@ -617,11 +625,13 @@ def _fused_preflight_bounds(source_conn, local_conn, table, info, scan_remaining
     if key is None:
         return None
     _cancel(check_cancel)
-    source_bound = _rowid_count_bound(source_conn, table, key)
+    with replica_read_step(table, "central", "bounds"):
+        source_bound = _rowid_count_bound(source_conn, table, key)
     if source_bound is None or source_bound > min(scan_remaining, (1 << 63) - 2):
         return None
     _cancel(check_cancel)
-    local_bound = _rowid_count_bound(local_conn, table, key)
+    with replica_read_step(table, "local", "bounds"):
+        local_bound = _rowid_count_bound(local_conn, table, key)
     if local_bound is None or local_bound > (1 << 63) - 2 or source_bound + local_bound > scan_remaining:
         return None
     return source_bound, local_bound
@@ -662,6 +672,7 @@ def _reconciled_table_change(
     if bounds is not None:
         with replica_read_step(table, "central", "size"):
             source_count, source_bytes = _count_and_estimate_bytes(source_conn, table, info, bounds[0], check_cancel)
+        replica_counts(table, central_count=source_count, central_estimated_bytes=source_bytes)
         if source_bytes > scan_byte_remaining:
             # No local sizing/count query is justified after a proven refusal.
             raise _ReconciliationBudgetExceeded("reconciliation_byte_limit", table, source_count, 0)
@@ -672,6 +683,7 @@ def _reconciled_table_change(
             source_count = int(_scalar(source_conn, f"SELECT COUNT(*) FROM {_quote(table)}") or 0)
         with replica_read_step(table, "local", "count"):
             local_count = int(_scalar(local_conn, f"SELECT COUNT(*) FROM {_quote(table)}") or 0)
+    replica_counts(table, central_count=source_count, local_count=local_count)
     scanned = source_count + local_count
     if scanned > scan_remaining:
         raise ReplicaDeltaError(f"reconciliation_scan_limit:{table}:{source_count}:{local_count}")
@@ -682,10 +694,12 @@ def _reconciled_table_change(
     if bounds is None:
         with replica_read_step(table, "central", "size"):
             source_bytes = _estimate_source_bytes(source_conn, table, info, check_cancel=check_cancel)
+        replica_counts(table, central_estimated_bytes=source_bytes)
         if source_bytes > scan_byte_remaining:
             raise ReplicaDeltaError(f"reconciliation_byte_limit:{table}:{source_count}:{local_count}")
         with replica_read_step(table, "local", "size"):
             local_bytes = _estimate_source_bytes(local_conn, table, info, check_cancel=check_cancel)
+    replica_counts(table, central_estimated_bytes=source_bytes, local_estimated_bytes=local_bytes)
     if source_bytes + local_bytes > scan_byte_remaining:
         raise ReplicaDeltaError(f"reconciliation_byte_limit:{table}:{source_count}:{local_count}")
     upserts, deletes, estimated = _stream_table_difference(
@@ -749,7 +763,7 @@ def _stream_table_difference(source_conn, local_conn, table, info, max_rows, byt
     source_rows = _ordered_table_rows(source_conn, table, info, check_cancel, "central", source_bytes)
     local_rows = _ordered_table_rows(local_conn, table, info, check_cancel, "local", local_bytes)
     upserts, deletes = [], []
-    estimated = 0
+    estimated = inserted = 0
     try:
         source = next(source_rows, None)
         local = next(local_rows, None)
@@ -758,6 +772,7 @@ def _stream_table_difference(source_conn, local_conn, table, info, max_rows, byt
             source_key = _sqlite_key_order(_row_key(source, info)) if source is not None else None
             local_key = _sqlite_key_order(_row_key(local, info)) if local is not None else None
             if source is not None and (local is None or source_key < local_key):
+                inserted += 1
                 upserts.append(source)
                 estimated += _estimated_size(source)
                 source = next(source_rows, None)
@@ -778,6 +793,7 @@ def _stream_table_difference(source_conn, local_conn, table, info, max_rows, byt
                 raise ReplicaDeltaError("payload_byte_limit")
         return upserts, deletes, estimated
     finally:
+        replica_counts(table, inserts=inserted, updates=len(upserts)-inserted, deletes=len(deletes))
         source_rows.close()
         local_rows.close()
 
@@ -826,7 +842,9 @@ def _collect_table_changes(
     for table in sorted(context["table_names"] - {"change_log"}):
         _cancel(check_cancel)
         try:
-            info = _table_info(source_conn, table)
+            table_started = tick_ns()
+            with replica_read_step(table, "central", "schema"):
+                info = _table_info(source_conn, table)
             if table in context["tracked"]:
                 ids = sorted(
                     context["event_ids"].get(table, ()),
@@ -848,6 +866,8 @@ def _collect_table_changes(
                 )
         except ReplicaDeltaError as exc:
             return None, _table_error_result(exc, context["source_state"]), operations, scanned
+        replica_counts(table, upserts=len(upserts), deletes=len(deletes), payload_estimated_bytes=estimated_now,
+                       elapsed_ms=round((tick_ns()-table_started)/1e6, 3))
         scanned += scanned_now
         scanned_bytes += scanned_bytes_now
         context["reconciliation_bytes_scanned"] = scanned_bytes
@@ -1135,11 +1155,10 @@ def _apply_transaction(
         conn.execute(f"DROP TRIGGER {_quote(name)}")
     for table, change in context["table_changes"].items():
         table = str(table)
-        _write_table_change(conn, table, change, context["validated"][table])
-    _write_change_log(
-        conn, context["change_log"], context["events"],
-        int(package["state"]["change_cursor"]),
-    )
+        with replica_read_step(table, "local", "apply"):
+            _write_table_change(conn, table, change, context["validated"][table])
+    with replica_read_step("change_log", "local", "apply"):
+        _write_change_log(conn, context["change_log"], context["events"], int(package["state"]["change_cursor"]))
     _write_sequence(conn, context["data"].get("sqlite_sequence"))
     for _name, sql in context["triggers"]:
         conn.execute(sql)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from rem_card.app.incident_diagnostics import measured
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.async_patient_navigation import cancel_card_date_lookup, patient_navigation
 from PySide6.QtWidgets import QDialog
@@ -811,6 +812,7 @@ class DoctorNavigationMixin:
         self._ensure_card_widgets_initialized()
         self._request_card_snapshot(show_empty_message=show_empty_message)
 
+    @measured("card_view_ms", "show_beds_mode", role="doctor")
     def show_beds_mode(self):
         if self._is_closing:
             return

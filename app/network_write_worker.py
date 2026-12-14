@@ -17,8 +17,9 @@ from functools import wraps
 from rem_card.app.sqlite_shared import FileWriteLock, configure_connection
 from rem_card.app.db_wait_diagnostics import observe, observed_call, bind_connection, mark_stage, mark_retry
 from rem_card.app import sqlite_connection_diagnostics as connection_lifetimes
+from rem_card.app.incident_diagnostics import tick_ns
 from rem_card.app.write_operation_diagnostics import (
-    WriteOperationDiagnostics, write_diagnostic_scope, write_error_fields,
+    WriteOperationDiagnostics, write_diagnostic_scope, write_error_fields, sql_timing,
 )
 
 
@@ -247,6 +248,7 @@ def _execute_sql(conn: sqlite3.Connection, message: dict[str, Any]) -> dict[str,
     cursor = conn.cursor()
     connection_lifetimes.cursor_opened(conn, cursor, source="network_worker_sql")
     statement = connection_lifetimes.statement_started(conn, source="network_worker_sql")
+    sql_started = tick_ns()
     try:
         if command == "execute":
             cursor.execute(str(message.get("sql") or ""), tuple(message.get("params") or ()))
@@ -269,6 +271,10 @@ def _execute_sql(conn: sqlite3.Connection, message: dict[str, Any]) -> dict[str,
             "lastrowid": cursor.lastrowid,
         }
     finally:
+        try:
+            sql_timing(_NETWORK_TRACE.get(), message.get("sql"), sql_started, command)
+        except Exception:
+            pass
         try:
             cursor.close()
         except BaseException as exc:

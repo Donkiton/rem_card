@@ -49,6 +49,8 @@ def _context(message):
     startup = startup_context()
     operation = current_context()
     result = {}
+    if isinstance(message.get("sync_id"), str) and re.fullmatch(r"[a-f0-9]{32}", message["sync_id"]):
+        result["sync_id"] = message["sync_id"]
     role = startup.get("role") or operation.get("role")
     if role in {"doctor", "nurse", "settings"}:
         result["role"] = role

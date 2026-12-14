@@ -122,10 +122,8 @@ def _touch(row, event):
 
 def _context():
     # Acquire the operation registry before our lock, never the reverse.
-    from rem_card.app.db_wait_diagnostics import current_context
-    current = current_context()
-    return {"owner_operation_id": current.get("operation_id", ""),
-            "operation_session_id": current.get("session_id", "")}
+    from rem_card.app.db_wait_diagnostics import statement_identity
+    return statement_identity()
 
 
 @_safe()

@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 from rem_card.app.startup_diagnostics import measured, event, startup_span
+from rem_card.app.incident_diagnostics import tick_ns
 from rem_card.app.db_access_classifier import classify_database_access_error
 from rem_card.app.jsonl_audit_log import write_audit_event
 from rem_card.app.runtime_paths import (
@@ -1549,13 +1550,14 @@ def _run_startup_db_guard(role: Optional[str], *, generation: int) -> StartupGua
             technical_reason=technical_reason,
             baza_dir=baza_dir,
         )
-    check_started = time.perf_counter()
+    check_started = tick_ns()
     check_step = "admission"
 
     def failure_details(stage, error):
         return {"stage": stage, "reason": str(error), "step": check_step,
-                "elapsed_ms": round((time.perf_counter() - check_started) * 1000, 3),
+                "elapsed_ms": round((tick_ns() - check_started) / 1e6, 3),
                 "error_class": type(error).__name__, "winerror": getattr(error, "winerror", None),
+                "errno": getattr(error, "errno", None),
                 "sqlite_errorcode": getattr(error, "sqlite_errorcode", None)}
 
     try:

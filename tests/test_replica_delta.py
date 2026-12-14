@@ -122,6 +122,32 @@ def generous_delta(source, local):
     )
 
 
+def test_wait_report_distinguishes_full_comparison_from_keyed_read():
+    from rem_card.app import db_wait_diagnostics as waits
+
+    source = make_database()
+    local = clone(source)
+    try:
+        source.execute("UPDATE vital_settings SET enabled=0")
+        source.execute("UPDATE items SET code='private_value'")
+        source.commit()
+        with waits.observe("replica_snapshot") as op:
+            package = generous_delta(source, local)
+            assert package["status"] == "delta"
+            apply_delta(local, package)
+        tables = op.payload["replica_tables"]
+        full = tables["vital_settings"]
+        assert full["updates"] == full["central_count"] == full["central_rows"] == 1
+        assert full["central_estimated_bytes"] > 0 and full["local_apply_ms"] >= 0
+        keyed = next(row for row in tables.values() if row.get("requested_keys"))
+        assert keyed["requested_keys"] == keyed["event_updates"] == keyed["central_rows"] == 1
+        assert keyed["central_select_ms"] >= 0 and keyed["central_fetch_ms"] >= 0
+        assert "private_value" not in repr(op.payload)
+    finally:
+        local.close()
+        source.close()
+
+
 def test_delta_matches_full_backup_after_two_commits_and_all_mutation_kinds():
     source = make_database()
     local = clone(source)

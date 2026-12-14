@@ -394,7 +394,7 @@ class LocalReplicaSync:
                 db_cycle=str(state.get("db_cycle") or ""),
                 sync_mode=str(response.get("sync_mode") or ""),
                 full_reason=str(response.get("full_reason") or ""),
-                delta_metrics=dict(response.get("delta_metrics") or {}),
+                delta_metrics=dict(response.get("delta_metrics") or {}), sync_id=response.get("sync_id"),
             )
             if recovered_after:
                 record_metric(

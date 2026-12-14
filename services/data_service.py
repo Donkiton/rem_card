@@ -19,6 +19,7 @@ from rem_card.app.foreground_activity import should_defer_for_foreground_resume
 from rem_card.app.logger import logger
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.network_write_worker import NetworkWriteWorkerTimeout
+from rem_card.app.clinical_timing import ClinicalTiming
 from rem_card.app.sqlite_shared import LocalWriteQueue, OPBLOCK_INTERACTIVE_WRITE_LOCK_TIMEOUT_MS
 from rem_card.app.write_operation_diagnostics import (
     current_write_diagnostic_context, write_diagnostic_fields, write_diagnostic_scope,
@@ -1421,6 +1422,7 @@ class DataService(QObject):
     ):
         # Internal lifecycle callback: no Qt access, runs on the terminal owner
         # thread, including shutdown when UI callbacks are deliberately skipped.
+        submitted_at = time.perf_counter()
         settled_lock = threading.Lock()
         settled = False
 
@@ -1509,14 +1511,25 @@ class DataService(QObject):
                     metadata["operation_id"] = operation_uuid
 
                 prepared_clinical = None
+                timing = ClinicalTiming(clinical_action, metadata, submitted_at, self._queue) if clinical_action else None
+                # Each retry gets its own timeline around the original callback.
+                retry_success = on_success
+                if timing:
+                    on_success = timing.callback(on_success, "committed")
 
                 def run_operation_with_metadata():
+                    if timing:
+                        timing.stamp("dequeued_ms")
                     with self._write_metadata_context(metadata):
                         execute = operation if prepared_clinical is None else prepared_clinical.result()
+                        if timing:
+                            timing.stamp("execution_start_ms")
                         return execute()
 
                 def handle_success(result):
                     DataService._set_write_outcome(self, accepted_write_id, "committed")
+                    if timing:
+                        timing.finish("committed")
                     settle("committed", result)
                     self._mark_operblock_write_remote_committed(operation_uuid, description)
                     if self._shutting_down:
@@ -1562,7 +1575,7 @@ class DataService(QObject):
                         exc.discard_clinical_write = clinical_action.discard
                         if local_state == "failed" and is_retryable_clinical_failure(exc):
                             exc.retry_clinical_write = lambda: self.enqueue_write(
-                                description, clinical_action, on_success, on_error,
+                                description, clinical_action, retry_success, on_error,
                                 write_metadata=write_metadata, on_settled=on_settled,
                             )
                     DataService._set_write_outcome(
@@ -1571,16 +1584,19 @@ class DataService(QObject):
                         state,
                         exc,
                     )
+                    if timing:
+                        timing.finish(state)
                     settle(state, exc)
                     logger.error("Queued write failed for %s: %s", description, exc)
                     self._mark_operblock_write_outcome(operation_uuid, description, exc)
                     if not local_failure and not rejected_intake:
                         self._handle_database_access_failure(exc, source=description, write_description=description)
                     self.write_failed.emit(f"{description}: {exc}")
+                    failure = timing.callback(on_error, state) if timing else on_error
                     if rejected_intake:
-                        self._notify_clinical_intake_error(on_error, exc)
+                        self._notify_clinical_intake_error(failure, exc)
                     else:
-                        self._error_callback_requested.emit(on_error, exc)
+                        self._error_callback_requested.emit(failure, exc)
 
                 def intake_finished(future):
                     try:
@@ -1605,13 +1621,15 @@ class DataService(QObject):
                                 self._clinical_intake_pending += 1
                             try:
                                 prepared_clinical = self._clinical_intake.submit(
-                                    coordinator.prepare, clinical_action, description,
+                                    timing.prepare, coordinator.prepare, clinical_action, description,
                                 )
                             except Exception:
                                 with self._write_outcome_condition:
                                     self._clinical_intake_pending -= 1
                                 DataService._finish_write_submission(self)
                                 raise
+                        if timing:
+                            timing.stamp("queued_ms")
                         self._queue.submit(
                             func=run_operation_with_metadata,
                             description=description,

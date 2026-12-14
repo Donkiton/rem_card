@@ -15,8 +15,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib import import_module
 from rem_card.app import sqlite_connection_diagnostics as connection_lifetimes
+from rem_card.app.incident_diagnostics import tick_ns
 
-THRESHOLD_SEC = 5.0
+THRESHOLD_SEC = 0.5
+REPLICA_THRESHOLD_SEC = 1.0
 SNAPSHOT_INTERVAL_SEC = 60.0
 MAX_ACTIVE = 128
 MAX_READ_CANDIDATES = 4
@@ -34,10 +36,14 @@ _active = {}
 _thread = None
 _last_snapshot = float('-inf')
 _SESSION_ID = uuid.uuid4().hex
+try:
+    _HOST = socket.gethostname()
+except OSError:
+    _HOST = os.getenv("COMPUTERNAME", "unknown")
 
 
 def identity():
-    return dict(pid=os.getpid(), host=socket.gethostname(),
+    return dict(pid=os.getpid(), host=_HOST,
                 role=_source(os.environ.get('REMCARD_UI_ROLE')), session_id=_SESSION_ID)
 
 
@@ -48,6 +54,13 @@ def _resource(value):
 def _emit(event, payload):
     try:
         import json
+        from rem_card.app import incident_diagnostics
+        try:
+            payload["incident"] = incident_diagnostics.context()
+            payload["incident"]["incident_id"] = uuid.uuid4().hex
+            incident_diagnostics.count("db_wait_events")
+        except Exception:
+            pass
         if not logging.getLogger('RemCard.DBWait').hasHandlers():
             # Spawned DB workers also need persistent local logs. Configure
             # the existing logger lazily, only when there is an event to save.
@@ -77,7 +90,10 @@ class Operation:
             started_at=datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
             stage_history=[], **identity(),
         )
+        self.started_ns = tick_ns()
         self.stage_started = self.started
+        self.stage_started_ns = self.started_ns
+        self.last_snapshot = float("-inf")
         self._connection_key = None
         if mutex is not None:
             self.payload['mutex_id'] = f'{_SESSION_ID}:{id(mutex):x}'
@@ -92,8 +108,10 @@ class Operation:
                 # this failed COMMIT. This also covers errors below five seconds.
                 _attach_read_candidates(self.payload, self, now, 'commit_failure')
             history = self.payload['stage_history']
+            tick = tick_ns()
             history.append(dict(stage=self.payload['stage'],
-                                elapsed_ms=round((now-self.stage_started)*1000)))
+                                elapsed_ms=round(max(0, tick-self.stage_started_ns)/1e6, 3)))
+            self.stage_started_ns = tick
             del history[:-16]
             self.payload['stage'] = value
             if value in ('connection_guard_held', 'central_io_held') and 'mutex_id' in self.payload:
@@ -158,10 +176,51 @@ def current_context():
         return result
 
 
-def current_operation():
+def statement_identity():
+    """Only these two IDs are needed on the per-statement hot path."""
+    tid = threading.get_ident()
     with _lock:
-        current = [op for op in _active.values() if op.payload['thread_id'] == threading.get_ident()]
-        return current[-1] if current else None
+        for op in reversed(_active.values()):
+            if op.payload["thread_id"] == tid:
+                return {"owner_operation_id": op.id, "operation_session_id": _SESSION_ID}
+    return {"owner_operation_id": "", "operation_session_id": _SESSION_ID}
+
+
+def current_operation():
+    tid = threading.get_ident()
+    with _lock:
+        for op in reversed(_active.values()):
+            if op.payload["thread_id"] == tid:
+                return op
+    return None
+
+
+def active_summary():
+    with _lock:
+        now = time.monotonic()
+        return [dict(operation_id=op.id, source=op.payload["source"], stage=_source(op.payload["stage"]),
+                     thread_id=op.payload["thread_id"], elapsed_ms=round((now-op.started)*1000))
+                for op in list(_active.values())[:12]]
+
+
+def _table_label(table):
+    return table if table in _REPLICA_TABLES else "other"
+
+
+def _table_key(table):
+    return table if table in _REPLICA_TABLES else "other_" + _resource(table)
+
+
+def replica_counts(table, **values):
+    op = current_operation()
+    if op is not None and op.payload["source"] == "replica_snapshot":
+        with _lock:
+            rows = op.payload.setdefault("replica_tables", {})
+            row = rows.setdefault(_table_key(table), {})
+            row.update(values)
+            if "elapsed_ms" in values:
+                sql_ms = sum(v for k, v in row.items() if k.startswith(("local_", "central_")) and k.endswith("_ms"))
+                row["compare_and_prepare_ms"] = round(max(0, values["elapsed_ms"] - sql_ms), 3)
 
 
 @contextmanager
@@ -171,17 +230,31 @@ def replica_read_step(table, side, step, *, rows=None, size=None):
     if op is None or op.payload["source"] != "replica_snapshot":
         yield
         return
-    started = time.perf_counter()
-    label = table if table in _REPLICA_TABLES else "other"
+    started = tick_ns()
+    label = _table_label(table)
     with _lock:
         op.payload["replica_read"] = dict(table=label, side=side, step=step, rows=rows, bytes=size)
+        totals = op.payload.setdefault("replica_tables", {}).setdefault(_table_key(table), {})
+        if size is not None:
+            totals[side + "_estimated_bytes"] = size
+        if rows is not None:
+            totals[side + "_rows"] = rows
     try:
         yield
+    except BaseException:
+        with _lock:
+            op.payload["replica_failed_step"] = op.payload["replica_read"]
+        raise
+    else:
+        with _lock:
+            op.payload["replica_last_completed"] = op.payload["replica_read"]
     finally:
-        elapsed = (time.perf_counter() - started) * 1000
+        elapsed = (tick_ns() - started) / 1e6
         with _lock:
             op.payload.pop("replica_read", None)
-            key = f"replica_{side}_read_ms"
+            stage = f"{side}_{step}_ms"
+            totals[stage] = round(totals.get(stage, 0) + elapsed, 3)
+            key = f"replica_{side}_read_ms" if step != "apply" else "replica_apply_ms"
             op.payload[key] = round(op.payload.get(key, 0) + elapsed, 3)
             if elapsed > op.payload.get("replica_slowest_ms", 0):
                 op.payload.update(replica_slowest_ms=round(elapsed, 3), replica_slowest_table=label,
@@ -226,6 +299,8 @@ def _operation_snapshot(op, now, *, include_connections=True):
     result = dict(op.payload, stage_history=list(op.payload['stage_history']),
                   elapsed_ms=round((now-op.started)*1000),
                   stage_elapsed_ms=round((now-op.stage_started)*1000))
+    if "replica_tables" in result:
+        result["replica_tables"] = {k: dict(v) for k, v in result["replica_tables"].items()}
     token = connection_lifetimes.connection_token_by_id(op._connection_key)
     if token is not None:
         result['connection_token'] = token
@@ -263,16 +338,21 @@ def _attach_connection_candidates(payload):
         pass
 
 
+def _threshold(op):
+    return min(REPLICA_THRESHOLD_SEC, THRESHOLD_SEC * 2) if op.payload["source"] == "replica_snapshot" else THRESHOLD_SEC
+
+
 def _snapshot():
     global _last_snapshot
     now = time.monotonic()
     with _lock:
-        if now - _last_snapshot < SNAPSHOT_INTERVAL_SEC:
-            return
-        overdue = [op for op in _active.values() if now - op.started >= THRESHOLD_SEC]
+        overdue = [op for op in _active.values() if now - op.started >= _threshold(op)
+                   and now - op.last_snapshot >= SNAPSHOT_INTERVAL_SEC]
         if not overdue:
             return
         _last_snapshot = now
+        for op in overdue:
+            op.last_snapshot = now
         operations = [_operation_snapshot(op, now, include_connections=False) for op in list(_active.values())[:MAX_ACTIVE]]
     resources = list(dict.fromkeys(op['database_resource'] for op in operations if op.get('database_resource')))
     connection_snapshots = []
@@ -298,7 +378,7 @@ def _snapshot():
 def _watch():
     global _thread
     while True:
-        time.sleep(1)
+        time.sleep(0.25)
         with _lock:
             if not _active:
                 _thread = None
@@ -334,10 +414,15 @@ def observe(source, *, resource='', stage='running', connection=None, database='
         yield op
     except BaseException as exc:
         outcome = type(exc).__name__
+        with _lock:
+            for name in ("sqlite_errorcode", "winerror", "errno"):
+                code = getattr(exc, name, None)
+                if type(code) is int:
+                    op.payload[name] = code
         raise
     finally:
         elapsed = time.monotonic() - op.started
-        should_emit = elapsed >= THRESHOLD_SEC or outcome != 'ok'
+        should_emit = elapsed >= _threshold(op) or outcome != 'ok' or op.payload.get("replica_fallback")
         with _lock:
             final_payload = _operation_snapshot(op, time.monotonic()) if should_emit else None
             if registered:

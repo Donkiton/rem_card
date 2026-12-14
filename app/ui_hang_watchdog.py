@@ -19,6 +19,7 @@ class UIHeartbeatWatchdog:
         cooldown_sec: float,
         dump_callback: Callable[[float], object],
         poll_interval_sec: float = 0.25,
+        sample_after_sec: float | None = None,
         resume_gap_sec: float | None = None,
         resume_callback: Callable[[str], None] | None = None,
     ):
@@ -36,6 +37,9 @@ class UIHeartbeatWatchdog:
                 else max(60.0, self.threshold_sec * 4.0, self.poll_interval_sec * 20.0)
             ),
         )
+        self._sample_after = sample_after_sec
+        self._sampled_beat = None
+        self._ui_thread = threading.get_ident()
         self._dump_callback = dump_callback
         self._resume_callback = resume_callback
         self._lock = threading.Lock()
@@ -169,6 +173,19 @@ class UIHeartbeatWatchdog:
                 if should_dump:
                     self._last_dump = float(now)
                     self._dump_in_progress = self._resume_callback is not None
+            sample = (self._sample_after is not None and stalled_sec >= self._sample_after
+                      and self._sampled_beat != self._last_heartbeat and not resume_gap)
+            if sample:
+                self._sampled_beat = self._last_heartbeat
+        if sample:
+            try:
+                from rem_card.app.incident_diagnostics import stacks
+                from rem_card.app.db_wait_diagnostics import active_summary
+                threads = [self._ui_thread] + [item["thread_id"] for item in active_summary()]
+                record_metric("ui_pause_sample", round(stalled_sec*1000, 3), stacks=stacks(threads),
+                              ui_thread=self._ui_thread, sample_after_ms=round(self._sample_after*1000))
+            except Exception:
+                pass
         if resume_gap:
             self._record_resume_gap(resume_gap)
             return None

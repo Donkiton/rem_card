@@ -155,6 +155,11 @@ def test_progress_distinguishes_read_copy_upload_and_verify_without_record_data(
     assert all("sensitive row" not in repr(item) for item in progress)
     copied = [item for item in progress if item["stage"] == "copy" and item["state"] == "progress"][-1]
     assert copied["pages_remaining"] == 0 and copied["pages_per_sec"] > 0
+    assert copied["copy_max_gap_ms"] >= 0 and copied["copy_interval_pages_per_sec"] > 0
+    finished = {item["stage"]: item for item in progress if item["state"] == "completed"}
+    assert finished["upload"]["upload_bytes_per_sec"] > 0 and finished["upload"]["flush_ms"] >= 0
+    assert finished["upload"]["fsync_ms"] >= 0 and finished["verify_upload"]["upload_hash_ms"] >= 0
+    assert finished["verify_local"]["verify_ms"] >= 0 and finished["verify_local"]["hash_ms"] >= 0
     assert all("path" not in key for item in progress for key in item)
 
 

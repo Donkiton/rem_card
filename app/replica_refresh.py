@@ -151,6 +151,7 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
                         "sync_mode": "unchanged", "delta_metrics": package.get("metrics", {})}
             _remove_with_sidecars(temp_path)
             try:
+                mark_stage("replica_delta_local_clone")
                 progress("delta_local_clone")
                 with _local_destination():
                     os.makedirs(os.path.dirname(temp_path), exist_ok=True)
@@ -165,9 +166,11 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
                         # Constraints/unsupported local state require a fresh
                         # source backup, never publication of a partial delta.
                         try:
+                            mark_stage("replica_delta_apply")
                             apply_delta(candidate, package)
                         except (sqlite3.Error, ValueError, ReplicaDeltaError):
                             return {"status": "full_required", "reason": "delta_apply_rejected"}
+                    mark_stage("replica_delta_quick_check")
                     progress("quick_check")
                     with _local_destination():
                         checkpoint = candidate.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
@@ -183,6 +186,7 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
                 check_fence()
                 if read_admission_state(source, source_path) != before:
                     raise sqlite3.OperationalError("database is locked: source changed before delta publication")
+                mark_stage("replica_delta_fsync")
                 progress("fsync")
                 with _local_destination(), open(temp_path, "r+b") as handle:
                     handle.flush()
