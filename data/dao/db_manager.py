@@ -793,7 +793,7 @@ class DatabaseManager:
                     if isinstance(deadline, (int, float)) else lock.acquire()
                 )
                 if not acquired:
-                    raise QueuedWriteDeadlineExceeded("Write budget exhausted waiting for central IO")
+                    raise QueuedWriteDeadlineExceeded.before_transaction("Write budget exhausted waiting for central IO")
             elif not lock.acquire(blocking=False):
                 raise SQLiteBackupDeferred("central_io_busy")
             diagnostic.stage("central_io_held")
@@ -1823,6 +1823,7 @@ class DatabaseManager:
                 sync_interval_sec=self._local_sync_interval_sec,
                 sync_timeout_sec=LOCAL_REPLICA_SYNC_TIMEOUT_SEC,
                 role_entry_health=role_entry_health,
+                local_writer_pending=lambda: self._write_activity_defer_reason(idle_grace_sec=0.0) is not None,
             )
             self._local_replica.set_failure_callback(
                 self._local_replica_failure_callback

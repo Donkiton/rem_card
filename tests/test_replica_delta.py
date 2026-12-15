@@ -683,3 +683,63 @@ def test_prefix_fast_path_does_not_step_through_history():
         conn.executemany("INSERT INTO change_log VALUES (?)", ((i,) for i in range(33500)))
         conn.set_progress_handler(lambda: 1, 1000)
         assert _prefix_count(conn, 33490, 33499) == 33491
+
+
+def _medical_history():
+    source = sqlite3.connect(":memory:")
+    ensure_unified_schema(source, allow_local_schema_upgrades=True)
+    source.execute("INSERT INTO meta(key,value) VALUES ('db_cycle_started_at','test')")
+    source.executemany(
+        "INSERT INTO medical_audit_log(operation_id,table_name,action_type,after_json) VALUES (?, 'fluids','insert',?)",
+        ((str(i), 'x' * 340) for i in range(1200)),
+    )
+    source.commit()
+    return source, clone(source)
+
+
+def test_medical_audit_tail_avoids_history_scan_and_preserves_every_row():
+    source, local = _medical_history()
+    for key in (2200, 2400):
+        source.execute(
+            "INSERT INTO medical_audit_log(id,operation_id,table_name,action_type) VALUES (?, 'op','fluids','insert')",
+            (key,),
+        )
+        source.commit()
+        package = collect_delta(source, local, max_scan_rows=500, max_scan_bytes=100000)
+        assert package["status"] == "delta"
+        assert package["metrics"]["event_count"] == 0
+        assert [row[0] for row in package["data"]["tables"]["medical_audit_log"]["upserts"]] == [key]
+        apply_delta(local, package)
+        assert logical_dump(source) == logical_dump(local)
+        assert collect_delta(source, local, max_scan_rows=500)["status"] == "unchanged"
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE medical_audit_log SET after_json='corrected' WHERE id=2",
+    "DELETE FROM medical_audit_log WHERE id=17",
+    "UPDATE medical_audit_log SET id=1500 WHERE id=7",
+    "INSERT OR REPLACE INTO medical_audit_log(id,operation_id,table_name,action_type) VALUES (1200,'r','fluids','update')",
+    "INSERT OR REPLACE INTO medical_audit_log(id,operation_id,table_name,action_type) VALUES (11,'r','fluids','update')",
+])
+def test_medical_audit_history_mutation_requires_reconciliation(statement):
+    source, local = _medical_history()
+    source.execute(statement)
+    source.execute("INSERT INTO medical_audit_log(operation_id,table_name,action_type) VALUES ('tail','fluids','insert')")
+    source.commit()
+    assert collect_delta(source, local, max_scan_rows=500)["status"] == "full_required"
+    package = generous_delta(source, local)
+    assert package["metrics"]["reconciliation_rows_scanned"] >= 2400
+    apply_delta(local, package)
+    assert logical_dump(source) == logical_dump(local)
+
+
+def test_medical_history_missing_proof_cannot_enable_tail_read():
+    source, local = _medical_history()
+    for conn in (source, local):
+        conn.execute("DELETE FROM meta WHERE key='audit_history_generation'")
+        conn.commit()
+    source.execute("UPDATE medical_audit_log SET before_json='updated' WHERE id=25")
+    source.commit()
+    package = generous_delta(source, local)
+    apply_delta(local, package)
+    assert logical_dump(source) == logical_dump(local)

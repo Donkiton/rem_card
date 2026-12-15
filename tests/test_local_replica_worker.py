@@ -253,3 +253,32 @@ def test_worker_pipe_failure_keeps_observed_exit_code_and_stage(tmp_path, monkey
     assert caught.value.worker_exitcode == 3221225477
     assert caught.value.stage == "worker_start"
     assert isinstance(caught.value.__cause__, EOFError)
+
+
+def test_blocked_replica_read_is_interrupted_after_local_write_grace(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    client = worker.LocalReplicaWorkerClient(central_db_path=str(tmp_path / "central.db"))
+    stopped = []
+    clock = [1.0]
+
+    class BlockedPipe:
+        def send(self, payload):
+            self.started = False
+
+        def poll(self, timeout):
+            clock[0] += timeout
+            return not self.started
+
+        def recv(self):
+            self.started = True
+            return {"progress": "delta_collect"}
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(client, "_ensure_started", lambda: None)
+    monkeypatch.setattr(client, "_terminate", lambda: stopped.append(clock[0]) or True)
+    client._pipe = BlockedPipe()
+    client._process = SimpleNamespace(pid=42)
+    client.local_writer_pending = lambda: True
+    with pytest.raises(worker.LocalReplicaWriterBusy):
+        client.sync(local_state=None, temp_db_path=str(tmp_path / "snapshot.db"))
+    assert len(stopped) == 1 and 1.5 <= stopped[0] < 2.0

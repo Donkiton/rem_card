@@ -1308,6 +1308,43 @@ class _DatabaseGate(_ByteLock):
             raise OSError("Database lock file replaced")
 
 
+@contextmanager
+def clinical_writer_intent(path):
+    """Advisory Windows byte beside the write lock, released even on client death.
+
+    Multiple waiting writers may announce together. This never grants access
+    to SQLite. POSIX flock cannot lock a separate byte on the same file.
+    """
+    if os.name != "nt" or not path or not is_persistent_db_lock(path):
+        yield
+        return
+    intent = _ByteLock(Path(path), shared=True, offset=_DatabaseGate.MAX_METADATA + 1)
+    try:
+        try:
+            intent.acquire(blocking=False)
+        except OSError:
+            # The normal exclusive lock is still mandatory.
+            _write_metric("clinical_writer_intent_unavailable", 1)
+        yield
+    finally:
+        try:
+            intent.release()
+        except OSError:
+            _write_metric("clinical_writer_intent_release_failed", 1)
+
+
+def replica_writer_busy(path):
+    if db_writer_busy(path):
+        return True
+    if os.name != "nt" or not is_persistent_db_lock(path):
+        return False
+    probe = _ByteLock(Path(path), shared=False, offset=_DatabaseGate.MAX_METADATA + 1)
+    try:
+        return not probe.acquire(blocking=False)
+    finally:
+        probe.release()
+
+
 def db_writer_busy(path: str | os.PathLike) -> bool:
     """A momentary probe, never permission to write. Propagate I/O failures."""
     if not is_persistent_db_lock(path):
@@ -1947,8 +1984,14 @@ class FileWriteLock:
     def _acquire_gate(self, payload, thread_id, timing):
         gate = _DatabaseGate(self.lock_path)
         try:
-            if (not _time_db_lock_call(timing, "system_lock", gate.acquire, blocking=False)
-                    or _time_db_lock_call(timing, "check_existing", gate.legacy_busy)):
+            try:
+                locked = _time_db_lock_call(timing, "system_lock", gate.acquire, blocking=False)
+            except FileNotFoundError:
+                # The DB directory normally already exists. Avoid a synchronous
+                # mkdir/stat round trip on the SMB share for every transaction.
+                _time_db_lock_call(timing, "prepare_directory", self._ensure_directory)
+                locked = _time_db_lock_call(timing, "system_lock", gate.acquire, blocking=False)
+            if not locked or _time_db_lock_call(timing, "check_existing", gate.legacy_busy):
                 timing.existing_lock_seen = True
                 owner = _time_db_lock_call(timing, "inspect_existing", self._try_read_payload)
                 timing.existing_payload = owner if isinstance(owner, dict) else None
@@ -1980,8 +2023,12 @@ class FileWriteLock:
                 raise OSError("Database write lock is not held by this thread")
             self._gate.verify(self._owner_token["lock_token"])
 
+    def _ensure_directory(self):
+        os.makedirs(os.path.dirname(self.lock_path) or ".", exist_ok=True)
+
     def _acquire(self, owner_id, source, thread_id, metric_context, timing) -> bool:
-        _time_db_lock_call(timing, "prepare_directory", os.makedirs, os.path.dirname(self.lock_path) or ".", exist_ok=True)
+        if not self._persistent:
+            self._ensure_directory()
         payload = self._build_payload(owner_id, source)
         if self._persistent:
             return self._acquire_gate(payload, thread_id, timing)
@@ -2281,7 +2328,15 @@ class _WriteTransactionState:
 
 
 class QueuedWriteDeadlineExceeded(sqlite3.OperationalError):
-    """The operation has not committed and must not be replayed by the queue."""
+    """Only the owning clinical command can retry a confirmed safe outcome."""
+
+    database_outcome = "unknown"
+
+    @classmethod
+    def before_transaction(cls, message):
+        error = cls(message)
+        error.database_outcome = "not_started"
+        return error
 
 
 class SQLiteTransactionCleanupError(sqlite3.DatabaseError):
@@ -2418,7 +2473,7 @@ class SQLiteWriteController:
                      connection=conn, mutex=lock, stage="connection_guard_wait") as diagnostic:
             acquired = lock.acquire() if deadline is None else lock.acquire(timeout=max(0.0, deadline - time.perf_counter()))
             if not acquired:
-                raise QueuedWriteDeadlineExceeded("Write budget exhausted waiting for the connection")
+                raise QueuedWriteDeadlineExceeded.before_transaction("Write budget exhausted waiting for the connection")
             try:
                 diagnostic.stage("connection_guard_held")
                 yield
@@ -3000,6 +3055,8 @@ class SQLiteWriteController:
                 active_payload = self._try_acquire_file_lock(state)
             if active_payload is None:
                 continue
+            if state.options.get("clinical_transaction") and self._remaining_ms(state.deadline) <= 0:
+                raise QueuedWriteDeadlineExceeded("Write budget exhausted before BEGIN")
             with _write_phase(state, "begin"):
                 cursor = self._try_begin_immediate(
                     conn,
@@ -3037,6 +3094,18 @@ class SQLiteWriteController:
             **state.metric_context,
         )
         self.lock.release()
+
+    @staticmethod
+    def _start_clinical_body_budget(state):
+        # The request deadline (if supplied by the caller) always wins.
+        if not state.options.get("clinical_body_budget_ms") or not state.options.get("clinical_transaction"):
+            return
+        now = time.perf_counter()
+        if now >= min(state.deadline, state.options["clinical_attempt_deadline"]):
+            raise QueuedWriteDeadlineExceeded("Write budget exhausted at BEGIN")
+        state.deadline = min(now + state.options["clinical_body_budget_ms"] / 1000,
+                             state.options["clinical_attempt_deadline"])
+        state.diagnostics.deadline = state.deadline
 
     def _commit_transaction(
         self,
@@ -3222,9 +3291,10 @@ class SQLiteWriteController:
                     state,
                     before_begin,
                 )
+                trace.database_outcome = "unknown"
+                self._start_clinical_body_budget(state)
                 if not _retain_cursor_on_success:
                     connection_diagnostics.cursor_opened(conn, cursor, source=source)
-                trace.database_outcome = "unknown"
                 if busy_timeout_overridden and not state.is_bounded_write:
                     # The short wait only limits how long a failed BEGIN can hold the file lock.
                     self._restore_busy_timeout(conn, original_busy_timeout_ms, busy_timeout_overridden)
@@ -3263,6 +3333,8 @@ class SQLiteWriteController:
                     diagnostic.stage("rolled_back")
                 else:
                     self._retire_after_native_begin_busy(conn, state, trace, exc)
+                if isinstance(exc, QueuedWriteDeadlineExceeded):
+                    exc.database_outcome = trace.database_outcome
                 raise
             finally:
                 if cursor is not None and (not _retain_cursor_on_success or not committed):
