@@ -880,3 +880,122 @@ def test_local_acceptance_callback_precedes_blocked_central_completion(queued_la
     finally:
         release.set()
     assert completed.wait(5)
+
+
+@pytest.mark.parametrize("outcome", ["rolled_back", "not_started", "unknown"])
+def test_clinical_timeout_only_retries_confirmed_safe_outcome(client, monkeypatch, outcome):
+    from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
+    from rem_card.services import clinical_write as module
+
+    db, start, action = client
+    writer = start(role="nurse")
+    request = action()
+    original = db.run_write_operation
+    calls = []
+
+    def interrupted(operation, **kwargs):
+        calls.append(writer.journal.read(request.operation_id)[0]["payload"])
+        if len(calls) == 1:
+            error = QueuedWriteDeadlineExceeded("test")
+            error.database_outcome = outcome
+            if outcome == "rolled_back":
+                def fail_after_receipt(cursor):
+                    operation(cursor)
+                    raise error
+                return original(fail_after_receipt, **kwargs)
+            raise error
+        assert db.state() == ((0, 0), 0)
+        return original(operation, **kwargs)
+
+    monkeypatch.setattr(module, "sleep", lambda _: None)
+    monkeypatch.setattr(db, "run_write_operation", interrupted)
+    invoke = writer.prepare(request, "balance_upsert_output:12:urine:8")
+    if outcome == "unknown":
+        with pytest.raises(QueuedWriteDeadlineExceeded):
+            invoke()
+        assert len(calls) == 1
+        assert db.state() == ((0, 0), 0)
+        return
+    assert invoke()["new_value"] == 120
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert db.state() == ((120, 1), 1)
+    assert writer.journal.read() == []
+    with closing(sqlite3.connect(db.db_path)) as conn:
+        assert conn.execute("SELECT operation_id FROM runtime_write_receipts").fetchone() == (request.operation_id,)
+
+
+@pytest.mark.parametrize("overrides,expected", [({}, 2), ({"write_budget_ms": 50}, 1),
+                                               ({"write_deadline_monotonic": 1.0}, 1), ({"interactive": True}, 1)])
+def test_retry_limit_and_explicit_deadlines(client, monkeypatch, overrides, expected):
+    from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
+    from rem_card.services import clinical_write as module
+
+    db, start, action = client
+    calls = []
+
+    def busy(operation, **kwargs):
+        calls.append(kwargs)
+        exc = QueuedWriteDeadlineExceeded("file lock")
+        exc.database_outcome = "not_started"
+        raise exc
+
+    monkeypatch.setattr(module, "sleep", lambda _: None)
+    monkeypatch.setattr(db, "_current_thread_write_metadata", lambda: dict(overrides))
+    monkeypatch.setattr(db, "run_write_operation", busy)
+    writer = start()
+    request = action()
+    with pytest.raises(QueuedWriteDeadlineExceeded) as failed:
+        writer.prepare(request, "balance_upsert_output:12:urine:8")()
+    assert len(calls) == expected
+    assert writer.failed(request.operation_id, failed.value) == "failed"
+    assert writer.journal.read()[0]["retryable"]
+    assert db.state() == ((0, 0), 0)
+
+
+def test_balance_queue_retries_real_rollback_without_double_add(tmp_path, monkeypatch):
+    from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
+    from rem_card.data.dao.fluids_dao import FluidsDAO
+    from rem_card.services.fluid_service import FluidService
+    from rem_card.services.shift_service import ShiftService
+
+    shift = datetime(2026, 11, 6, 8)
+    with _isolated_shared_db(tmp_path, monkeypatch, role="nurse") as (db, data):
+        with db.remcard_transaction(source="synthetic_balance_fixture") as cursor:
+            cursor.execute("INSERT INTO patients (id, full_name) VALUES (1, 'Synthetic')")
+            cursor.execute("INSERT INTO admissions (id, patient_id, bed_number, history_number, admission_datetime) "
+                           "VALUES (1, 1, 1, 'Synthetic', ?)", (shift.isoformat(),))
+            cursor.execute("INSERT INTO fluids (id, admission_id, datetime, urine, revision) "
+                           "VALUES (1, 1, ?, 20, 0)", (shift.replace(hour=12).isoformat(),))
+
+        fluid = FluidService(FluidsDAO(db), SimpleNamespace(shift_service=ShiftService()), data)
+        data.configure_clinical_writes(SimpleNamespace(fluid_service=fluid), "nurse",
+                                       journal_path=tmp_path / "local" / "pending.db")
+        command = clinical_write(fluid, "upsert_hourly_output", 1, shift, 12, "urine", 120,
+                                 is_sum=True, expected_revision=0, expected_fluid_id=1, target="fluid")
+        original = db.write_controller._commit_transaction
+        attempts, outcomes = [], []
+        done = threading.Event()
+
+        def before_commit(conn, state):
+            if state.source == "balance_upsert_output:1:urine:12":
+                attempts.append(conn.execute("SELECT operation_id FROM runtime_write_receipts").fetchone()[0])
+                if len(attempts) == 1:
+                    raise QueuedWriteDeadlineExceeded("simulated delay before COMMIT")
+            return original(conn, state)
+
+        def finish(state, result):
+            outcomes.append((state, result))
+            done.set()
+
+        monkeypatch.setattr(db.write_controller, "_commit_transaction", before_commit)
+        assert data.enqueue_write("balance_upsert_output:1:urine:12", command, on_settled=finish)
+        assert done.wait(8)
+        assert attempts == [command.operation_id] * 2
+        (state, result), = outcomes
+        assert state == "committed" and result["new_value"] == 140
+        assert data._clinical_writes.journal.read() == []
+        with closing(sqlite3.connect(db.db_path)) as central:
+            assert central.execute("SELECT urine,revision FROM fluids").fetchall() == [(140, 1)]
+            assert central.execute("SELECT operation_id FROM runtime_write_receipts").fetchall() == [(command.operation_id,)]
+            assert central.execute("SELECT count(*) FROM medical_audit_log WHERE table_name='fluids'").fetchone() == (2,)
+            assert central.execute("PRAGMA integrity_check").fetchone() == ("ok",)

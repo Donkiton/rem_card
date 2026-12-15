@@ -5,8 +5,8 @@ from typing import Optional
 from rem_card.app.client_build_profile import database_upgrades_disabled, require_compatible_schema
 
 SCHEMA_FASTPATH_META_KEY = "unified_schema_fastpath_rev"
-SCHEMA_FASTPATH_REV = 29
-SCHEMA_MIN_MIGRATION_VERSION = 29
+SCHEMA_FASTPATH_REV = 30
+SCHEMA_MIN_MIGRATION_VERSION = 30
 # 5.1.15 deliberately advances the shared schema contract. A mistakenly
 # migration-disabled build must not silently accept an older schema or policy.
 SCHEMA_NO_UPGRADE_MIN_MIGRATION_VERSION = 29
@@ -190,6 +190,25 @@ _FASTPATH_REQUIRED_INDEXES: tuple[str, ...] = (
     "idx_ivl_start_time",
 )
 
+# Only a strictly increasing insert may reuse the previous history. REPLACE
+# need not fire DELETE in SQLite, so compare against the pre-insert watermark.
+AUDIT_HISTORY_TRIGGERS = {
+    f"trg_audit_history_{op.lower()}": f"""CREATE TRIGGER trg_audit_history_{op.lower()}
+        AFTER {op} ON medical_audit_log
+        BEGIN
+            UPDATE meta SET value = 'g' || hex(randomblob(16))
+            WHERE key = 'audit_history_generation' {condition};
+            UPDATE meta SET value = (SELECT COALESCE(MAX(id), 0) FROM medical_audit_log)
+            WHERE key = 'audit_history_max_id';
+        END"""
+    for op, condition in (
+        ("INSERT", "AND NEW.id <= COALESCE((SELECT value FROM meta WHERE key = 'audit_history_max_id'), NEW.id)"),
+        ("UPDATE", ""),
+        ("DELETE", ""),
+    )
+}
+_AUDIT_CHANGE_TRIGGERS = tuple(AUDIT_HISTORY_TRIGGERS)
+
 _UPDATED_AT_TRIGGER_TABLES: tuple[str, ...] = (
     "vitals",
     "vital_settings",
@@ -354,6 +373,9 @@ def _schema_contract_satisfied(
         return False
 
     if not _all_sqlite_master_objects_exist(conn, "trigger", _FASTPATH_REQUIRED_TRIGGERS):
+        return False
+
+    if min_version >= 30 and not _all_sqlite_master_objects_exist(conn, "trigger", _AUDIT_CHANGE_TRIGGERS):
         return False
 
     if not deep_column_check:
@@ -793,20 +815,29 @@ def initialize_empty_unified_schema(conn: sqlite3.Connection) -> None:
     _apply_unified_schema(conn)
 
 
+def _install_audit_tracking(conn: sqlite3.Connection) -> None:
+    if not _all_sqlite_master_objects_exist(conn, "trigger", _AUDIT_CHANGE_TRIGGERS):
+        for name, sql in AUDIT_HISTORY_TRIGGERS.items():
+            _drop_trigger(conn, name)
+            conn.execute(sql)
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('audit_history_generation', 'g' || hex(randomblob(16)))")
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) SELECT 'audit_history_max_id', COALESCE(MAX(id), 0) FROM medical_audit_log")
+    _mark_schema_migration(conn, 30, "track medical audit rows for incremental replica refresh")
+    _set_meta_int_value(conn, SCHEMA_FASTPATH_META_KEY, SCHEMA_FASTPATH_REV)
+
+
 def _apply_unified_schema(conn: sqlite3.Connection, logger: Optional[logging.Logger] = None):
     logger = logger or logging.getLogger(__name__)
     if _is_fastpath_schema_ready(conn):
         return
 
-    # Release 5.1.15 changes the mandatory client/schema contract, not clinical
-    # storage. A complete schema 28 therefore needs only transactional metadata
-    # writes; do not rebuild its tables, indexes or triggers. The migration
-    # guard creates and validates the pre-migration backup before entering here.
-    if SCHEMA_MIN_MIGRATION_VERSION == 29 and _schema_contract_satisfied(
+    # Add only the audit triggers and metadata to a healthy 28/29 database.
+    # A changed schema fingerprint forces a new baseline, without backfilling history.
+    if SCHEMA_MIN_MIGRATION_VERSION == 30 and _schema_contract_satisfied(
         conn, deep_column_check=True, min_migration_version=28,
     ):
         _mark_schema_migration(conn, 29, "mandatory 5.1.15 contract; clinical storage unchanged")
-        _set_meta_int_value(conn, SCHEMA_FASTPATH_META_KEY, SCHEMA_FASTPATH_REV)
+        _install_audit_tracking(conn)
         return
 
     conn.execute(
@@ -2332,4 +2363,4 @@ def _apply_unified_schema(conn: sqlite3.Connection, logger: Optional[logging.Log
         "mandatory 5.1.11 contract and admission index for order audit cleanup",
     )
     _mark_schema_migration(conn, 29, "mandatory 5.1.15 contract; clinical storage unchanged")
-    _set_meta_int_value(conn, SCHEMA_FASTPATH_META_KEY, SCHEMA_FASTPATH_REV)
+    _install_audit_tracking(conn)

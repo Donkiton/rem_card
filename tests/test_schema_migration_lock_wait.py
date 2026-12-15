@@ -429,7 +429,7 @@ def test_startup_policy_repair_cannot_undo_another_process_migration_floor(legac
             assert process.exitcode == 0
         outcomes = dict(results.get(timeout=3) for _ in range(2))
         assert outcomes == {"repair": "blocked" if phase == "before_lock" else "5.1.6", "migration": True}
-        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (29,)
+        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (30,)
         persisted = json.loads(policy.read_text(encoding="utf-8"))
         assert persisted["min_client_version"] == "5.1.15"
         assert persisted["custom"] == {"retained": True}

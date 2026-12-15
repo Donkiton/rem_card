@@ -97,6 +97,7 @@ class LocalReplicaSync:
         sync_interval_sec: float = 2.0,
         sync_timeout_sec: float = DEFAULT_REPLICA_SYNC_TIMEOUT_SEC,
         worker_client: LocalReplicaWorkerClient | None = None,
+        local_writer_pending: Callable[[], bool] | None = None,
         role_entry_health: LocalReplicaRoleHealth | None = None,
     ):
         self.central_db_path = os.path.abspath(central_db_path)
@@ -130,6 +131,9 @@ class LocalReplicaSync:
             rotation_lock_path=self.rotation_lock_path,
             timeout_sec=self.sync_timeout_sec,
         )
+        self._local_writer_pending = local_writer_pending
+        if local_writer_pending is not None:
+            self._worker_client.local_writer_pending = local_writer_pending
         self._role_entry_health = role_entry_health
         self._role_entry_attempt_pending = role_entry_health is not None
 
@@ -148,6 +152,8 @@ class LocalReplicaSync:
         phase_key = f"{socket.gethostname()}:{self.local_db_path}"
         phase = int(hashlib.sha256(phase_key.encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF
         self._poll_phase_sec = phase * min(0.25, self.sync_interval_sec * 0.1)
+        self._writer_cooldown_sec = 3.0 + phase * 2.0
+        self._writer_resume_at = 0.0
 
     def start(self) -> None:
         os.makedirs(os.path.dirname(self.local_db_path), exist_ok=True)
@@ -352,6 +358,8 @@ class LocalReplicaSync:
         started = time.perf_counter()
         temp_path = self._build_temp_path()
         try:
+            if self._local_writer_pending and self._local_writer_pending():
+                raise LocalReplicaWriterBusy()
             local_state = self._read_local_state()
             response = self._worker_client.sync(
                 local_state=local_state,
@@ -428,6 +436,8 @@ class LocalReplicaSync:
                 LocalReplicaSourceBusy: "writer_busy",
             }[type(exc)]
             with self._lock:
+                if reason == "writer_busy":
+                    self._writer_resume_at = time.monotonic() + self._writer_cooldown_sec
                 # A competing snapshot or clinical write is expected with two
                 # clients. It must not degrade a healthy replica or erase a
                 # preceding real failure before a successful sync recovers it.
@@ -637,6 +647,9 @@ class LocalReplicaSync:
                 if self._stop_evt.wait(cooldown):
                     return
                 self._fast_sync_evt.clear()
+            # A fast refresh cannot override the post-writer quiet period.
+            if self._stop_evt.wait(max(0.0, self._writer_resume_at - time.monotonic())):
+                return
             started = time.monotonic()
             self.sync_once()
             self._last_attempt_finished = time.monotonic()

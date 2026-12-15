@@ -158,6 +158,24 @@ class LocalReplicaSyncTest(unittest.TestCase):
             self.replica.stop()
         self._tmp.cleanup()
 
+    def test_queued_writer_defers_even_fast_sync_and_retains_previous_replica(self):
+        worker = Mock()
+        replica = LocalReplicaSync(
+            central_db_path=str(self.central_path), local_db_path=str(self.local_path),
+            worker_client=worker, local_writer_pending=lambda: True,
+        )
+        with patch("rem_card.app.local_replica_sync.time.monotonic", return_value=100.0):
+            self.assertFalse(replica.sync_once())
+            worker.sync.assert_not_called()
+            self.assertEqual(replica.consecutive_failures, 0)
+            self.assertEqual(replica.last_sync_error_class, "LocalReplicaWriterBusy")
+            self.assertTrue(103.0 <= replica._writer_resume_at <= 105.0)
+            replica.trigger_fast_sync()
+            with patch.object(replica._stop_evt, "wait", side_effect=[False, True]) as wait:
+                replica._worker()
+            self.assertAlmostEqual(wait.call_args.args[0], replica._writer_resume_at - 100.0)
+            worker.sync.assert_not_called()
+
     def test_replica_sync_timeout_defaults_to_thirty_seconds_and_caps_at_ninety(self):
         self.assertEqual(DEFAULT_REPLICA_SYNC_TIMEOUT_SEC, 30.0)
         client = LocalReplicaWorkerClient(

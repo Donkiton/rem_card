@@ -1,4 +1,4 @@
-"""Schema 29 advances only the mandatory release contract of a healthy 28 DB."""
+"""Upgrade a healthy 28 DB without rebuilding clinical storage."""
 from __future__ import annotations
 
 import json
@@ -20,6 +20,9 @@ def database_28(tmp_path, monkeypatch):
     path = tmp_path / "medical.db"
     connection = sqlite3.connect(path)
     schema.ensure_unified_schema(connection)
+    for name in schema.AUDIT_HISTORY_TRIGGERS:
+        connection.execute(f'DROP TRIGGER "{name}"')
+    connection.execute("DELETE FROM meta WHERE key IN ('audit_history_generation','audit_history_max_id')")
     connection.execute("DELETE FROM schema_migrations WHERE version > 28")
     connection.execute("UPDATE meta SET value=28 WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,))
     connection.execute("INSERT INTO patients(full_name) VALUES ('synthetic release migration')")
@@ -47,7 +50,7 @@ def _clinical_content(connection):
     return {table: connection.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall() for table in tables}
 
 
-def test_schema_28_upgrade_changes_only_metadata_after_verified_backup(database_28):
+def test_schema_28_upgrade_adds_only_audit_tracking_and_metadata_after_verified_backup(database_28):
     connection, policy, kwargs = database_28
     before = _clinical_content(connection)
     objects = connection.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
@@ -57,11 +60,13 @@ def test_schema_28_upgrade_changes_only_metadata_after_verified_backup(database_
     connection.set_trace_callback(None)
     assert result.migrated and result.policy_updated
     assert schema.is_unified_schema_ready(connection)
-    assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (29,)
-    assert connection.execute("SELECT value FROM meta WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,)).fetchone() == (29,)
+    assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (30,)
+    assert connection.execute("SELECT value FROM meta WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,)).fetchone() == (30,)
     assert _clinical_content(connection) == before
-    assert connection.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall() == objects
-    assert not any(sql.lstrip().upper().startswith(("CREATE ", "ALTER ", "DROP ", "VACUUM")) for sql in statements)
+    upgraded = connection.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+    assert [row for row in upgraded if row[1] not in schema.AUDIT_HISTORY_TRIGGERS] == objects
+    assert len(upgraded) == len(objects) + 3
+    assert not any(sql.lstrip().upper().startswith(("CREATE TABLE", "ALTER ", "DROP ", "VACUUM")) for sql in statements)
     persisted_policy = json.loads(policy.read_text(encoding="utf-8"))
     assert persisted_policy["min_client_version"] == "5.1.15"
     assert persisted_policy["custom"] is True
@@ -86,7 +91,7 @@ def test_failed_metadata_upgrade_rolls_back_and_preserves_old_backup(database_28
 
     def fail_after_marker(conn, key, value):
         original(conn, key, value)
-        if key == schema.SCHEMA_FASTPATH_META_KEY and value == 29:
+        if key == schema.SCHEMA_FASTPATH_META_KEY and value == 30:
             raise sqlite3.OperationalError("synthetic metadata failure")
 
     monkeypatch.setattr(schema, "_set_meta_int_value", fail_after_marker)

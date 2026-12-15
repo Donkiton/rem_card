@@ -14,13 +14,15 @@ from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
-from time import monotonic
+from time import monotonic, perf_counter, sleep
 
 from rem_card.app.clinical_write_journal import database_generation, protect_bytes, unprotect_bytes, unprotect_payload
 from rem_card.app.db_access_classifier import classify_database_access
 from rem_card.app.logger import logger
 from rem_card.app.write_operation_diagnostics import transaction_body_step, safe_write_metric, write_diagnostic_fields
-from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded, SQLiteBeginBusyError, db_writer_busy
+from rem_card.app.sqlite_shared import (
+    QueuedWriteDeadlineExceeded, SQLiteBeginBusyError, clinical_writer_intent, db_writer_busy,
+)
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.data.dto import lab_orders_dto, procedures_dto, remcard_dto
 from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError
@@ -362,6 +364,11 @@ class ClinicalWriteCoordinator:
                 self._retryable_pending.discard(operation_id)
             return removed
 
+    def _standard_clinical_budget(self, options):
+        return (self.role in {"doctor", "nurse"} and not options.get("interactive")
+                and options.get("write_deadline_monotonic") is None
+                and options.get("write_budget_ms", 10000) == 10000)
+
     def _run_against_current_database(self, row: dict, operation, *, clinical_transaction=False):
         def guarded(cursor):
             if row["generation"] != database_generation(self.db.db_path):
@@ -372,10 +379,20 @@ class ClinicalWriteCoordinator:
         options.setdefault("write_budget_ms", 10000)
         if clinical_transaction:
             options["clinical_transaction"] = True
+            if self._standard_clinical_budget(options):
+                # Include the advisory SMB call in the same access budget.
+                started = perf_counter()
+                options["write_deadline_monotonic"] = started + 10.0
+                options["clinical_body_budget_ms"] = 11000
+                options["clinical_attempt_deadline"] = started + 15.0
             begin_timeouts = options.get("begin_busy_timeouts_ms", {})
             if row["description"].startswith("status_outcome:") and "status_outcome_details" in begin_timeouts:
                 options["begin_busy_timeouts_ms"] = {**begin_timeouts, row["description"]: begin_timeouts["status_outcome_details"]}
-        return self.db.run_write_operation(guarded, source=row["description"], write_options=options)
+        # No network access on the GUI thread. Announce after durable intake,
+        # before the central I/O mutex. Only the exclusive lock permits writes.
+        path = getattr(self.db, "medical_db_lock_path", None) if clinical_transaction else None
+        with clinical_writer_intent(path):
+            return self.db.run_write_operation(guarded, source=row["description"], write_options=options)
 
     @staticmethod
     def _has_receipt(cursor, operation_id: str) -> bool:
@@ -537,6 +554,23 @@ class ClinicalWriteCoordinator:
                 kwargs["deleted_order_ids"] = ()
         return target, method, args, kwargs
 
+    def _apply_with_retry(self, row):
+        # Re-decode the frozen command on retry. Do not retain mutable DTOs or
+        # replay the queue callback. _execute checks generation and receipt first.
+        options = self.db._current_thread_write_metadata()
+        if not self._standard_clinical_budget(options):
+            return self._execute(row)
+        try:
+            return self._execute(row)
+        except QueuedWriteDeadlineExceeded as exc:
+            if (exc.database_outcome not in {"rolled_back", "not_started"}
+                    or getattr(exc, "outcome_unknown", False) or self.terminal_state(exc) != "failed"):
+                raise
+            safe_write_metric("clinical_write_deadline_retry", 1, role=self.role,
+                              operation_id=row["operation_id"], database_outcome=exc.database_outcome)
+        sleep(0.35)
+        return self._execute(row)
+
     def apply(self, operation_id: str):
         try:
             rows = self.journal.read(operation_id)
@@ -546,7 +580,7 @@ class ClinicalWriteCoordinator:
             if is_retryable_clinical_failure(exc):
                 raise ClinicalJournalBusy("Локальный журнал RemCard занят.") from exc
             raise
-        result = self._execute(rows[0])
+        result = self._apply_with_retry(rows[0])
         with self._active_lock:
             self._active.discard(operation_id)
         return result

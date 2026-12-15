@@ -16,7 +16,9 @@ from typing import Any
 
 from rem_card.app.db_lifecycle import DB_CYCLE_META_KEY
 from rem_card.app.db_wait_diagnostics import observe, observed_call, mark_stage, current_operation, bind_connection
-from rem_card.app.sqlite_shared import FileWriteLock, configure_connection, db_writer_busy, describe_sqlite_lock_holder
+from rem_card.app.sqlite_shared import (
+    FileWriteLock, configure_connection, describe_sqlite_lock_holder, replica_writer_busy as db_writer_busy,
+)
 from rem_card.app.connection_diagnostics import connection_observation, connection_phase
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.replica_copy_diagnostics import current_copy, observed_copy
@@ -921,6 +923,7 @@ class LocalReplicaWorkerClient:
         self._cleanup_pipe = None
         self._cleanup_required_pid: int | None = None
         self._cleanup_completed_pid: int | None = None
+        self.local_writer_pending: Callable[[], bool] | None = None
 
     def _ensure_started(self) -> None:
         with self._state_lock:
@@ -1267,6 +1270,7 @@ class LocalReplicaWorkerClient:
                         ),
                     }
                 )
+                writer_since = None
                 while True:
                     if self._closing.is_set():
                         stopped = self._terminate()
@@ -1281,6 +1285,18 @@ class LocalReplicaWorkerClient:
                             effective_timeout,
                             stage=last_stage,
                         )
+                    # A blocked SMB read cannot run SQLite's progress handler.
+                    # Give the child time to yield cleanly, then fence and reap
+                    # only a still-reading private worker, never a published DB.
+                    if (last_stage in {"delta_collect", "backup"} and self.local_writer_pending
+                            and self.local_writer_pending()):
+                        writer_since = writer_since or time.monotonic()
+                        if time.monotonic() - writer_since >= 0.5:
+                            self._record_interruption(sync_id, last_stage, effective_timeout, "writer_busy")
+                            self._terminate()
+                            raise LocalReplicaWriterBusy()
+                    else:
+                        writer_since = None
                     if not pipe.poll(min(remaining, WORKER_POLL_SLICE_SEC)):
                         continue
                     # A stream of progress messages must not move the hard

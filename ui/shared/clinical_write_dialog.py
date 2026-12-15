@@ -1,6 +1,7 @@
 from PySide6.QtCore import QTimer
 from shiboken6 import isValid
 
+from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
 from rem_card.services.clinical_write import (
     ClinicalJournalBusy, ClinicalOrderDependencyPending, is_retryable_clinical_failure,
 )
@@ -63,7 +64,12 @@ def show_clinical_write_failure(parent, error, *, message, refresh=None, retry=N
         return
 
     if is_retryable_clinical_failure(error) and retry is not None:
-        hint = str(error) if isinstance(error, (ClinicalOrderDependencyPending, ClinicalJournalBusy)) else "База данных занята."
+        if isinstance(error, (ClinicalOrderDependencyPending, ClinicalJournalBusy)):
+            hint = str(error)
+        elif isinstance(error, QueuedWriteDeadlineExceeded):
+            hint = "Истекло время ожидания записи. Можно повторить попытку."
+        else:
+            hint = "База данных занята."
         response = CustomMessageBox.warning_with_actions(
             parent, "Не удалось сохранить", f"{message}\n\n{hint}",
             [("Повторить запись", CustomMessageBox.Retry), ("Отменить", CustomMessageBox.Cancel)],

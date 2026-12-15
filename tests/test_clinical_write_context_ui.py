@@ -674,3 +674,22 @@ def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed
         assert refreshed_revisions == [1]
         assert row is not None and tuple(row) == ("Свежая версия", 1)
         assert warnings == [("Данные изменились", [("Обновить", CustomMessageBox.Ok)])]
+
+
+def test_balance_timeout_explains_deadline_without_claiming_another_writer(app, monkeypatch):
+    from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
+    from rem_card.ui.shared.clinical_write_dialog import show_clinical_write_failure
+
+    messages, retries = [], []
+
+    def respond(_parent, _title, text, _actions):
+        messages.append(text)
+        return CustomMessageBox.Retry
+
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", respond)
+    error = QueuedWriteDeadlineExceeded.before_transaction("file_lock_timeout")
+    show_clinical_write_failure(None, error, message="Не удалось сохранить данные баланса.",
+                                retry=lambda: retries.append(True))
+    assert retries == [True]
+    assert "Истекло время ожидания записи" in messages[0]
+    assert "занята" not in messages[0] and "file_lock_timeout" not in messages[0]

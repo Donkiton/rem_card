@@ -488,3 +488,55 @@ def test_reverted_nurse_mark_never_emits_success(nurse_mark_database, monkeypatc
     assert conn.execute("SELECT version FROM administrations").fetchone()[0] == 0
     assert not any("mark set to" in line for line in messages)
     assert any("pending commit" in line for line in messages)
+
+
+def test_persistent_lock_creates_directory_only_if_missing(tmp_path, monkeypatch):
+    folder = tmp_path / "new"
+    lock = shared.FileWriteLock(str(folder / "db.lock"))
+    assert lock.acquire("test", "first")
+    assert lock.release()
+    monkeypatch.setattr(lock, "_ensure_directory", lambda: pytest.fail("redundant mkdir"))
+    assert lock.acquire("test", "second")
+    assert lock.release()
+
+
+@pytest.mark.skipif(shared.os.name != "nt", reason="Windows range locks")
+def test_pending_clinical_writers_yield_replica_without_claiming_commit_lock(tmp_path):
+    path = str(tmp_path / "db.lock")
+    lock = shared.FileWriteLock(path)
+    with shared.clinical_writer_intent(path):
+        with shared.clinical_writer_intent(path):
+            assert not shared.db_writer_busy(path)
+            assert shared.replica_writer_busy(path)
+            assert lock.acquire("clinical", "write")
+            assert shared.db_writer_busy(path)
+            assert lock.release()
+        assert shared.replica_writer_busy(path)
+    assert not shared.replica_writer_busy(path)
+
+
+@pytest.mark.parametrize("wait,body,expected", [(4.25, 7.78, "committed"), (12.73, 0, "not_started"),
+                                              (9.5, 6, "rolled_back"), (0.1, 11.5, "rolled_back")])
+def test_clinical_access_and_completion_budgets(database, file_lock_observations, monkeypatch, wait, body, expected):
+    connection, controller = database
+    advance, _ = file_lock_observations
+    acquire = controller.lock.acquire
+
+    def slow_acquire(*args, **kwargs):
+        advance(wait)
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(controller.lock, "acquire", slow_acquire)
+    options = dict(clinical_transaction=True, write_budget_ms=10000,
+                   clinical_body_budget_ms=11000, clinical_attempt_deadline=15.0)
+    try:
+        with controller.transaction(connection, write_options=options) as cursor:
+            assert expected != "not_started"
+            cursor.execute("INSERT INTO marks VALUES ('once')")
+            advance(body)
+        assert expected == "committed"
+    except shared.QueuedWriteDeadlineExceeded as exc:
+        assert exc.database_outcome == expected
+    assert not connection.in_transaction
+    assert not shared.db_writer_busy(controller.lock_path)
+    assert connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == int(expected == "committed")

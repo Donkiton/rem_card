@@ -531,6 +531,43 @@ def _classify_events(
     return {"tracked": tracked, "event_ids": event_ids}, None
 
 
+def _audit_history_state(conn):
+    meta = dict(conn.execute(
+        "SELECT key,value FROM meta WHERE key IN ('audit_history_generation','audit_history_max_id')"
+    ))
+    generation = meta.get("audit_history_generation")
+    maximum = meta.get("audit_history_max_id")
+    if not isinstance(generation, str) or len(generation) != 33 or not generation.startswith("g"):
+        return None
+    if type(maximum) is not int or maximum < 0:
+        return None
+    if maximum != _scalar(conn, "SELECT COALESCE(MAX(id), 0) FROM medical_audit_log"):
+        return None
+    return generation, maximum
+
+
+def _track_audit_appends(source, local, context, limit):
+    # Both reads run inside the same snapshots as the delta. meta itself is
+    # reconciled normally and applied atomically with the new audit rows.
+    from rem_card.app.unified_db_schema import AUDIT_HISTORY_TRIGGERS
+
+    triggers = {name: sql for kind, name, table, sql in context["source_contract"]
+                if kind == "trigger" and table == "medical_audit_log"}
+    if any(triggers.get(name) != sql for name, sql in AUDIT_HISTORY_TRIGGERS.items()):
+        return
+    before, after = _audit_history_state(local), _audit_history_state(source)
+    if not before or not after or before[0] != after[0] or before[1] > after[1]:
+        return
+    # Retain the normal payload and row guards even for sparse integer IDs.
+    rows = source.execute(
+        "SELECT id FROM medical_audit_log WHERE id > ? ORDER BY id LIMIT ?", (before[1], limit + 1)
+    ).fetchall()
+    if len(rows) > limit:
+        return
+    context["tracked"].add("medical_audit_log")
+    context["event_ids"]["medical_audit_log"] = {row[0] for row in rows}
+
+
 def _prepare_collection(
     source_conn: sqlite3.Connection,
     local_conn: sqlite3.Connection,
@@ -558,6 +595,8 @@ def _prepare_collection(
     context["event_rows"] = events
     context["event_estimated_bytes"] = event_bytes
     context["table_names"] = table_names
+    if "medical_audit_log" in table_names:
+        _track_audit_appends(source_conn, local_conn, context, max_events)
     return context, None
 
 
