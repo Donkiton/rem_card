@@ -3467,17 +3467,20 @@ class LocalWriteQueue:
 
     def shutdown(self, timeout: float = 1.0) -> bool:
         with self._accepting_lock:
-            if not self._accepting:
-                return not self._thread.is_alive()
-            self._accepting = False
+            if self._accepting:
+                self._accepting = False
+                self._queue.put(
+                    QueuedWriteTask(
+                        func=lambda: None,
+                        description=self._SHUTDOWN_TASK_DESCRIPTION,
+                        retryable=False,
+                    )
+                )
 
-        self._queue.put(
-            QueuedWriteTask(
-                func=lambda: None,
-                description=self._SHUTDOWN_TASK_DESCRIPTION,
-                retryable=False,
-            )
-        )
+        # Send the stop marker once, but let each caller wait for the worker
+        # to finish callbacks and exit after an earlier shutdown timed out.
+        if threading.current_thread() is self._thread:
+            return False
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             self.logger.warning(

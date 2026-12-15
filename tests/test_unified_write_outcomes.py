@@ -299,6 +299,33 @@ class UnifiedWriteOutcomeTest(unittest.TestCase):
             setattr(self, attr, patcher.start())
             self.addCleanup(patcher.stop)
 
+    def test_repeated_shutdown_waits_for_worker_after_first_timeout(self):
+        queue = LocalWriteQueue()
+        started = threading.Event()
+        release = threading.Event()
+        join = queue._thread.join
+
+        def operation():
+            started.set()
+            release.wait(5.0)
+
+        def finish_during_join(timeout):
+            release.set()
+            join(timeout)
+
+        try:
+            queue.submit(operation, "pending")
+            self.assertTrue(started.wait(1.0))
+            self.assertFalse(queue.shutdown(timeout=0))
+            self.assertFalse(queue.is_accepting())
+            # Keep the worker active until the second call actually waits.
+            with patch.object(queue._thread, "join", side_effect=finish_during_join):
+                self.assertTrue(queue.shutdown(timeout=1.0))
+            self.assertEqual(queue.pending_count(), 0)
+        finally:
+            release.set()
+            join(1.0)
+
     def test_late_queued_success_resolves_pending_after_shutdown_timeout(self):
         service = _service_harness()
         started = threading.Event()
