@@ -1314,6 +1314,12 @@ class LocalReplicaSyncTest(unittest.TestCase):
             snapshot_lease_id="doctor",
             timeout_sec=3.0,
         )
+        # On Windows two exclusive writer-intent probes can block each other
+        # before either client reaches the shared snapshot gate.
+        doctor_dir = self.root / "doctor"
+        doctor_dir.mkdir()
+        second.writer_lock_path = str(doctor_dir / "db.lock")
+        self.assertEqual(first.snapshot_gate_path, second.snapshot_gate_path)
         gate_path = Path(first.snapshot_gate_path)
         gate_path.parent.mkdir(parents=True, exist_ok=True)
         gate_payload = {
