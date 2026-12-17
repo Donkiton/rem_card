@@ -428,6 +428,38 @@ class VentilationDAO:
             (at_time.isoformat(), at_time.isoformat(), case_id),
         )
 
+    def move_outcome_closure(self, cursor, admission_id: int, old_time: datetime, new_time: datetime):
+        """Переносим только автоматическое завершение последнего случая при этом исходе."""
+        case = cursor.execute(
+            """SELECT id, end_time FROM ivl_episodes WHERE admission_id = ?
+               ORDER BY DATETIME(start_time) DESC, id DESC LIMIT 1""",
+            (admission_id,),
+        ).fetchone()
+        if not case or self._parse_dt(case["end_time"]) != old_time:
+            return
+        event = cursor.execute(
+            """SELECT id FROM clinical_events
+               WHERE admission_id = ? AND ivl_episode_id = ? AND event_type = 'EXTUBATION'
+                 AND author = 'SYSTEM_OUTCOME' AND timestamp = ?""",
+            (admission_id, case["id"], old_time.isoformat()),
+        ).fetchone()
+        if not event:
+            return
+        cursor.execute(
+            """UPDATE clinical_events SET timestamp = ?, revision = COALESCE(revision, 0) + 1
+               WHERE id = ?""",
+            (new_time.isoformat(), event["id"]),
+        )
+        self.set_case_end_time(cursor, case["id"], new_time)
+        # У предыдущей трубки могла быть замена в ту же минуту.
+        tube_id = self.get_latest_tube_id(cursor, case["id"])
+        if tube_id is not None:
+            cursor.execute(
+                """UPDATE devices SET removal_date = ?, replacement_time = ?
+                   WHERE id = ? AND removal_date = ?""",
+                (new_time.isoformat(), new_time.isoformat(), tube_id, old_time.isoformat()),
+            )
+
     def move_tube_closure_time(self, cursor, case_id: int, from_time: datetime, to_time: datetime):
         cursor.execute(
             """

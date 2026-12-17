@@ -7,7 +7,9 @@ from ..dto.remcard_dto import PatientStatus, PatientStatusEventDTO
 from rem_card.app.db_availability import DatabaseUnavailableError
 from rem_card.app.logger import logger
 from rem_card.app.sqlite_shared import SQLiteBeginBusyError, SQLiteTransactionCleanupError
+from rem_card.services.clinical_write import ClinicalWriteRejected
 from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError, DATA_CONFLICT_MESSAGE, assert_revision_matches
+from .ventilation_dao import VentilationDAO
 from .sync_cursor import is_cursor_newer, make_sync_cursor, normalize_sync_cursor
 
 CVC_OUTCOME_STATUS_BY_PATIENT_STATUS = {
@@ -431,6 +433,17 @@ class PatientStatusDAO:
 
         procedure_status, catheter_status = status_pair
         procedure_ids = self._active_cvc_outcome_candidate_ids(cursor, admission_id)
+        self._close_outcome_catheters(
+            cursor, procedure_ids, procedure_status, catheter_status, event_time_str, now_str, user_id or "SYSTEM",
+        )
+        if procedure_ids:
+            logger.info(
+                "[StatusDAO] Admission %s: auto-closed %s active CVC catheter(s) as %s",
+                admission_id, len(procedure_ids), procedure_status,
+            )
+
+    @staticmethod
+    def _close_outcome_catheters(cursor, procedure_ids, procedure_status, catheter_status, event_time_str, now_str, user_id):
         if not procedure_ids:
             return
 
@@ -444,12 +457,12 @@ class PatientStatusDAO:
                     WHEN started_at IS NULL THEN duration_minutes
                     ELSE CAST(MAX(0, ROUND((julianday(?) - julianday(started_at)) * 24.0 * 60.0)) AS INTEGER)
                 END,
-                updated_by = ?,
+                updated_by = COALESCE(?, updated_by),
                 updated_at = ?,
                 revision = COALESCE(revision, 0) + 1
             WHERE id IN ({placeholders})
             """,
-            (procedure_status, event_time_str, event_time_str, user_id or "SYSTEM", now_str, *procedure_ids),
+            (procedure_status, event_time_str, event_time_str, user_id, now_str, *procedure_ids),
         )
         cursor.execute(
             f"""
@@ -461,12 +474,24 @@ class PatientStatusDAO:
             """,
             (catheter_status, event_time_str, *procedure_ids),
         )
-        logger.info(
-            "[StatusDAO] Admission %s: auto-closed %s active CVC catheter(s) as %s",
-            admission_id,
-            len(procedure_ids),
-            procedure_status,
+
+    @staticmethod
+    def _outcome_catheters(cursor, admission_id, status_pair):
+        cursor.execute(
+            """
+            SELECT p.id, p.started_at, p.finished_at, c.removed_at
+            FROM procedures p
+            JOIN procedure_cvc c ON c.procedure_id = p.id
+            WHERE p.admission_id = ?
+              AND p.procedure_type = 'CVC'
+              AND p.status = ?
+              AND COALESCE(p.is_deleted, 0) = 0
+              AND c.catheter_status = ?
+              AND COALESCE(c.removed_or_replaced, '') = ''
+            """,
+            (admission_id, *status_pair),
         )
+        return cursor.fetchall()
 
     def _restore_cvc_outcome_autoclose(
         self,
@@ -478,23 +503,7 @@ class PatientStatusDAO:
         status_pair = CVC_OUTCOME_STATUS_BY_PATIENT_STATUS.get(str(current_status or ""))
         if not status_pair:
             return
-
-        procedure_status, catheter_status = status_pair
-        cursor.execute(
-            """
-            SELECT p.id
-            FROM procedures p
-            JOIN procedure_cvc c ON c.procedure_id = p.id
-            WHERE p.admission_id = ?
-              AND p.procedure_type = 'CVC'
-              AND p.status = ?
-              AND COALESCE(p.is_deleted, 0) = 0
-              AND c.catheter_status = ?
-              AND COALESCE(c.removed_or_replaced, '') = ''
-            """,
-            (admission_id, procedure_status, catheter_status),
-        )
-        procedure_ids = [int(row["id"] if hasattr(row, "keys") else row[0]) for row in cursor.fetchall()]
+        procedure_ids = [row[0] for row in self._outcome_catheters(cursor, admission_id, status_pair)]
         if not procedure_ids:
             return
 
@@ -2126,6 +2135,115 @@ class PatientStatusDAO:
             return True
         return False
 
+    def _edited_death_details(self, admission, event_time, preceding_start):
+        raw = admission["cardiac_arrest_measures_json"]
+        details = self._safe_json_dict(raw)
+        clinical = self._parse_sqlite_dt(
+            admission["clinical_death_datetime"] or details.get("clinical_death_datetime")
+        )
+        if clinical is not None:
+            if preceding_start and clinical < preceding_start.replace(second=0, microsecond=0):
+                raise ClinicalWriteRejected("Начало предыдущего события позже клинической смерти.")
+            if event_time.replace(second=0, microsecond=0) <= clinical:
+                raise ClinicalWriteRejected("Биологическая смерть должна быть позже клинической смерти.")
+        if "biological_death_datetime" in details or "death_protocol" in details:
+            details["biological_death_datetime"] = event_time.isoformat()
+            protocol = details.get("death_protocol")
+            if isinstance(protocol, dict):
+                protocol["biological_death_date"] = event_time.strftime("%d.%m.%Y")
+                protocol["biological_death_time"] = event_time.strftime("%H:%M")
+            raw = json.dumps(details, ensure_ascii=False)
+        return clinical, raw
+
+    def _retime_outcome_catheters(self, cursor, admission_id, status, prior, event_time, now_str):
+        if prior is None:
+            return
+        status_pair = CVC_OUTCOME_STATUS_BY_PATIENT_STATUS[status]
+        ids = []
+        for row in self._outcome_catheters(cursor, admission_id, status_pair):
+            if self._parse_sqlite_dt(row["finished_at"]) != prior or self._parse_sqlite_dt(row["removed_at"]) != prior:
+                continue
+            started = self._parse_sqlite_dt(row["started_at"])
+            if started and event_time < started:
+                raise ClinicalWriteRejected("Время исхода раньше установки катетера.")
+            ids.append(row["id"])
+        self._close_outcome_catheters(cursor, ids, *status_pair, event_time.isoformat(), now_str, None)
+
+    def _sync_edited_outcome(self, cursor, admission_id, events, index, new_start, new_end, now_str):
+        current = events[index]
+        if PatientStatus(current["status"]).is_outcome():
+            if new_end or current["end_time"] or index != len(events) - 1:
+                raise ClinicalWriteRejected("Нельзя закрыть финальный исход как обычное перемещение.")
+            event, event_time = current, new_start
+            preceding_start = self._parse_sqlite_dt(events[index - 1]["start_time"]) if index else None
+            previous_changed = False
+        elif new_end and index + 1 < len(events) and PatientStatus(events[index + 1]["status"]).is_outcome():
+            event, event_time = events[index + 1], new_end
+            if event["end_time"] or index + 1 != len(events) - 1:
+                raise DataConflictError(DATA_CONFLICT_MESSAGE)
+            preceding_start = new_start
+            previous_changed = new_start != self._parse_sqlite_dt(current["start_time"])
+        else:
+            return
+        old_time = self._parse_sqlite_dt(event["start_time"])
+        if event_time == old_time and not previous_changed:
+            return
+        self._apply_outcome_time(
+            cursor, admission_id, event["status"], old_time, event_time, preceding_start, previous_changed, now_str,
+        )
+
+    def _apply_outcome_time(
+        self, cursor, admission_id, status, old_time, event_time, preceding_start, previous_changed, now_str,
+    ):
+        admission = cursor.execute(
+            """SELECT admission_datetime, outcome, transfer_datetime, death_datetime,
+                      clinical_death_datetime, cardiac_arrest_measures_json
+               FROM admissions WHERE id = ?""",
+            (admission_id,),
+        ).fetchone()
+        death = status == PatientStatus.DEAD.value
+        if not admission or admission["outcome"] != ("умер" if death else "переведен"):
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
+        if admission["transfer_datetime" if death else "death_datetime"]:
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
+        admitted = self._parse_sqlite_dt(admission["admission_datetime"])
+        if admitted and (event_time < admitted or (previous_changed and preceding_start < admitted)):
+            raise ClinicalWriteRejected("Время события не может быть раньше поступления.")
+
+        clinical = None
+        if death:
+            clinical, details = self._edited_death_details(admission, event_time, preceding_start)
+        if event_time == old_time:
+            return
+        if self._death_conflicts_with_cpr(cursor, admission_id, clinical or event_time):
+            raise ClinicalWriteRejected("Время исхода пересекается с событием СЛР.")
+
+        # Автоматические отметки ИВЛ входят в последнюю активность. Переносим их
+        # до проверки. Любой последующий отказ должен откатить всю транзакцию.
+        VentilationDAO(self.db).move_outcome_closure(cursor, admission_id, old_time, event_time)
+        latest = self.get_latest_patient_activity_datetime(admission_id, cursor=cursor)
+        if latest and event_time < latest.replace(second=0, microsecond=0):
+            raise ClinicalWriteRejected(
+                f"Время исхода раньше последней фактической записи пациента ({latest:%d.%m.%Y %H:%M})."
+            )
+
+        prior = self._parse_sqlite_dt(admission["death_datetime" if death else "transfer_datetime"])
+        self._retime_outcome_catheters(cursor, admission_id, status, prior, event_time, now_str)
+        if death:
+            cursor.execute(
+                """UPDATE admissions SET death_datetime = ?, cardiac_arrest_measures_json = ?,
+                          updated_at = ?, revision = COALESCE(revision, 0) + 1 WHERE id = ?""",
+                (event_time.isoformat(), details, now_str, admission_id),
+            )
+        else:
+            cursor.execute(
+                """UPDATE admissions SET transfer_datetime = ?, updated_at = ?,
+                          revision = COALESCE(revision, 0) + 1 WHERE id = ?""",
+                (event_time.isoformat(), now_str, admission_id),
+            )
+        if cursor.rowcount != 1:
+            raise DataConflictError(DATA_CONFLICT_MESSAGE)
+
     def update_event_bounds(
         self,
         event_id: int,
@@ -2205,25 +2323,10 @@ class PatientStatusDAO:
                     logger.info("[StatusDAO] CPR event %s bounds updated: %s - %s", event_id, new_start, new_end)
                     return True
 
-                death_start_for_update = self._death_interval_start(
-                    cursor,
-                    admission_id,
-                    exclude_event_id=event_id,
-                    fallback_dt=new_start.replace(second=0, microsecond=0),
-                )
-                if str(curr_adm["status"] or "") == PatientStatus.DEAD.value and death_start_for_update and self._death_conflicts_with_cpr(
-                    cursor,
-                    admission_id,
-                    death_start_for_update,
-                    exclude_event_id=event_id,
-                ):
-                    logger.warning("[StatusDAO] Death event update rejected: start overlaps CPR event")
-                    return False
-
                 # 2. Получаем ВСЕ события пациента в хронологическом порядке (с нужными полями)
                 cursor.execute(
                     """
-                    SELECT id, start_time, end_time
+                    SELECT id, status, start_time, end_time
                     FROM patient_status_events
                     WHERE admission_id = ?
                       AND status != ?
@@ -2256,6 +2359,9 @@ class PatientStatusDAO:
                 # ВАЛИДАЦИЯ ЛИНЕЙНОСТИ ВРЕМЕНИ КОНЦА (если передано из UI)
                 # Конец текущего события не может "схлопнуть" следующее событие
                 curr_end_raw = all_events[curr_idx]['end_time']
+                effective_end = new_end or self._parse_sqlite_dt(curr_end_raw)
+                if effective_end and new_start >= effective_end:
+                    return False
                 
                 if new_end and curr_idx < len(all_events) - 1:
                     next_ev = all_events[curr_idx + 1]
@@ -2264,6 +2370,9 @@ class PatientStatusDAO:
                         if new_end >= next_end:
                             logger.warning(f"[StatusDAO] Linear validation failed: new_end {new_end} >= next_end {next_end}")
                             return False
+
+                # Начало исхода редактируется и через конец предыдущего интервала.
+                self._sync_edited_outcome(cursor, admission_id, all_events, curr_idx, new_start, new_end, now_str)
 
                 # 4. Обновляем само событие
                 final_end = new_end.isoformat() if new_end else curr_end_raw
@@ -2294,6 +2403,9 @@ class PatientStatusDAO:
                         (new_start.isoformat(), final_end, now_str, event_id)
                     )
 
+                if cursor.rowcount != 1:
+                    raise DataConflictError(DATA_CONFLICT_MESSAGE)
+
                 # 5. КАСКАД НАЗАД
                 if curr_idx > 0:
                     prev_id = all_events[curr_idx - 1]['id']
@@ -2307,6 +2419,8 @@ class PatientStatusDAO:
                         """,
                         (new_start.isoformat(), now_str, prev_id)
                     )
+                    if cursor.rowcount != 1:
+                        raise DataConflictError(DATA_CONFLICT_MESSAGE)
 
                 # 6. КАСКАД ВПЕРЕД
                 if new_end and curr_idx < len(all_events) - 1:
@@ -2321,9 +2435,16 @@ class PatientStatusDAO:
                         """,
                         (new_end.isoformat(), now_str, next_id)
                     )
+                    if cursor.rowcount != 1:
+                        raise DataConflictError(DATA_CONFLICT_MESSAGE)
                 
                 logger.info(f"[StatusDAO] Event {event_id} bounds updated: {new_start} - {final_end}")
                 return True
+        except ClinicalWriteRejected as exc:
+            if self._propagate_clinical_failure():
+                raise
+            logger.warning("[StatusDAO] Event %s update rejected: %s", event_id, exc)
+            return False
         except DataConflictError:
             raise
         except Exception as e:
