@@ -10,7 +10,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings, QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QProgressDialog, QPushButton, QWidget  # noqa: E402
 
 from rem_card.data.dto.procedures_dto import ProcedureDTO, ProcedureType  # noqa: E402
 from rem_card.ui.procedures.procedures_panel import ProceduresPanel  # noqa: E402
@@ -340,14 +340,54 @@ def test_editor_preparation_follows_original_patient_and_can_be_cancelled(app, m
         elif outcome == "close":
             panel.close()
         elif outcome == "cancel":
-            assert _pump_until(app, task.isVisible)
-            task.canceled.emit()
+            assert _pump_until(app, panel.cancel_open_btn.isVisible)
+            panel.cancel_open_btn.click()
     finally:
         release.set()
     assert task.worker.wait(2000)
     assert _pump_until(app, lambda: panel._dialog_preparation is None and panel._refresh_worker is None)
+    assert panel.cancel_open_btn.isHidden()
     assert opened == ([(11, "Test", threading.get_ident())] if outcome == "open" else [])
     assert bool(errors) == (outcome in {"different_admission", "failure"})
+
+
+def test_slow_transfusion_open_uses_inline_cancel_without_progress_window(app, monkeypatch):
+    from rem_card.data.dto.procedures_dto import ProcedureBundle
+    from rem_card.ui.procedures import procedure_editor_dialog as editor
+
+    procedure = _procedure(13, 11)
+    procedure.procedure_type = ProcedureType.TRANSFUSION.value
+    release = threading.Event()
+    opened = []
+
+    class Service:
+        def list_procedures(self, admission):
+            return [procedure]
+
+        def get_procedure_bundle(self, procedure_id):
+            assert release.wait(5)
+            return ProcedureBundle(procedure)
+
+    monkeypatch.setattr(editor.DoctorListStore, "__init__", lambda self: None)
+    monkeypatch.setattr(editor.DoctorListStore, "load_doctors", lambda self: [])
+    monkeypatch.setattr(editor.ProcedureEditorDialog, "exec", lambda dialog: opened.append(dialog.procedure_id))
+    panel = ProceduresPanel()
+    panel.show()
+    panel.set_runtime_context(Service(), 11)
+    assert _pump_until(app, lambda: panel._refresh_worker is None)
+    actions = panel.list_widget.cellWidget(0, 4)
+    next(btn for btn in actions.findChildren(QPushButton) if btn.text() == "Открыть").click()
+    try:
+        assert _pump_until(app, lambda: panel.cancel_open_btn.isVisible() or app.activeModalWidget() is not None)
+        assert not panel.findChildren(QProgressDialog)
+        assert panel.cancel_open_btn.isVisible() and not panel.cancel_open_btn.isWindow()
+        assert not panel._is_current_action(13)
+    finally:
+        release.set()
+    assert _pump_until(app, lambda: opened and panel._refresh_worker is None)
+    assert opened == [13]
+    assert panel.cancel_open_btn.isHidden()
+    assert panel._is_current_action(13)
 
 
 def test_existing_transfusion_prefetches_once_and_preserves_manual_values(app, monkeypatch):

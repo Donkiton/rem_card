@@ -121,6 +121,9 @@ class ProceduresPanel(QWidget):
         buttons.addWidget(self.add_lp_btn)
         buttons.addWidget(self.add_transfusion_btn)
         buttons.addStretch(1)
+        self.cancel_open_btn = QPushButton("Отменить загрузку")
+        self.cancel_open_btn.hide()
+        buttons.addWidget(self.cancel_open_btn)
         body_layout.addLayout(buttons)
 
         self.list_widget = ProceduresListWidget()
@@ -350,7 +353,7 @@ class ProceduresPanel(QWidget):
         DialogPreparation.start_read(
             self, "Процедуры",
             lambda: prepare_procedure_editor(service, admission_id, procedure_id, procedure_type),
-            ready, failed,
+            ready, failed, inline_cancel=self.cancel_open_btn,
         )
 
     def _print_protocol_from_list(self, procedure_id: int):
@@ -473,6 +476,7 @@ class ProceduresPanel(QWidget):
         context = self._normalized_context()
         if (
             self._is_closing
+            or getattr(self, "_dialog_preparation", None) is not None
             or context is None
             or self._display_context_key != (id(context[0]), context[1])
             or not self.list_widget.isEnabled()
