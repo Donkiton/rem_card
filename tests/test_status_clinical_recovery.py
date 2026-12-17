@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -10,13 +11,18 @@ from rem_card.app.db_runtime_context import build_operblock_offline_runtime_cont
 from rem_card.app.operblock_schema import _apply_operblock_schema
 from rem_card.data.dao import db_manager as db_module, patient_status_dao as status_dao_module
 from rem_card.data.dao.patient_status_dao import PatientStatusDAO
-from rem_card.data.dto.remcard_dto import PatientStatus
+from rem_card.data.dao.patient_dao import PatientDAO
+from rem_card.data.dao.ventilation_dao import VentilationDAO
+from rem_card.data.dao.vitals_dao import VitalsDAO
+from rem_card.data.dto.remcard_dto import PatientStatus, VitalDTO
 from rem_card.services import operblock_handoff_service as handoff_module
 from rem_card.services import patient_status_service as status_module
-from rem_card.services.clinical_write import ClinicalWriteCoordinator
+from rem_card.services.clinical_write import ClinicalWriteCoordinator, ClinicalWriteRejected
 from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError
 from rem_card.services.data_service import DataService
 from rem_card.services.patient_status_service import PatientStatusService
+from rem_card.services.ventilation_service import VentilationService
+from rem_card.services.vital_service import VitalService
 
 
 ADMITTED = datetime(2026, 9, 6, 8)
@@ -120,6 +126,187 @@ def test_retry_movement_uses_original_time_across_shifts(movement, new_status):
 
 def timeline(dao):
     return [(event.status, event.start_time, event.end_time) for event in dao.get_events(1)]
+
+
+NOON = ADMITTED.replace(hour=12)
+CLINICAL = NOON - timedelta(minutes=45)
+
+
+def record_outcome(dao, status):
+    assert dao.change_status(1, PatientStatus.ACTIVE, event_time=ADMITTED)
+    details = {"transfer_department": "Тест"}
+    if status == PatientStatus.DEAD:
+        details = {
+            "clinical_death_datetime": CLINICAL,
+            "cardiac_arrest_cause": "Тест",
+            "cardiac_arrest_measures_json": json.dumps({
+                "outcome_type": "biological_death",
+                "biological_death_datetime": NOON.isoformat(),
+                "clinical_death_datetime": CLINICAL.isoformat(),
+                "death_protocol": {"biological_death_time": "12:00", "doctor": "Тест"},
+            }),
+        }
+    assert dao.change_status_with_outcome_details(1, status, NOON, admission_details=details)
+
+
+@pytest.mark.parametrize("status", [PatientStatus.TRANSFERRED, PatientStatus.DEAD])
+@pytest.mark.parametrize("indirect", [False, True])
+@pytest.mark.parametrize("minutes", [-30, 60])
+def test_outcome_edit_moves_both_boundaries_and_vital_limit(movement, status, indirect, minutes):
+    db, dao, open_station, _ = movement
+    record_outcome(dao, status)
+    original_clinical = db.fetch_one_remcard("SELECT clinical_death_datetime FROM admissions WHERE id=1")[0]
+    active, final = dao.get_events(1)
+    edited = active if indirect else final
+    new = NOON + timedelta(minutes=minutes)
+    service, _ = open_station()
+    service.enqueue_update_event_bounds(
+        edited.id, ADMITTED if indirect else new, new if indirect else None, "Изменено",
+        expected_revision=edited.revision,
+    )
+    service, coordinator = open_station()
+    assert retry_from_journal(db, coordinator)
+    assert timeline(dao) == [(PatientStatus.ACTIVE, ADMITTED, new), (status, new, None)]
+    row = db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1")
+    assert row["revision"] == 2
+    if status == PatientStatus.TRANSFERRED:
+        assert row["transfer_datetime"] == new.isoformat() and row["death_datetime"] is None
+        assert row["transfer_department"] == "Тест"
+    else:
+        assert row["death_datetime"] == new.isoformat() and row["transfer_datetime"] is None
+        assert row["clinical_death_datetime"] == original_clinical
+        assert datetime.fromisoformat(original_clinical) == CLINICAL
+        assert row["cardiac_arrest_cause"] == "Тест"
+        details = json.loads(row["cardiac_arrest_measures_json"])
+        assert details["clinical_death_datetime"] == CLINICAL.isoformat()
+        assert details["biological_death_datetime"] == new.isoformat()
+        assert details["death_protocol"] == {
+            "biological_death_date": new.strftime("%d.%m.%Y"),
+            "biological_death_time": new.strftime("%H:%M"), "doctor": "Тест",
+        }
+    patients = PatientDAO(db)
+    assert patients.get_next_outcome_bed_release_at() == new + timedelta(minutes=30)
+    vitals = VitalService(VitalsDAO(db), patients, service)
+    assert vitals.get_effective_bounds(1, ADMITTED) == (ADMITTED, new)
+    allowed = NOON + timedelta(minutes=30) if minutes > 0 else new
+    vitals.add_vital_from_card(VitalDTO(None, 1, allowed, pulse=75), ADMITTED, force=False, allow_inactive=False)
+    assert vitals.validate_timestamp(1, new, ADMITTED)[0]
+    with pytest.raises(ValueError, match=new.strftime("%H:%M")):
+        vitals.add_vital_from_card(VitalDTO(None, 1, new + timedelta(minutes=1), pulse=75),
+                                   ADMITTED, force=True, allow_inactive=True)
+    assert db.fetch_one_remcard("SELECT COUNT(*) FROM vitals")[0] == 1
+
+
+@pytest.mark.parametrize("status", [PatientStatus.TRANSFERRED, PatientStatus.DEAD])
+@pytest.mark.parametrize("indirect", [False, True])
+def test_outcome_edit_rechecks_newer_vital_before_commit(movement, status, indirect):
+    db, dao, open_station, _ = movement
+    record_outcome(dao, status)
+    events = dao.get_events(1)
+    before = tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1"))
+    earlier = NOON - timedelta(minutes=20)
+    edited = events[0 if indirect else 1]
+    service, _ = open_station()
+    service.enqueue_update_event_bounds(
+        edited.id, ADMITTED if indirect else earlier, earlier if indirect else None,
+        "Не сохранять", expected_revision=edited.revision,
+    )
+    with db.remcard_transaction() as cursor:
+        cursor.execute("INSERT INTO vitals(admission_id, datetime, pulse) VALUES(1, ?, 72)",
+                       ((NOON - timedelta(minutes=10)).isoformat(),))
+    _, reopened = open_station()
+    with pytest.raises(ClinicalWriteRejected, match="последней фактической записи"):
+        retry_from_journal(db, reopened)
+    assert dao.get_events(1) == events
+    assert tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1")) == before
+    assert db.fetch_one_remcard("SELECT COUNT(*) FROM runtime_write_receipts")[0] == 0
+
+
+def test_outcome_edit_preserves_clinical_death_and_comment_only_edit_skips_admission(movement):
+    db, dao, _, _ = movement
+    record_outcome(dao, PatientStatus.DEAD)
+    active, final = dao.get_events(1)
+    before = tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1"))
+    assert not dao.update_event_bounds(active.id, ADMITTED, CLINICAL)
+    assert not dao.update_event_bounds(final.id, CLINICAL - timedelta(minutes=1), None)
+    assert dao.get_events(1) == [active, final]
+    assert dao.update_event_bounds(final.id, NOON, None, "Только комментарий")
+    assert tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1")) == before
+
+
+def test_ordinary_event_edit_does_not_change_admission(movement):
+    db, dao, _, _ = movement
+    assert dao.change_status(1, PatientStatus.ACTIVE, event_time=ADMITTED)
+    assert dao.change_status(1, PatientStatus.OUT, event_time=NOON)
+    active, out = dao.get_events(1)
+    before = tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1"))
+    assert dao.update_event_bounds(active.id, ADMITTED, NOON + timedelta(minutes=10))
+    assert dao.get_event_by_id(out.id).start_time == NOON + timedelta(minutes=10)
+    assert tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1")) == before
+
+
+def test_cascade_failure_after_admission_update_rolls_back_whole_edit(movement):
+    db, dao, _, _ = movement
+    record_outcome(dao, PatientStatus.TRANSFERRED)
+    events = dao.get_events(1)
+    before = tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1"))
+    with db.remcard_transaction() as cursor:
+        cursor.execute("""
+            CREATE TRIGGER ignore_final_change BEFORE UPDATE ON patient_status_events
+            WHEN OLD.status = 'TRANSFERRED' BEGIN SELECT RAISE(IGNORE); END
+        """)
+    with pytest.raises(DataConflictError):
+        dao.update_event_bounds(events[0].id, ADMITTED, NOON + timedelta(minutes=10), "Не сохранять")
+    assert dao.get_events(1) == events
+    assert tuple(db.fetch_one_remcard("SELECT * FROM admissions WHERE id=1")) == before
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_outcome_edit_does_not_move_manual_extubation_or_coincident_tube_replacement(movement, automatic):
+    db, dao, _, _ = movement
+    vent = VentilationService(VentilationDAO(db))
+    case = vent.create_case(1, start_time=ADMITTED + timedelta(minutes=10), initial_mode="CPAP")
+    vent.replace_tube(case.id, replacement_time=NOON)
+    if not automatic:
+        vent.close_case(case.id, end_time=NOON)
+    record_outcome(dao, PatientStatus.TRANSFERRED)
+    if automatic:
+        vent.sync_outcome_status(1, status_value="TRANSFERRED", status_time=NOON)
+    later = NOON + timedelta(minutes=20)
+    assert dao.update_event_bounds(dao.get_active_event(1).id, later, None)
+    expected_end = later if automatic else NOON
+    assert vent.get_latest_case(1).end_time == expected_end
+    first, last = db.fetch_all_remcard("SELECT insertion_date, removal_date FROM devices ORDER BY id")
+    assert first["removal_date"] == last["insertion_date"] == NOON.isoformat()
+    assert last["removal_date"] == expected_end.isoformat()
+
+
+def test_edit_moves_only_automatic_closures_and_rolls_them_back_on_rejection(movement):
+    db, dao, _, _ = movement
+    vent = VentilationService(VentilationDAO(db))
+    case = vent.create_case(1, start_time=ADMITTED + timedelta(minutes=10), initial_mode="CPAP")
+    with db.remcard_transaction() as cursor:
+        cursor.execute("INSERT INTO procedures(admission_id, procedure_type, status, started_at) "
+                       "VALUES(1,'CVC','active',?)", (ADMITTED.isoformat(),))
+        cursor.execute("INSERT INTO procedure_cvc(procedure_id, catheter_status) VALUES(?, 'active')",
+                       (cursor.lastrowid,))
+    record_outcome(dao, PatientStatus.TRANSFERRED)
+    vent.sync_outcome_status(1, status_value="TRANSFERRED", status_time=NOON)
+    active, final = dao.get_events(1)
+    earlier = NOON - timedelta(minutes=20)
+    assert dao.update_event_bounds(active.id, ADMITTED, earlier)
+    assert vent.get_latest_case(1).end_time == earlier
+    assert vent.get_case_events(case.id)[-1].timestamp == earlier
+    assert db.fetch_one_remcard("SELECT removal_date FROM devices")[0] == earlier.isoformat()
+    assert tuple(db.fetch_one_remcard(
+        "SELECT finished_at, removed_at, duration_minutes FROM procedures JOIN procedure_cvc ON id=procedure_id"
+    )) == (earlier.isoformat(), earlier.isoformat(), 220)
+    with db.remcard_transaction() as cursor:
+        cursor.execute("INSERT INTO vitals(admission_id, datetime, pulse) VALUES(1, ?, 72)", (earlier.isoformat(),))
+    assert not dao.update_event_bounds(final.id, earlier - timedelta(minutes=10), None)
+    assert vent.get_latest_case(1).end_time == earlier
+    assert vent.get_case_events(case.id)[-1].timestamp == earlier
+    assert db.fetch_one_remcard("SELECT removal_date FROM devices")[0] == earlier.isoformat()
 
 
 def test_handoff_does_not_close_status_before_it_started_within_the_same_minute(movement):

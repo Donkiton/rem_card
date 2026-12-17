@@ -546,17 +546,14 @@ class PatientStatusService:
         expected_revision: Optional[int] = None,
     ) -> bool:
         """РћР±РЅРѕРІР»РµРЅРёРµ РіСЂР°РЅРёС† СЃРѕР±С‹С‚РёСЏ С‡РµСЂРµР· DAO."""
-        event = self.status_dao.get_event_by_id(event_id)
-        ok = self.status_dao.update_event_bounds(
+        # Автозавершение ИВЛ переносится на том же курсоре до проверки фактических записей.
+        return self.status_dao.update_event_bounds(
             event_id,
             new_start,
             new_end,
             new_reason,
             expected_revision=expected_revision,
         )
-        if ok and event:
-            self._sync_ventilation_for_admission(event.admission_id)
-        return ok
 
     def _sync_ventilation_for_admission(self, admission_id: int):
         if not self.ventilation_service:

@@ -14,6 +14,7 @@ from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import PatientStatus
 from rem_card.services.concurrency import DataConflictError, EXPECTED_ABSENT
 from rem_card.services.patient_status_service import transfer_error_message
+from rem_card.services.shift_service import ShiftService
 from rem_card.ui.rem_card_sectors.s_print.movement import movement_comment_text
 from rem_card.ui.rem_card_sectors.outcome_dialogs import (
     DEATH_OUTCOME_RECOVERY,
@@ -1308,19 +1309,25 @@ class SectorEvents(BaseSectorWidget):
 
     def on_save_time_clicked(self, event_dto, start_edit, end_edit, reason_edit):
         """Обработка сохранения измененного времени и комментария."""
-        from datetime import timedelta
-        
         new_start = start_edit.dateTime().toPython()
         new_end = end_edit.dateTime().toPython() if end_edit else None
         new_reason = reason_edit.text()
 
-        # Исправление перехода через полночь:
-        # Если время конца "меньше" времени начала, значит наступили следующие сутки
-        if new_end and new_end < new_start:
-            # Проверяем, не является ли разница слишком большой (например, более 12 часов)
-            # чтобы отличить реальный переход через 00:00 от случайной ошибки ввода
-            if (new_start - new_end).total_seconds() > 0:
-                new_end += timedelta(days=1)
+        # Редактор HH:mm оставляет старую дату при переходе через полночь.
+        # Обе стороны одной границы должны получить одну дату выбранной смены.
+        final = self._displayed_current_event()
+        has_outcome = self.shift_start and final and final.status.is_outcome()
+        if has_outcome and event_dto.id == final.id and new_start != final.start_time:
+            new_start = ShiftService.resolve_outcome_datetime(
+                start_edit.text(), self.shift_start, reference_dt=final.start_time,
+            )
+        elif (has_outcome and new_end and event_dto.status != PatientStatus.CPR
+              and event_dto.end_time == final.start_time and new_end != final.start_time):
+            new_end = ShiftService.resolve_outcome_datetime(
+                end_edit.text(), self.shift_start, reference_dt=final.start_time,
+            )
+        elif new_end and new_end < new_start:
+            new_end += timedelta(days=1)
         
         # Минимальная валидация (только если есть время конца)
         if new_end and (new_end - new_start).total_seconds() < 60:
