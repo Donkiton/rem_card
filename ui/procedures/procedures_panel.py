@@ -121,9 +121,6 @@ class ProceduresPanel(QWidget):
         buttons.addWidget(self.add_lp_btn)
         buttons.addWidget(self.add_transfusion_btn)
         buttons.addStretch(1)
-        self.cancel_open_btn = QPushButton("Отменить загрузку")
-        self.cancel_open_btn.hide()
-        buttons.addWidget(self.cancel_open_btn)
         body_layout.addLayout(buttons)
 
         self.list_widget = ProceduresListWidget()
@@ -322,7 +319,7 @@ class ProceduresPanel(QWidget):
     def _open_procedure(self, procedure_id: int):
         if not self._is_current_action(procedure_id):
             return
-        self._open_editor(procedure_id=procedure_id, procedure_type=ProcedureType.CVC.value)
+        self._open_editor(procedure_id=procedure_id, procedure_type=self.list_widget.displayed_type(procedure_id))
 
     def _open_editor(self, *, procedure_id, procedure_type: str):
         context = self._normalized_context()
@@ -350,10 +347,15 @@ class ProceduresPanel(QWidget):
             if current():
                 CustomMessageBox.warning(self, "Процедуры", str(exc))
 
+        message = {
+            ProcedureType.TRANSFUSION.value: "Загрузка данных гемотрансфузии…",
+            ProcedureType.LUMBAR_PUNCTURE.value: "Загрузка данных люмбальной пункции…",
+            ProcedureType.CVC.value: "Загрузка данных ЦВК…",
+        }.get(procedure_type, "Загрузка данных процедуры…")
         DialogPreparation.start_read(
-            self, "Процедуры",
+            self, message,
             lambda: prepare_procedure_editor(service, admission_id, procedure_id, procedure_type),
-            ready, failed, inline_cancel=self.cancel_open_btn,
+            ready, failed, use_app_loading=True,
         )
 
     def _print_protocol_from_list(self, procedure_id: int):
