@@ -247,6 +247,26 @@ def test_recovery_bed_transfer_submits_after_dialog_closes_and_keeps_unknown_out
     assert refreshed == [True]
 
 
+@pytest.mark.parametrize("indirect", [False, True])
+@pytest.mark.parametrize("backwards", [False, True])
+def test_outcome_boundary_uses_same_shift_date_across_midnight(sector, indirect, backwards):
+    shift = datetime(2026, 12, 2, 8)
+    old, new = shift.replace(hour=23, minute=50), shift + timedelta(hours=16, minutes=10)
+    if backwards:
+        old, new = new, old
+    active = PatientStatusEventDTO(id=1, admission_id=1, start_time=shift, end_time=old)
+    final = PatientStatusEventDTO(id=2, admission_id=1, status=PatientStatus.TRANSFERRED, start_time=old)
+    sector.shift_start = shift
+    sector._displayed_snapshot = {"events": [active, final], "current_status": final}
+    submitted = []
+    sector.status_service.enqueue_update_event_bounds = lambda *args, **kwargs: submitted.append(args)
+    row = sector._build_event_row(active if indirect else final, False)
+    editors = row.findChildren(QDateTimeEdit)
+    editors[-1].setTime(QTime(new.hour, new.minute))
+    sector.on_save_time_clicked(active if indirect else final, editors[0], editors[-1] if indirect else None, QLineEdit())
+    assert submitted[0][1:3] == ((shift, new) if indirect else (new, None))
+
+
 def test_movement_time_editors_keep_the_text_visible(sector, app):
     result = snapshot()
     active = result["current_status"]
