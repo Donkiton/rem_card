@@ -35,6 +35,44 @@ def state(mode, generation, operation=None):
     return dict(state=mode, generation=generation, operation_id=operation, owner_token='token')
 
 
+def test_minimized_doctor_checks_midnight_on_access_and_stops_on_outage(shell, monkeypatch, tmp_path):
+    from datetime import datetime
+    from PySide6.QtCore import QObject, Signal
+    from rem_card.app import network_log_scheduler as scheduler
+    from rem_card.services import storage_maintenance
+
+    class Service(QObject):
+        network_outage_detected = Signal(dict)
+
+    started = threading.Event()
+    calls = []
+
+    def run_daily(service, *, now, cancelled):
+        calls.append((service.root, now, cancelled))
+        started.set()
+
+    now = datetime(2026, 12, 31, 23, 59, 45)
+    monkeypatch.setattr(scheduler, "datetime", SimpleNamespace(now=lambda: now))
+    monkeypatch.setattr(storage_maintenance.StorageMaintenanceService, "run_daily", run_daily)
+    monkeypatch.setattr(shell, "refresh_access", lambda: None)
+    shell.role = "doctor"
+    shell.lease = SimpleNamespace(held=True)
+    shell.container = SimpleNamespace(
+        runtime_context=SimpleNamespace(mode="network", baza_dir=str(tmp_path)), data_service=Service())
+    shell._role_transition_ready()
+    shell.showMinimized()
+    assert shell.isMinimized()
+    now = datetime(2027, 1, 1, 0, 0, 10)
+    shell._access_received(state("open", 0))
+    assert started.wait(1)
+    assert calls[0][:2] == (tmp_path, now)
+    assert not calls[0][2]()
+    shell.container.data_service.network_outage_detected.emit({})
+    QApplication.processEvents()
+    assert calls[0][2]()
+    shell.lease = None
+
+
 @pytest.mark.parametrize('active,pending,expected', [(False, 0, False), (False, 2, True), (True, 0, True)])
 def test_opblock_scheduler_is_created_only_for_role_or_pending_queue(tmp_path, monkeypatch, active, pending, expected):
     from unittest.mock import Mock
@@ -354,11 +392,15 @@ def test_application_exit_during_return_to_roles_cancels_transition(shell, monke
 
 
 def test_role_button_still_returns_to_chooser_after_drain(shell, monkeypatch):
+    from unittest.mock import Mock
+    schedule = shell._network_logs = Mock()
     shell.container = SimpleNamespace(data_service=SimpleNamespace(set_shutting_down=lambda: None))
     monkeypatch.setattr(shell, '_wait_before_drain', lambda: None)
     monkeypatch.setattr(shell, '_animate_page', lambda page, *args: shell.stack.setCurrentWidget(page))
     monkeypatch.setattr(shell, 'refresh_access', lambda: None)
     shell.request_role_exit(force=True)
+    schedule.stop.assert_called_once()
+    assert shell._network_logs is None
     shell._finish_drained()
     assert not shell._pending_exit
     assert shell.stack.currentWidget() is shell.welcome

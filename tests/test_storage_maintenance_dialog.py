@@ -87,3 +87,39 @@ def test_action_is_doctor_only(app):
         widget = AdminMainWidget(role=role)
         attached = {entry['button'] for entry in widget.settings_action_cards}
         assert (widget.btn_storage_maintenance in attached) == (role == 'doctor')
+
+
+def test_history_and_manual_preview_include_pending_reports(app, tmp_path):
+    import json
+    from rem_card.services.storage_maintenance import StorageMaintenanceService
+
+    (tmp_path / "archiv").mkdir()
+    (tmp_path / "archiv/rao_journal.db").write_bytes(b"synthetic")
+    service = StorageMaintenanceService(tmp_path)
+    history = tmp_path / "logs/maintenance"
+    history.mkdir(parents=True)
+    (history / "last.json").write_text(json.dumps({
+        "last_success": "2026-09-01T10:00:00", "status": "failed", "at": "2026-09-03T00:00:01",
+        "errors": ["network lost"], "removed": 0, "bytes": 0,
+        "index_warnings": {"202601": "crash-summary_202601.json"},
+    }))
+    incoming = tmp_path / "logs/diagnostics/crashes/incoming"
+    incoming.mkdir(parents=True)
+    source = incoming / ("a" * 32 + ".json")
+    source.write_text("{", encoding="utf-8")
+    dialog = StorageMaintenanceDialog(tmp_path)
+    dialog.show()
+    wait(app, lambda: "01.09.2026" in dialog.history.text())
+    assert "ошибка" in dialog.history.text() and "network lost" in dialog.history.toolTip()
+    assert "Проверьте индексы" in dialog.history.text()
+    assert "crash-summary_202601.json" in dialog.history.toolTip()
+    dialog.inspect_button.click()
+    wait(app, lambda: dialog.worker is None)
+    assert source.exists() and dialog.table.rowCount() == 1
+    assert dialog.table.item(0, 1).text() == "Обработать отчёт"
+    assert dialog.clean_button.isEnabled()
+    dialog.clean_button.click()
+    wait(app, lambda: dialog.worker is None)
+    assert "В карантин: 1" in dialog.history.text() and not source.exists()
+    assert service.last_report()["invalid"] == 1
+    dialog.reject()

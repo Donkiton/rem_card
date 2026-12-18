@@ -13,7 +13,7 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable
 
@@ -129,7 +129,9 @@ class LogSegmentWriter:
         if self.managed:
             _request_cleanup(self.root)
 
-    def write(self, lines: Iterable[str]) -> Path | None:
+    def write(self, lines: Iterable[str], *, event_day: date | None = None) -> Path | None:
+        # A queued mirror batch can reach its month directory after midnight.
+        batch_day = event_day.strftime("%Y%m%d") if event_day is not None else None
         with self._lock:
             if self._pid != os.getpid():
                 # A fork must not append to or rename its parent's segment.
@@ -141,7 +143,7 @@ class LogSegmentWriter:
             batch = bytearray()
             for line in lines:
                 raw = str(line).encode("utf-8")
-                day = datetime.now().strftime("%Y%m%d")
+                day = batch_day or datetime.now().strftime("%Y%m%d")
                 if self.path is None or day != self._day or (
                     self._size + len(batch) > 0 and self._size + len(batch) + len(raw) > limit
                 ):
@@ -399,9 +401,8 @@ def close_log_writers() -> None:
         writers = list(_WRITERS.values())
         _WRITERS.clear()
     for writer in writers:
-        # Never wait for the best-effort audit mirror, nor do SMB rename from
-        # the exiting UI process. An unsealed segment is still valid/readable;
-        # dead-PID detection makes it eligible for its normal retention later.
+        # Never wait for unmanaged writers or do SMB renames on exit.
+        # The network mirror seals its own batches in its daemon thread.
         if writer.managed and _is_local_path(writer.directory):
             writer.close(blocking=False)
 

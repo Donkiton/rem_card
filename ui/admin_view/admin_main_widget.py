@@ -286,10 +286,8 @@ class AdminMainWidget(QWidget):
                     "объявление оповещение уведомление запуск сообщение",
                 ))
 
-        # Temporary doctor entry point; move authorization to administrator
-        # when the unified launcher is introduced. The service has no role logic.
         if self.role == "doctor":
-            maintenance_actions.append((self.btn_storage_maintenance, "Служебные файлы", "Инспекция и ручная очистка старых технических файлов.", "очистка логи диагностика"))
+            maintenance_actions.append((self.btn_storage_maintenance, "Служебные файлы", "Последний запуск, обработка отчётов и очистка журналов.", "очистка логи диагностика отчёты"))
 
         system_actions = []
         if is_dev_version:

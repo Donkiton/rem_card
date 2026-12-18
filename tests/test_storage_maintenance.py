@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,7 @@ def test_inspection_is_readonly_and_policy_is_narrow(root):
         "settings/backup_health/invalid_backups/old.db", "logs/diagnostics/review.json",
     ]
     for relative in removable + protected:
-        old_file(root, relative)
+        old_file(root, relative, days=181)
     before = sorted(str(p) for p in root.rglob("*"))
     result = maintenance.StorageMaintenanceService(root).inspect()
     assert not result.errors
@@ -69,7 +70,7 @@ def test_clean_removes_only_unchanged_old_files_and_writes_report(root):
     assert result['removed'] == 1, result
     assert not old.exists()
     assert changed.exists() and recent.exists()
-    assert json.loads((root / "service_cleanup_last.json").read_text(encoding="utf-8"))['status'] == 'finished'
+    assert json.loads((root / "logs/maintenance/last.json").read_text(encoding="utf-8"))['status'] == 'finished'
     assert not (root / maintenance.LOCK_NAME).exists()
 
 
@@ -186,6 +187,12 @@ def test_final_report_failure_retains_actual_result(root, monkeypatch):
     ('logs/metrics_20260518.jsonl', 30),
     ('logs/nurse_20260518.log', 30),
     ('backup_health/daily_backup_2026-05-18.done.json', 90),
+    ('logs/audit/2026/05/audit_20260518_p12_s' + 'a' * 32 + '_000001_closed.jsonl', 60),
+    ('logs/maintenance/maintenance_20260518_000000_' + 'a' * 32 + '.json', 30),
+    ('logs/diagnostics/crashes/processed/2026/05/' + 'a' * 32 + '.json', 90),
+    ('logs/diagnostics/crashes/quarantine/2026-05-18_' + 'a' * 32 + '.invalid.reason.txt', 90),
+    ('logs/diagnostics/crashes/summaries/crash-summary_202605.md', 180),
+    ('logs/diagnostics/crashes/summaries/crash-summary_202605.json', 180),
 ])
 def test_retention_boundary(root, name, days):
     path = old_file(root, name, days=days)
@@ -210,3 +217,166 @@ def test_junction_is_not_followed(root, tmp_path):
         assert target.exists()
     finally:
         junction.rmdir()
+
+
+def _midnight():
+    return datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def test_daily_only_handles_log_tree_and_once_per_date(root):
+    name = "audit_20260518_p71_s" + "d" * 32 + "_000001_"
+    closed = old_file(root, "logs/audit/2026/05/" + name + "closed.jsonl")
+    legacy = old_file(root, "logs/audit_20260518.jsonl")
+    protected = [old_file(root, rel, days=300) for rel in [
+        "logs/" + name + "active.jsonl",
+        "logs/audit/2026/05/" + name + "active.jsonl",
+        "logs/audit/2026/06/" + name + "closed.jsonl",
+        "logs/audit/2026/05/other.jsonl",
+        "logs/diagnostics/crashes/incoming/review.json",
+        "logs/maintenance/custom.json",
+        "backup_health/daily_backup_2026-05-18.done.json",
+        "backups/valid/previous.db", "archiv/another.db",
+    ]]
+    today = _midnight()
+    service = maintenance.StorageMaintenanceService(root)
+    assert service.run_daily(now=today + timedelta(minutes=1))["status"] == "not_due"
+    assert service.run_daily(now=today, cancelled=lambda: True)["status"] == "not_due"
+    assert not (root / "logs/maintenance/last.json").exists()
+    first = service.run_daily(now=today)
+    assert first["removed"] == 2 and first["status"] == "finished"
+    assert not closed.exists() and not legacy.exists()
+    assert all(path.exists() for path in protected)
+    assert service.last_report()["last_success"] == first["at"]
+    assert maintenance.StorageMaintenanceService(root).run_daily(now=today)["status"] == "already_run"
+    assert len(list((root / "logs/maintenance").glob("maintenance_*.json"))) == 1
+    assert service.run_daily(now=today + timedelta(days=1))["status"] == "finished"
+
+
+def test_two_clients_share_one_reservation_with_manual_and_cli(root, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    first = maintenance.StorageMaintenanceService(root)
+    second = maintenance.StorageMaintenanceService(root)
+    old_file(root, "logs/audit_20260518.jsonl")
+    preview = second.inspect()
+    scan = first._scan
+
+    def slow(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(first, "_scan", slow)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(first.run_daily, now=_midnight())
+        try:
+            assert started.wait(3)
+            assert second.run_daily(now=_midnight())["status"] == "busy"
+            for run in (lambda: second.clean(preview), second.run_crashes):
+                with pytest.raises(RuntimeError, match="уже запущено"):
+                    run()
+        finally:
+            release.set()
+        assert future.result(timeout=3)["removed"] == 1
+    assert not (root / maintenance.LOCK_NAME).exists()
+
+
+def test_last_success_survives_network_failure(root, monkeypatch):
+    service = maintenance.StorageMaintenanceService(root)
+    previous = service.run_daily(now=_midnight() - timedelta(days=1))
+    path = old_file(root, "logs/audit_20260518.jsonl")
+
+    def fail(*args, **kwargs):
+        raise OSError("network lost")
+
+    monkeypatch.setattr(service, "_scan", fail)
+    result = service.run_daily(now=_midnight())
+    assert result["status"] == "failed" and path.exists()
+    assert service.last_report()["last_success"] == previous["at"]
+    assert "network lost" in service.last_report()["errors"]
+    assert service.run_daily(now=_midnight())["status"] == "already_run"
+
+
+def test_manual_only_processes_unchanged_preview_inputs(root):
+    directory = "logs/diagnostics/crashes/incoming/"
+    changed = old_file(root, directory + "a" * 32 + ".json", data=b"bad")
+    service = maintenance.StorageMaintenanceService(root)
+    preview = service.inspect()
+    assert len(preview.incoming) == 1 and not preview.candidates
+    changed.write_bytes(b"changed")
+    new = old_file(root, directory + "b" * 32 + ".json")
+    result = service.clean(preview)
+    assert result["skipped"] == 1 and result["invalid"] == 0
+    assert new.exists() and changed.exists()
+    assert service.clean(service.inspect())["invalid"] == 2
+    assert not new.exists() and not changed.exists()
+
+
+def test_legacy_report_and_unchanged_daily_marker_after_manual_clean(root):
+    (root / "service_cleanup_last.json").write_text(json.dumps({
+        "status": "finished", "at": "2026-09-01T04:30:00", "errors": []
+    }))
+    service = maintenance.StorageMaintenanceService(root)
+    assert service.last_report()["last_success"] == "2026-09-01T04:30:00"
+    service.run_daily(now=_midnight())
+    service.clean(service.inspect())
+    assert service.run_daily(now=_midnight())["status"] == "already_run"
+
+
+def test_late_recovery_preserves_archive_for_full_retention(root, monkeypatch):
+    from rem_card.services import crash_report_processor
+
+    now = _midnight()
+    report_id = "2" * 32
+    raw = json.dumps(dict(id=report_id, schema_version=1, occurred_at=now.isoformat(),
+                          event_type="ui_hang", fingerprint="abc", frames=[], details={})).encode()
+    source = old_file(root, f"logs/diagnostics/crashes/incoming/{report_id}.json", data=raw)
+    service = maintenance.StorageMaintenanceService(root)
+    publish = crash_report_processor._publish
+
+    def interrupt(path, *args, **kwargs):
+        if path.suffix == ".md":
+            raise OSError("network disconnected")
+        publish(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(crash_report_processor, "_publish", interrupt)
+        assert service.run_crashes(now=now)["errors"]
+    assert source.exists()
+    retry = now + timedelta(days=91)
+    recovered = service.run_crashes(now=retry)
+    assert not recovered["errors"] and not source.exists()
+    archive, = (root / "logs/diagnostics/crashes/processed").rglob("*.json")
+    assert archive.read_bytes() == raw
+    assert archive.stat().st_mtime == retry.timestamp()
+    assert service.run_crashes(now=retry + timedelta(days=90))["removed"] == 0
+    assert service.run_crashes(now=retry + timedelta(days=91))["removed"] == 1
+
+
+def test_open_monthly_summary_preserves_its_index(root):
+    service = maintenance.StorageMaintenanceService(root)
+    report_id = "3" * 32
+    raw = json.dumps(dict(id=report_id, schema_version=1, occurred_at="2026-01-01T10:00:00",
+                          event_type="ui_hang", fingerprint="abc", frames=[], details={})).encode()
+    old_file(root, f"logs/diagnostics/crashes/incoming/{report_id}.json", data=raw)
+    result = service.run_crashes(now=_midnight() - timedelta(days=195))
+    summary = Path(result["summary_path"])
+    index = summary.with_suffix(".json")
+    assert service.run_crashes(now=_midnight() - timedelta(days=90))["removed"] == 1
+    with summary.open("rb"):
+        assert service.run_daily(now=_midnight())["removed"] == 0
+    assert summary.exists() and index.exists()
+    assert service.clean(service.inspect())["removed"] == 2
+
+
+def test_failed_report_does_not_exhaust_delete_budget(root, monkeypatch):
+    monkeypatch.setattr(maintenance, "MAX_DELETE", 1)
+    report_id = "2" * 32
+    path = old_file(root, "logs/audit_20260518.jsonl")
+    archive = old_file(root, f"logs/diagnostics/crashes/processed/2026/01/{report_id}.json", days=195)
+    source = old_file(root, f"logs/diagnostics/crashes/incoming/{report_id}.json", data=b"x" * (2**21 + 1))
+    result = maintenance.StorageMaintenanceService(root).run_daily(now=_midnight())
+    assert result["errors"] and source.exists() and archive.exists()
+    assert not path.exists()
