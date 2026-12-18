@@ -19,9 +19,11 @@ from rem_card.ui.styles.database_info_styles import apply_database_info_dialog_s
 
 def _when(value):
     try:
-        return datetime.fromisoformat(value).astimezone().strftime("%d.%m.%Y в %H:%M")
+        local = datetime.fromisoformat(value).astimezone()
     except (TypeError, ValueError, OverflowError):
         return "нет данных"
+    # Windows strftime can return an empty string for a Cyrillic literal.
+    return f"{local.day:02d}.{local.month:02d}.{local.year:04d} в {local.hour:02d}:{local.minute:02d}"
 
 
 class StorageMaintenanceDialog(BaseStyledDialog):

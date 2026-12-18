@@ -1,3 +1,4 @@
+import locale
 import os
 import sys
 import threading
@@ -10,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
-from rem_card.ui.admin_view.storage_maintenance_dialog import StorageMaintenanceDialog
+from rem_card.ui.admin_view.storage_maintenance_dialog import StorageMaintenanceDialog, _when
 from rem_card.ui.styles import theme_manager
 from rem_card.services.storage_maintenance import Inspection
 
@@ -35,6 +36,16 @@ def wait(app, predicate):
             return
         time.sleep(.005)
     assert predicate()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CRT locale")
+def test_history_timestamp_in_windows_utf8_locale():
+    previous = locale.setlocale(locale.LC_TIME)
+    try:
+        locale.setlocale(locale.LC_TIME, "English_United States.utf8")
+        assert _when("2026-09-01T10:05:00") == "01.09.2026 в 10:05"
+    finally:
+        locale.setlocale(locale.LC_TIME, previous)
 
 
 def test_inspection_is_async_and_incomplete_result_disables_cleanup(app, tmp_path, monkeypatch):
@@ -109,7 +120,9 @@ def test_history_and_manual_preview_include_pending_reports(app, tmp_path):
     source.write_text("{", encoding="utf-8")
     dialog = StorageMaintenanceDialog(tmp_path)
     dialog.show()
-    wait(app, lambda: "01.09.2026" in dialog.history.text())
+    wait(app, lambda: "network lost" in dialog.history.toolTip())
+    assert "01.09.2026 в 10:00" in dialog.history.text()
+    assert "03.09.2026 в 00:00" in dialog.history.text()
     assert "ошибка" in dialog.history.text() and "network lost" in dialog.history.toolTip()
     assert "Проверьте индексы" in dialog.history.text()
     assert "crash-summary_202601.json" in dialog.history.toolTip()
