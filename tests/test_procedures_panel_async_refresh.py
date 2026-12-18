@@ -10,7 +10,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings, QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QProgressDialog, QPushButton, QWidget  # noqa: E402
 
 from rem_card.data.dto.procedures_dto import ProcedureDTO, ProcedureType  # noqa: E402
 from rem_card.ui.procedures.procedures_panel import ProceduresPanel  # noqa: E402
@@ -295,8 +295,8 @@ def test_background_load_commits_transfusion_status_before_display(app, tmp_path
         ]
 
 
-@pytest.mark.parametrize("outcome", ["open", "switch", "close", "cancel", "different_admission", "failure"])
-def test_editor_preparation_follows_original_patient_and_can_be_cancelled(app, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["open", "switch", "close", "hide", "different_admission", "failure"])
+def test_editor_preparation_follows_original_patient_and_visible_panel(app, monkeypatch, outcome):
     from rem_card.data.dto.procedures_dto import ProcedureBundle
     from rem_card.ui.procedures import procedure_editor_dialog as editor
 
@@ -326,6 +326,9 @@ def test_editor_preparation_follows_original_patient_and_can_be_cancelled(app, m
     panel = ProceduresPanel()
     panel.remcard_service = Service()
     panel.admission_id = 11
+    loading = []
+    monkeypatch.setattr(panel, "show_loading_indicator", lambda text, **kw: loading.append(text) or "editor", raising=False)
+    monkeypatch.setattr(panel, "hide_loading_indicator", lambda key, **kw: loading.append(key), raising=False)
     panel.show()
     panel._create_cvc()
     task = panel._dialog_preparation
@@ -339,15 +342,62 @@ def test_editor_preparation_follows_original_patient_and_can_be_cancelled(app, m
             panel.set_runtime_context(admission_id=11)
         elif outcome == "close":
             panel.close()
-        elif outcome == "cancel":
-            assert _pump_until(app, task.isVisible)
-            task.canceled.emit()
+        elif outcome == "hide":
+            panel.hide()
     finally:
         release.set()
     assert task.worker.wait(2000)
     assert _pump_until(app, lambda: panel._dialog_preparation is None and panel._refresh_worker is None)
+    assert loading == ["Загрузка данных ЦВК…", "editor"]
     assert opened == ([(11, "Test", threading.get_ident())] if outcome == "open" else [])
     assert bool(errors) == (outcome in {"different_admission", "failure"})
+
+
+def test_slow_transfusion_open_shows_animated_overlay_without_progress_window(app, monkeypatch):
+    from rem_card.data.dto.procedures_dto import ProcedureBundle
+    from rem_card.ui.procedures import procedure_editor_dialog as editor
+    from rem_card.ui.shared.loading_overlay import LoadingOverlay
+
+    procedure = _procedure(13, 11)
+    procedure.procedure_type = ProcedureType.TRANSFUSION.value
+    release = threading.Event()
+    opened = []
+
+    class Service:
+        def list_procedures(self, admission):
+            return [procedure]
+
+        def get_procedure_bundle(self, procedure_id):
+            assert release.wait(5)
+            return ProcedureBundle(procedure)
+
+    monkeypatch.setattr(editor.DoctorListStore, "__init__", lambda self: None)
+    monkeypatch.setattr(editor.DoctorListStore, "load_doctors", lambda self: [])
+    monkeypatch.setattr(editor.ProcedureEditorDialog, "exec", lambda dialog: opened.append(dialog.procedure_id))
+    window = QWidget()
+    panel = ProceduresPanel(window)
+    overlay = LoadingOverlay(window)
+    window.show_loading_indicator = lambda text, **kw: overlay.show_loading(text) or kw["key"]
+    window.hide_loading_indicator = lambda key, **kw: overlay.hide_loading()
+    window.show()
+    panel.set_runtime_context(Service(), 11)
+    assert _pump_until(app, lambda: panel._refresh_worker is None)
+    actions = panel.list_widget.cellWidget(0, 4)
+    next(btn for btn in actions.findChildren(QPushButton) if btn.text() == "Открыть").click()
+    try:
+        assert _pump_until(app, overlay.isVisible)
+        assert not window.findChildren(QProgressDialog)
+        assert not overlay.isWindow() and not overlay.findChildren(QPushButton)
+        assert overlay.message_label.text() == "Загрузка данных гемотрансфузии…"
+        phase = overlay.spinner_label._phase
+        assert _pump_until(app, lambda: overlay.spinner_label._phase != phase)
+        assert not panel._is_current_action(13)
+    finally:
+        release.set()
+    assert _pump_until(app, lambda: opened and panel._refresh_worker is None)
+    assert opened == [13]
+    assert overlay.isHidden() and not overlay.spinner_label._timer.isActive()
+    assert panel._is_current_action(13)
 
 
 def test_existing_transfusion_prefetches_once_and_preserves_manual_values(app, monkeypatch):

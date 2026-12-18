@@ -319,7 +319,7 @@ class ProceduresPanel(QWidget):
     def _open_procedure(self, procedure_id: int):
         if not self._is_current_action(procedure_id):
             return
-        self._open_editor(procedure_id=procedure_id, procedure_type=ProcedureType.CVC.value)
+        self._open_editor(procedure_id=procedure_id, procedure_type=self.list_widget.displayed_type(procedure_id))
 
     def _open_editor(self, *, procedure_id, procedure_type: str):
         context = self._normalized_context()
@@ -347,10 +347,15 @@ class ProceduresPanel(QWidget):
             if current():
                 CustomMessageBox.warning(self, "Процедуры", str(exc))
 
+        message = {
+            ProcedureType.TRANSFUSION.value: "Загрузка данных гемотрансфузии…",
+            ProcedureType.LUMBAR_PUNCTURE.value: "Загрузка данных люмбальной пункции…",
+            ProcedureType.CVC.value: "Загрузка данных ЦВК…",
+        }.get(procedure_type, "Загрузка данных процедуры…")
         DialogPreparation.start_read(
-            self, "Процедуры",
+            self, message,
             lambda: prepare_procedure_editor(service, admission_id, procedure_id, procedure_type),
-            ready, failed,
+            ready, failed, use_app_loading=True,
         )
 
     def _print_protocol_from_list(self, procedure_id: int):
@@ -473,6 +478,7 @@ class ProceduresPanel(QWidget):
         context = self._normalized_context()
         if (
             self._is_closing
+            or getattr(self, "_dialog_preparation", None) is not None
             or context is None
             or self._display_context_key != (id(context[0]), context[1])
             or not self.list_widget.isEnabled()
