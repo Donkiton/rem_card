@@ -83,6 +83,16 @@ Für die gemeinsame Datenbank im Netzwerk gelten folgende Regeln:
 
 Diese Maßnahmen verringern bekannte Risiken, machen aber nicht jede beliebige Ablage von SQLite im Netzwerk automatisch sicher. Zugriffsrechte, Latenzen, Sicherung und Wiederherstellung erfordern eine gesonderte betriebliche Abnahme. Siehe [Datenbanksicherheit](../db_safety_contract.md) und [Vertrag zur maßgeblichen Datenquelle und Synchronisierung](../source_of_truth_and_sync_contract.md).
 
+## Wartung der gemeinsamen Protokolle
+
+Dieser Abschnitt beschreibt den aktuellen Quellcode. Die veröffentlichte Version kann davon abweichen.
+
+Lassen Sie RemCard über **Mitternacht (00:00 Uhr Ortszeit)** im Netzwerkmodus mit aktiver Arztrolle geöffnet. Sie können das Fenster minimieren. Fällt ein Lauf aus, erfolgt der nächste automatische Versuch erst in der folgenden Nacht um 00:00 Uhr.
+
+Öffnen Sie für die manuelle Prüfung **Arzt → Kontrollzentrum → Wartung → Dienstdateien**. Prüfen Sie den Zeitpunkt des letzten erfolgreichen Laufs und wählen Sie **Prüfen** (`Инспектировать`). Kontrollieren Sie die Liste der zu verarbeitenden Berichte und der zu löschenden Dateien, bevor Sie **Wartung durchführen** (`Выполнить обслуживание`) wählen.
+
+RemCard behält Dateien mit der Kennzeichnung `_active`. Schließen Sie RemCard auf allen Arbeitsplätzen, bevor Sie diese Dateien manuell bearbeiten. Siehe [Wartung und Aufbewahrungsfristen](../storage_maintenance.md) (auf Russisch).
+
 ## Prüfungen für die Entwicklung
 
 Lokale Prüfungen und GitHub Actions verwenden denselben Einstiegspunkt. Nach der Installation der Abhängigkeiten in der aktivierten Umgebung:

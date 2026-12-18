@@ -83,6 +83,16 @@ The shared network database follows these rules:
 
 These measures reduce known risks; they do not automatically make an arbitrary SQLite network deployment safe. Access permissions, latency, backup and restoration require separate operational acceptance testing. See [database safety](../db_safety_contract.md) and the [source-of-truth and synchronization contract](../source_of_truth_and_sync_contract.md).
 
+## Shared log maintenance
+
+This section describes the current source code. The published release may differ.
+
+For the nightly run, keep RemCard open in network mode with the doctor role active across **00:00 local time**. You can minimize the window. If the run is missed, the next automatic attempt is at the following midnight.
+
+To check manually, open **Doctor → Control Center → Maintenance → Service files**. Check the last successful run and select **Inspect** (`Инспектировать`). Review the reports to process and files to delete before selecting **Run maintenance** (`Выполнить обслуживание`).
+
+RemCard keeps files marked `_active`. Close RemCard on all workstations before handling these files manually. See [maintenance and retention rules](../storage_maintenance.md) (in Russian).
+
 ## Developer checks
 
 Local checks and GitHub Actions use the same entry point. After installing dependencies, run these in the activated environment:

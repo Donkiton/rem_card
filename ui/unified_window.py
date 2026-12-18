@@ -13,6 +13,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget, QWidget, QPushButton, QMessageBox, QDialog
 
 from rem_card.app import startup_diagnostics
+from rem_card.app.network_log_scheduler import NetworkLogScheduler
 from rem_card.app.version import APP_DISPLAY_TITLE, APP_VERSION
 from rem_card.app.unified_runtime import CentralUnavailable, CompatibilityError, check_client_compatibility, lifecycle_event, SessionShutdown
 from rem_card.ui.shared.async_call import AsyncCallThread
@@ -94,6 +95,7 @@ class UnifiedWindow(QMainWindow):
         self._role_threads = []
         self._workers = set()
         self._maintenance_state = {}
+        self._network_logs = None
         self._last_generation = -1
         self._exclusive_pending = False
         self._compatibility_error = ""
@@ -941,6 +943,12 @@ class UnifiedWindow(QMainWindow):
         if self._pending_exit and not self._leaving:
             self.request_role_exit()
         elif self.role in {"doctor", "nurse"} and getattr(self.container, "runtime_mode", "network") == "network":
+            if self.role == "doctor" and not self._local_only and not self._leaving:
+                schedule = NetworkLogScheduler(self.role, getattr(self.container, "runtime_context", None))
+                self._network_logs = schedule
+                outage = getattr(self.container.data_service, "network_outage_detected", None)
+                if outage is not None:
+                    outage.connect(schedule.stop, Qt.QueuedConnection)
             self._recover_interrupted_writes()
 
     def _recover_interrupted_writes(self):
@@ -1043,6 +1051,9 @@ class UnifiedWindow(QMainWindow):
         if self._defer_role_exit_for_order_save():
             return
         self._leaving = True
+        if self._network_logs is not None:
+            self._network_logs.stop()
+            self._network_logs = None
         self._busy = True
         if self._local_operblock:
             self._request_opblock_sync()
@@ -1342,6 +1353,8 @@ class UnifiedWindow(QMainWindow):
             self._last_state_request = False
             self._set_welcome_access_state("Состояние доступа неизвестно. Проверьте соединение.", True)
             self._central_unavailable = True
+            if self._network_logs is not None:
+                self._network_logs.stop()
             if self._entry_cancel is not None:
                 self.cancel_role_entry()
             if self.container and not self._leaving and not self._local_only:
@@ -1389,6 +1402,13 @@ class UnifiedWindow(QMainWindow):
                 return
             self._last_generation = generation
         self._maintenance_state = state
+        if self._network_logs is not None:
+            self._network_logs.on_access(
+                state.get("state") == "open" and self.role == "doctor"
+                and not (self._local_only or self._central_unavailable or self._pending_exit or self._leaving)
+                and not getattr(self.role_window, "_runtime_outage_handling", False)
+                and getattr(self.lease, "held", False)
+            )
         if self._route_unreachable_access(state):
             return
         blocked = state.get("state") != "open"
@@ -1901,6 +1921,8 @@ class UnifiedWindow(QMainWindow):
         if self._exit_guard is not None:
             self._exit_guard.arm("shutdown")
         self._status_timer.stop()
+        if self._network_logs is not None:
+            self._network_logs.on_access(False)
         # Hide immediately, but keep the event loop and runtime alive until
         # accepted writes, leases and background workers finish. The next launch
         # can observe the shutdown independently of this event loop.
