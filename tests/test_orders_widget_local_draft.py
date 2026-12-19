@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from copy import deepcopy
 from datetime import datetime, timedelta
 from types import MappingProxyType, SimpleNamespace
@@ -807,16 +808,16 @@ def test_failed_parent_dialog_distinguishes_cancel_from_dismissal(monkeypatch, d
 
     requests = _queue_two_draft_saves(widget, service, owner=SimpleNamespace(discard=remove))
 
-    def handle_failure(*_args, **kwargs):
-        if discard:
-            kwargs["discard"]()
-
     monkeypatch.setattr(
-        "rem_card.ui.doctor_view.order_features.draft_management.show_clinical_write_failure", handle_failure,
+        CustomMessageBox, "warning_with_actions", lambda *_args: CustomMessageBox.Cancel if discard else 0,
     )
     try:
         requests[0]["on_error"](QueuedWriteDeadlineExceeded("test contention"))
         requests[1]["on_error"](ClinicalOrderDependencyPending("parent not committed"))
+        deadline = time.monotonic() + 3
+        while discard and len(removed) < 2 and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.005)
         assert removed == ([request["operation"].operation_id for request in requests] if discard else [])
         assert widget.has_drafts() and not widget.is_draft_save_pending()
     finally:

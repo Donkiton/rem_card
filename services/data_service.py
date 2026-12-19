@@ -31,7 +31,8 @@ from rem_card.app.runtime_outage import (
 )
 from rem_card.services.data_update_monitor import DataUpdateMonitor
 from rem_card.services.clinical_write import (
-    ClinicalJournalUnavailable, ClinicalWrite, ClinicalWriteCoordinator, is_retryable_clinical_failure,
+    ClinicalJournalUnavailable, ClinicalWrite, ClinicalWriteCoordinator,
+    clinical_action_context, clinical_action_label, is_retryable_clinical_failure,
 )
 from rem_card.services.sync_coordinator import SyncCoordinator
 from rem_card.data.dao.patient_status_dao import InitialStatusOutcome
@@ -124,7 +125,7 @@ class DataService(QObject):
         self._clinical_intake = None
         self._clinical_submission_lock = threading.Lock()
         self._clinical_intake_pending = 0
-        self._clinical_intake_notices = 0
+        self._clinical_intake_notices: dict[int, str] = {}
         self._clinical_intake_failures = 0
         self._clinical_recovery_cancel = threading.Event()
         self._clinical_recovery_lock = threading.Lock()
@@ -158,7 +159,7 @@ class DataService(QObject):
         try:
             path = journal_path or Path(get_local_cache_dir()).parent / "clinical-writes" / "pending.db"
             generation = database_generation(self.db.db_path)
-            journal = ClinicalWriteJournal(path, self.db.db_path, role)
+            journal = ClinicalWriteJournal(path, self.db.db_path, role, defer_if_busy=True)
             self._clinical_writes = ClinicalWriteCoordinator(self.db, facade, journal, generation, role, self._terminal_write_state)
             if self._clinical_intake is None:
                 self._clinical_intake = ThreadPoolExecutor(max_workers=1, thread_name_prefix="RemCardClinicalIntake")
@@ -218,7 +219,7 @@ class DataService(QObject):
 
     def discard_recovered_clinical_write(self, operation_id: str) -> bool:
         coordinator = self._clinical_writes
-        return coordinator is not None and coordinator.journal.remove(operation_id, only_resolved=True)
+        return coordinator is not None and coordinator.discard(operation_id, recovered=True)
 
     def set_runtime_session(self, session_id: str, role: str | None = None) -> None:
         """Attach shell identity to future write diagnostics."""
@@ -377,20 +378,51 @@ class DataService(QObject):
 
     def clinical_intake_exit_state(self) -> tuple[bool, bool, int]:
         with self._write_outcome_condition:
-            return bool(self._clinical_intake_pending), bool(self._clinical_intake_notices), self._clinical_intake_failures
+            # Shutdown suppresses both queued and future Qt callbacks. The outage
+            # dialog takes ownership of all notices that were not yet displayed.
+            waiting = bool(self._clinical_intake_notices) and not self._shutting_down
+            return bool(self._clinical_intake_pending), waiting, self._clinical_intake_failures
 
-    def _notify_clinical_intake_error(self, callback, exc) -> None:
+    def take_shutdown_intake_notices(self) -> tuple[str, ...]:
         with self._write_outcome_condition:
-            self._clinical_intake_notices += 1
+            if not self._shutting_down:
+                return ()
+            notices = tuple(item for item in self._clinical_intake_notices.values() if item)
+            self._clinical_intake_notices.clear()
+            return notices
+
+    def _notify_clinical_intake_error(self, callback, exc, action, description) -> None:
+        # Never read the unavailable database, or retain the payload or callback
+        # in the shutdown report. A rejected retry can already be journaled.
+        label = clinical_action_label(str(description or ""))
+        try:
+            context, _ = clinical_action_context(action.method, action.args, action.kwargs)
+            if "admission_id" in context:
+                label += f" · Карта №{context['admission_id']}"
+            if context.get("detail"):
+                label += f" · {context['detail']}"
+        except Exception:
+            logger.warning("Clinical intake notice details unavailable")
+        status = "Повтор не принят" if getattr(action, "is_journaled", False) else "Не попало в журнал"
+        with self._write_outcome_condition:
             self._clinical_intake_failures += 1
+            notice_id = self._clinical_intake_failures
+            self._clinical_intake_notices[notice_id] = f"{status} — {label}"
+            if self._shutting_down:
+                return
 
         def display(error):
+            with self._write_outcome_condition:
+                if self._shutting_down:
+                    return
+                # The modal callback may itself process an outage signal.
+                self._clinical_intake_notices[notice_id] = ""
             try:
                 if callback is not None:
                     callback(error)
             finally:
                 with self._write_outcome_condition:
-                    self._clinical_intake_notices -= 1
+                    self._clinical_intake_notices.pop(notice_id, None)
 
         self._error_callback_requested.emit(display, exc)
 
@@ -1594,7 +1626,7 @@ class DataService(QObject):
                     self.write_failed.emit(f"{description}: {exc}")
                     failure = timing.callback(on_error, state) if timing else on_error
                     if rejected_intake:
-                        self._notify_clinical_intake_error(failure, exc)
+                        self._notify_clinical_intake_error(failure, exc, clinical_action, description)
                     else:
                         self._error_callback_requested.emit(failure, exc)
 

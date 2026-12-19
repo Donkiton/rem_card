@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
+from functools import partial
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QPushButton
+from rem_card.ui.shared.clinical_write_dialog import discard_clinical_write
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
 
@@ -21,14 +24,40 @@ _MESSAGES = {
 
 
 def show_recovered_writes(parent, service, records, is_current, refresh):
-    remaining = iter(records)
+    remaining = deque(records)
+
+    def advance():
+        QTimer.singleShot(0, parent, show_next)
+
+    def removed(operation_id):
+        if any(row.get("parent_operation_id") == operation_id for row in remaining):
+            recheck_remaining()
+        else:
+            advance()
+
+    def recheck_remaining():
+        # A follow-up may now be abandoned. Recheck receipts before offering retry,
+        # without reopening earlier records that were dismissed with Esc or X.
+        pending_ids = {row.get("operation_id") for row in remaining}
+
+        def rechecked(rows):
+            if is_current():
+                remaining.clear()
+                remaining.extend(row for row in rows if row.get("operation_id") in pending_ids)
+                advance()
+
+        def unavailable(_error):
+            if is_current():
+                remaining.clear()
+                remaining.append({"state": "unreadable"})
+                advance()
+
+        service.recover_clinical_writes(on_success=rechecked, on_error=unavailable)
 
     def show_next():
-        if not is_current():
+        if not is_current() or not remaining:
             return
-        record = next(remaining, None)
-        if record is None:
-            return
+        record = remaining.popleft()
         state = record.get("state", "unknown")
         operation_id = record.get("operation_id")
         admission_id = record.get("admission_id")
@@ -66,29 +95,31 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
         def finished(choice):
             if not is_current():
                 return
-            if state == "conflict" and choice == CustomMessageBox.Ok:
+            resolving_conflict = state == "conflict" and choice == CustomMessageBox.Ok
+            cancelling = state in {"failed", "dependency_abandoned"} and choice == CustomMessageBox.Cancel
+            if resolving_conflict:
                 refresh(admission_id)
-                if operation_id:
-                    service.discard_recovered_clinical_write(operation_id)
-            elif state in {"failed", "dependency_abandoned"} and choice == CustomMessageBox.Cancel and operation_id:
-                service.discard_recovered_clinical_write(operation_id)
-            elif state == "failed" and choice == CustomMessageBox.Retry and operation_id:
+            if operation_id and (resolving_conflict or cancelling):
+                discard_clinical_write(
+                    parent, partial(service.discard_recovered_clinical_write, operation_id),
+                    message=subtitle, is_current=is_current, on_removed=partial(removed, operation_id),
+                    on_deferred=advance,
+                )
+                return
+            if state == "failed" and choice == CustomMessageBox.Retry and operation_id:
                 def retry_failed(_exc):
                     if is_current():
-                        service.recover_clinical_writes(
-                            on_success=lambda pending: show_recovered_writes(parent, service, pending, is_current, refresh),
-                            on_error=lambda _error: show_recovered_writes(
-                                parent, service, [{"state": "unreadable"}], is_current, refresh),
-                        )
+                        remaining.appendleft(record)
+                        recheck_remaining()
 
                 def retried(_result):
                     if is_current():
                         refresh(admission_id)
-                    QTimer.singleShot(0, parent, show_next)
+                    advance()
 
                 service.retry_recovered_clinical_write(operation_id, on_success=retried, on_error=retry_failed)
                 return
-            QTimer.singleShot(0, parent, show_next)
+            advance()
 
         dialog.finished.connect(finished)
         dialog.open()

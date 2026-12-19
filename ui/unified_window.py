@@ -979,8 +979,30 @@ class UnifiedWindow(QMainWindow):
             if current():
                 show_recovered_writes(self, data_service, records, current, refresh)
 
-        def show_error(_exc):
-            show([{"state": "unreadable"}])
+        def show_error(exc):
+            from rem_card.app.clinical_write_journal import is_sqlite_busy
+            from rem_card.ui.shared.custom_message_box import CustomMessageBox
+
+            if not current():
+                return
+            if not is_sqlite_busy(exc):
+                show([{"state": "unreadable"}])
+                return
+            dialog = CustomMessageBox(
+                "Локальный журнал занят",
+                "Не удалось проверить записи с прошлого входа. Повторите проверку, когда журнал освободится. "
+                "До сверки не вводите эти действия заново.",
+                parent=self, action_buttons=[("Повторить проверку", CustomMessageBox.Retry),
+                                             ("Отложить", CustomMessageBox.Ok)],
+            )
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+
+            def decided(choice):
+                if choice == CustomMessageBox.Retry and current():
+                    recover(on_success=show, on_error=show_error)
+
+            dialog.finished.connect(decided)
+            dialog.open()
 
         recover(on_success=show, on_error=show_error)
 
@@ -1103,6 +1125,11 @@ class UnifiedWindow(QMainWindow):
 
         def stay():
             if self.session_id != session or self._leaving:
+                return
+            if self._central_unavailable and self._suppress_exit_update and self._pending_exit and self.role == "nurse":
+                # An ordinary close was already waiting when the nurse's outage
+                # transition claimed the rejected input and stopped the service.
+                self.request_role_exit(force=True)
                 return
             self._pending_exit = self._restart = self._update_requested = False
             if self._exit_started is not None:
