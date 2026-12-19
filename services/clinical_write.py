@@ -16,8 +16,9 @@ from decimal import Decimal
 from enum import Enum
 from time import monotonic, perf_counter, sleep
 
-from rem_card.app.clinical_write_journal import database_generation, protect_bytes, unprotect_bytes, unprotect_payload
-from rem_card.app.db_access_classifier import classify_database_access
+from rem_card.app.clinical_write_journal import (
+    database_generation, is_sqlite_busy, protect_bytes, unprotect_bytes, unprotect_payload,
+)
 from rem_card.app.logger import logger
 from rem_card.app.write_operation_diagnostics import transaction_body_step, safe_write_metric, write_diagnostic_fields
 from rem_card.app.sqlite_shared import (
@@ -26,6 +27,7 @@ from rem_card.app.sqlite_shared import (
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.data.dto import lab_orders_dto, procedures_dto, remcard_dto
 from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError
+from rem_card.services.shift_service import ShiftService
 
 
 _METHODS = {
@@ -95,7 +97,7 @@ _BALANCE_FIELDS = {
 }
 
 
-def _label(description: str) -> str:
+def clinical_action_label(description: str) -> str:
     code = description.partition(":")[0].lower()
     domains = (
         (("balance", "fluid"), "Баланс жидкости"),
@@ -111,6 +113,48 @@ def _label(description: str) -> str:
         if any(part in code for part in parts):
             return label
     return "Запись в медицинскую карту"
+
+
+def clinical_action_context(method, args, kwargs):
+    """UI details available without a journal row or a database connection."""
+    first = args[0] if args else None
+    admission_id = kwargs.get("admission_id")
+    if admission_id is None and method in _ADMISSION_METHODS:
+        admission_id = first
+    if admission_id is None:
+        admission_id = first.get("admission_id") if isinstance(first, dict) else getattr(first, "admission_id", None)
+    if method == "undo_hourly_output" and isinstance(first, tuple):
+        first = first[1]
+    entity_id = first if isinstance(first, int) and method in _ENTITY_ADMISSION else None
+    context = {}
+    when = getattr(first, "timestamp", None) or next((
+        kwargs[key] for key in ("event_time", "marked_at", "completed_at", "shift_date", "timestamp")
+        if isinstance(kwargs.get(key), datetime)
+    ), None)
+    if when is None and method in _ADMISSION_METHODS:
+        time_arg = 2 if method == "change_status_with_outcome_details" else 1
+        if len(args) > time_arg and isinstance(args[time_arg], datetime):
+            when = args[time_arg]
+    hour = None
+    if method == "upsert_hourly_output":
+        hour = kwargs.get("hour", args[2] if len(args) > 2 else None)
+        if hour is not None and isinstance(when, datetime):
+            when = ShiftService.resolve_datetime(f"{int(hour):02d}:00", when)
+    details = []
+    if isinstance(when, datetime):
+        details.append(when.strftime("%d.%m.%Y" if hour is not None else "%d.%m.%Y %H:%M"))
+    if hour is not None:
+        details.append(f"{int(hour):02d}:00")
+        field = _BALANCE_FIELDS.get(kwargs.get("row_key", args[3] if len(args) > 3 else None))
+        if field:
+            details.append(field)
+    if entity_id is not None:
+        details.append(f"Запись №{entity_id}")
+    if details:
+        context["detail"] = " · ".join(details)
+    if isinstance(admission_id, int):
+        context["admission_id"] = admission_id
+    return context, entity_id
 
 
 class ClinicalJournalUnavailable(RuntimeError):
@@ -300,12 +344,7 @@ def is_retryable_clinical_failure(exc: Exception) -> bool:
     if isinstance(exc, (QueuedWriteDeadlineExceeded, SQLiteBeginBusyError, ClinicalOrderDependencyPending,
                         ClinicalJournalBusy)):
         return True
-    if not isinstance(exc, sqlite3.Error):
-        return False
-    code = getattr(exc, "sqlite_errorcode", None)
-    if isinstance(code, int):
-        return (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-    return classify_database_access(exc).category == "locked_busy"
+    return is_sqlite_busy(exc)
 
 
 class ClinicalWriteCoordinator:
@@ -317,7 +356,9 @@ class ClinicalWriteCoordinator:
         self.role = role
         self.terminal_state = terminal_state
         self._active: set[str] = set()
-        self._retryable_pending: set[str] = set()
+        # A local lock can prevent persisting a known outcome. Permission to
+        # discard that command does not imply permission to replay it.
+        self._unrecorded_failures: dict[str, tuple[str, bool]] = {}
         self._active_lock = threading.Lock()
 
     def _service(self, target: str):
@@ -340,10 +381,11 @@ class ClinicalWriteCoordinator:
                     self.journal.record(action.operation_id, self.generation, description, payload)
                     action._owner = self
                 elif action._owner is not self or not self.journal.retry_failed(
-                    action.operation_id, allow_pending=action.operation_id in self._retryable_pending,
+                    action.operation_id,
+                    allow_pending=self._unrecorded_failures.get(action.operation_id) == ("failed", True),
                 ):
                     raise ClinicalJournalUnavailable("Эту запись сейчас нельзя повторить.")
-                self._retryable_pending.discard(action.operation_id)
+                self._unrecorded_failures.pop(action.operation_id, None)
                 self._active.add(action.operation_id)
         except (ClinicalJournalUnavailable, ClinicalOrderDependencyPending):
             raise
@@ -353,15 +395,16 @@ class ClinicalWriteCoordinator:
             raise ClinicalJournalUnavailable("Не удалось принять действие в локальный журнал RemCard.") from exc
         return lambda: self.apply(action.operation_id)
 
-    def discard(self, operation_id: str) -> bool:
+    def discard(self, operation_id: str, *, recovered: bool = False) -> bool:
         with self._active_lock:
             if operation_id in self._active:
                 return False
             removed = self.journal.remove(
-                operation_id, only_resolved=True, allow_pending=operation_id in self._retryable_pending,
+                operation_id, only_resolved=True,
+                allow_pending=not recovered and operation_id in self._unrecorded_failures,
             )
             if removed:
-                self._retryable_pending.discard(operation_id)
+                self._unrecorded_failures.pop(operation_id, None)
             return removed
 
     def _standard_clinical_budget(self, options):
@@ -605,8 +648,8 @@ class ClinicalWriteCoordinator:
             logger.warning("Clinical write status update failed (%s, %s)", operation_id, type(journal_error).__name__)
         finally:
             with self._active_lock:
-                if retryable and transition_failed:
-                    self._retryable_pending.add(operation_id)
+                if transition_failed and state in {"failed", "conflict", "dependency_abandoned"}:
+                    self._unrecorded_failures[operation_id] = (state, retryable)
                 self._active.discard(operation_id)
         return state
 
@@ -615,44 +658,13 @@ class ClinicalWriteCoordinator:
             _target, method, args, kwargs = self._decode_row(row)
         except ClinicalIntentUnreadable:
             return {}
-        first = args[0] if args else None
-        admission_id = kwargs.get("admission_id")
-        if admission_id is None and method in _ADMISSION_METHODS:
-            admission_id = first
-        if admission_id is None:
-            admission_id = first.get("admission_id") if isinstance(first, dict) else getattr(first, "admission_id", None)
-        if method == "undo_hourly_output" and isinstance(first, tuple):
-            first = first[1]
-        entity_id = first if isinstance(first, int) and method in _ENTITY_ADMISSION else None
-        context = {}
-        when = getattr(first, "timestamp", None) or next((
-            kwargs[key] for key in ("event_time", "marked_at", "completed_at", "shift_date", "timestamp")
-            if isinstance(kwargs.get(key), datetime)
-        ), None)
-        if when is None and method in _ADMISSION_METHODS:
-            time_arg = 2 if method == "change_status_with_outcome_details" else 1
-            if len(args) > time_arg and isinstance(args[time_arg], datetime):
-                when = args[time_arg]
-        hour = kwargs.get("hour") if method == "upsert_hourly_output" else None
-        details = []
-        if isinstance(when, datetime):
-            details.append(when.strftime("%d.%m.%Y" if hour is not None else "%d.%m.%Y %H:%M"))
-        if hour is not None:
-            details.append(f"{int(hour):02d}:00")
-            field = _BALANCE_FIELDS.get(kwargs.get("row_key"))
-            if field:
-                details.append(field)
-        if entity_id is not None:
-            details.append(f"Запись №{entity_id}")
-        if details:
-            context["detail"] = " · ".join(details)
-        if isinstance(admission_id, int):
-            context["admission_id"] = admission_id
-
+        context, entity_id = clinical_action_context(method, args, kwargs)
+        if method == "commit_local_order_followup":
+            context["parent_operation_id"] = kwargs.get("parent_operation_id")
         if probe is None or row["generation"] != self.generation:
             return context
 
-        target_admission = admission_id
+        target_admission = context.get("admission_id")
         if target_admission is None and entity_id is not None:
             entity = probe.fetch_one(_ENTITY_ADMISSION[method], (entity_id,))
             if entity is not None and entity is not _RECOVERY_READ_UNAVAILABLE:
@@ -705,6 +717,11 @@ class ClinicalWriteCoordinator:
                 return "confirmed", False
             if state in {"pending", "unknown"} and confirmed is None:
                 return "unknown", False
+            if state == "pending":
+                with self._active_lock:
+                    resolved = self._unrecorded_failures.get(row["operation_id"])
+                if resolved is not None and not resolved[1]:
+                    return resolved
             if state in {"pending", "unknown"} or retryable:
                 return self._recover_retryable(row, probe)
         return state, retryable
@@ -716,9 +733,11 @@ class ClinicalWriteCoordinator:
                 return False
             if state == "confirmed":
                 self.journal.remove(operation_id)
+                self._unrecorded_failures.pop(operation_id, None)
                 return False
             if state not in {"unknown", "wrong_database"} and (state, retryable) != (row["state"], bool(row["retryable"])):
                 self.journal.transition(operation_id, state, retryable=retryable)
+                self._unrecorded_failures.pop(operation_id, None)
             return True
 
     def recover(self, *, is_cancelled=lambda: False) -> list[dict]:
@@ -741,7 +760,7 @@ class ClinicalWriteCoordinator:
                 if self._settle_recovery_row(row, state, retryable, is_cancelled):
                     report.append({
                         "operation_id": operation_id, "description": row["description"],
-                        "label": _label(row["description"]), "accepted_at": row["accepted_at"],
+                        "label": clinical_action_label(row["description"]), "accepted_at": row["accepted_at"],
                         "state": state, "retryable": retryable, **context,
                     })
         return report

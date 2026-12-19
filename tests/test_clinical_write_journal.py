@@ -94,6 +94,41 @@ def client(tmp_path):
     return db, start, action
 
 
+@pytest.mark.parametrize("as_kwargs", [True, False])
+def test_night_balance_notice_uses_the_same_calendar_day_as_the_write(as_kwargs):
+    from rem_card.services.clinical_write import clinical_action_context
+
+    shift = datetime(2026, 11, 6, 8)
+    args = () if as_kwargs else (12, shift, 2, "urine", 60)
+    kwargs = dict(admission_id=12, shift_date=shift, hour=2, row_key="urine", value=60) if as_kwargs else {}
+    context, _ = clinical_action_context("upsert_hourly_output", args, kwargs)
+    assert context == {"admission_id": 12, "detail": "07.11.2026 · 02:00 · Диурез"}
+
+
+@pytest.mark.parametrize("resolution", ["discard", "reconcile", "unknown"])
+def test_locked_status_change_does_not_make_conflict_retryable(client, resolution):
+    db, start, action = client
+    writer = start()
+    command = action()
+    writer.prepare(command, "balance:12")
+    assert not command.discard()
+    with closing(sqlite3.connect(writer.journal.path, isolation_level=None)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        writer.failed(command.operation_id, AckLost() if resolution == "unknown" else DataConflictError("stale"))
+        lock.rollback()
+    assert writer.journal.read()[0]["state"] == "pending"
+    with pytest.raises(ClinicalJournalUnavailable):
+        writer.prepare(command, "balance:12")
+    if resolution == "reconcile":
+        entry, = writer.recover()
+        assert entry["state"] == "conflict" and not entry["retryable"]
+    if resolution == "unknown":
+        assert not command.discard() and writer.journal.read()
+    else:
+        assert command.discard() and not writer.journal.read()
+    assert db.state() == ((0, 0), 0)
+
+
 def test_restart_offers_explicit_retry_and_keeps_role_scope(client):
     db, start, action = client
     writer = start()
@@ -545,6 +580,7 @@ def test_order_followup_can_recover_in_sequence_without_qt_callbacks(tmp_path, m
                 assert parent.discard()
         data.configure_clinical_writes(facade, "doctor", journal_path=journal_path)
         recovered = data._clinical_writes.recover()
+        assert recovered[-1]["parent_operation_id"] == parent.operation_id
         if restart_at == "parent_discarded":
             record, = recovered
             assert record["state"] == "dependency_abandoned" and not record["retryable"]
@@ -950,6 +986,64 @@ def test_retry_limit_and_explicit_deadlines(client, monkeypatch, overrides, expe
     assert writer.failed(request.operation_id, failed.value) == "failed"
     assert writer.journal.read()[0]["retryable"]
     assert db.state() == ((0, 0), 0)
+
+
+@pytest.mark.parametrize("role", ["doctor", "nurse"])
+def test_busy_journal_at_login_allows_save_after_unlock(tmp_path, monkeypatch, role):
+    from rem_card.data.dao.fluids_dao import FluidsDAO
+    from rem_card.services.fluid_service import FluidService
+    from rem_card.services.shift_service import ShiftService
+
+    shift = datetime(2026, 11, 6, 8)
+    with _isolated_shared_db(tmp_path, monkeypatch, role=role) as (db, data):
+        with db.remcard_transaction(source="synthetic_balance_fixture") as cursor:
+            cursor.execute("INSERT INTO patients (id, full_name) VALUES (1, 'Synthetic')")
+            cursor.execute("INSERT INTO admissions (id, patient_id, bed_number, history_number, admission_datetime) "
+                           "VALUES (1, 1, 1, 'Synthetic', ?)", (shift.isoformat(),))
+            cursor.execute("INSERT INTO fluids (id, admission_id, datetime, urine, revision) "
+                           "VALUES (1, 1, ?, 20, 0)", (shift.replace(hour=12).isoformat(),))
+        fluid = FluidService(FluidsDAO(db), SimpleNamespace(shift_service=ShiftService()), data)
+        path = tmp_path / "local" / "pending.db"
+        journal = ClinicalWriteJournal(path, db.db_path, role)
+        with closing(sqlite3.connect(path, isolation_level=None)) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            data.configure_clinical_writes(SimpleNamespace(fluid_service=fluid), role, journal_path=path)
+            lock.rollback()
+
+        command = clinical_write(fluid, "upsert_hourly_output", 1, shift, 12, "urine", 120,
+                                 is_sum=True, expected_revision=0, expected_fluid_id=1, target="fluid")
+        outcomes = []
+        done = threading.Event()
+
+        def finish(state, result):
+            outcomes.append((state, result))
+            done.set()
+
+        assert data.enqueue_write("balance_upsert_output:1:urine:12", command, on_settled=finish)
+        assert done.wait(5)
+        assert outcomes[0][0] == "committed" and command.is_journaled
+        assert journal.read() == []
+        with closing(sqlite3.connect(db.db_path)) as central:
+            assert central.execute("SELECT urine,revision FROM fluids").fetchall() == [(140, 1)]
+            assert central.execute("SELECT operation_id FROM runtime_write_receipts").fetchall() == [(command.operation_id,)]
+
+
+def test_unreadable_journal_at_login_never_bypasses_intake(tmp_path, monkeypatch):
+    with _isolated_shared_db(tmp_path, monkeypatch, role="doctor") as (db, data):
+        path = tmp_path / "pending.db"
+        original = b"invalid database" * 100
+        path.write_bytes(original)
+        applied = []
+        facade = SimpleNamespace(create_empty_card=lambda: applied.append(True))
+        data.configure_clinical_writes(facade, "doctor", journal_path=path)
+        outcomes = []
+        assert not data.enqueue_write("orders", clinical_write(facade, "create_empty_card"),
+                                      on_settled=lambda state, error: outcomes.append((state, error)))
+        assert outcomes[0][0] == "failed" and isinstance(outcomes[0][1], ClinicalJournalUnavailable)
+        assert not hasattr(outcomes[0][1], "retry_clinical_write")
+        assert not applied and path.read_bytes() == original
+        with closing(sqlite3.connect(db.db_path)) as central:
+            assert central.execute("SELECT COUNT(*) FROM runtime_write_receipts").fetchone() == (0,)
 
 
 def test_balance_queue_retries_real_rollback_without_double_add(tmp_path, monkeypatch):

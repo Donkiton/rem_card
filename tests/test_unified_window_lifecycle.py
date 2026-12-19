@@ -73,6 +73,74 @@ def test_minimized_doctor_checks_midnight_on_access_and_stops_on_outage(shell, m
     shell.lease = None
 
 
+@pytest.mark.parametrize("already_queued", [False, True])
+def test_nurse_outage_reports_rejected_intake_and_continues_exit(shell, tmp_path, monkeypatch, already_queued):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from datetime import datetime
+    from PySide6.QtTest import QTest
+    from rem_card.services.clinical_write import ClinicalJournalBusy, clinical_write
+    from rem_card.services.data_service import DataService
+    from rem_card.ui.main_window import MainWindow
+    from rem_card.ui.shared.custom_message_box import CustomMessageBox
+
+    central = tmp_path / "central.db"
+    with closing(sqlite3.connect(central)) as conn:
+        conn.execute("CREATE TABLE synthetic (id INTEGER)")
+    db = SimpleNamespace(db_path=str(central), runtime_context=SimpleNamespace(mode="network"))
+    service = DataService(db, monitor_enabled=False)
+    callbacks, warnings, outcomes, exits = [], [], [], []
+    try:
+        journal_path = tmp_path / "pending.db"
+        facade = SimpleNamespace()
+        service.configure_clinical_writes(facade, "nurse", journal_path=journal_path)
+        command = clinical_write(facade, "mark_lab_order_completed", 37,
+                                 completed_at=datetime(2026, 11, 6, 11, 30), expected_revision=0)
+        shell.container = SimpleNamespace(data_service=service)
+        shell.role = "nurse"
+        shell.show()
+        monkeypatch.setattr(shell, "_save_geometry", lambda _: None)
+        monkeypatch.setattr(shell, "_wait_before_drain", lambda: exits.append(True))
+        monkeypatch.setattr(CustomMessageBox, "warning", lambda _, title, message: warnings.append(message))
+        with closing(sqlite3.connect(journal_path, isolation_level=None)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            assert service.enqueue_write("lab_mark:37", command, on_error=callbacks.append,
+                                         on_settled=lambda state, error: outcomes.append((state, error)))
+            if already_queued:
+                # The signal is queued but Qt has not dispatched the callback yet.
+                assert service._wait_for_write_submissions(5)
+                assert service.clinical_intake_exit_state() == (False, True, 1)
+                shell.request_application_exit(confirmed=True)
+            service.quiesce_runtime_outage_background_work({"role": "nurse"})
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                outcome = pool.submit(MainWindow._drain_runtime_outage, service, "nurse").result(timeout=8)
+            lock.rollback()
+
+        def finish_nurse(*_args):
+            shell._restart = True
+
+        worker = object()
+        host = SimpleNamespace(
+            _runtime_outage_worker=worker, _runtime_outage_context=(shell.container, service, "nurse"),
+            _runtime_outage_context_is_current=lambda *_: True, _finish_nurse_runtime_outage=finish_nurse,
+            close=shell._finish_runtime_outage,
+        )
+        MainWindow._complete_runtime_outage_drain(host, worker, outcome=outcome)
+        QTest.qWait(100)
+        assert outcome[0] and outcome[1]["queue_settled"]
+        (state, error), = outcomes
+        assert state == "failed" and isinstance(error, ClinicalJournalBusy)
+        assert service._clinical_writes.journal.read() == [] and not command.is_journaled
+        assert not callbacks and service.clinical_intake_exit_state() == (False, False, 1)
+        assert service.take_shutdown_intake_notices() == ()
+        message, = warnings
+        assert "Лабораторные анализы" in message and "Запись №37" in message and "11:30" in message
+        assert exits == [True] and shell._leaving and shell._restart and not shell.isVisible()
+    finally:
+        assert service.shutdown(timeout=5, application_exit=True)
+
+
 @pytest.mark.parametrize('active,pending,expected', [(False, 0, False), (False, 2, True), (True, 0, True)])
 def test_opblock_scheduler_is_created_only_for_role_or_pending_queue(tmp_path, monkeypatch, active, pending, expected):
     from unittest.mock import Mock
@@ -1330,6 +1398,36 @@ def test_cancelled_close_can_resume_normal_single_instance_activation(shell):
     assert not guard.armed
 
 
+def test_busy_journal_rechecks_interrupted_command_without_new_login(shell, tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from PySide6.QtWidgets import QPushButton
+    from test_clinical_recovery_queue import _interrupted_balances
+    from test_clinical_write_journal import _isolated_shared_db
+
+    def button(text):
+        return next((b for b in shell.findChildren(QPushButton) if b.isVisible() and b.text() == text), None)
+
+    with _isolated_shared_db(tmp_path, monkeypatch, role="nurse") as (db, data):
+        coordinator, (pending_id,) = _interrupted_balances(db, data, tmp_path, [8])
+        journal = coordinator.journal
+        shell.container = SimpleNamespace(data_service=data)
+        shell.role, shell.session_id = "nurse", "session"
+        with closing(sqlite3.connect(journal.path, isolation_level=None)) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            data.configure_clinical_writes(SimpleNamespace(fluid_service=db), "nurse", journal_path=journal.path)
+            shell._recover_interrupted_writes()
+            _wait_for(lambda: button("Повторить проверку"))
+            lock.rollback()
+        button("Повторить проверку").click()
+        _wait_for(lambda: button("Повторить запись"))
+        row, = journal.read()
+        assert row["operation_id"] == pending_id and row["state"] == "failed" and row["retryable"]
+        with closing(sqlite3.connect(db.db_path)) as central:
+            assert central.execute("SELECT COUNT(*) FROM runtime_write_receipts").fetchone() == (0,)
+        button("Повторить запись").window().reject()
+
+
 def test_recovered_clinical_conflict_refreshes_central_data_without_retrying(shell):
     from PySide6.QtWidgets import QPushButton
     from rem_card.ui.shared.custom_message_box import CustomMessageBox
@@ -1341,7 +1439,7 @@ def test_recovered_clinical_conflict_refreshes_central_data_without_retrying(she
             "state": "conflict", "operation_id": "operation", "label": "Баланс жидкости",
             "admission_id": 21, "accepted_at": time.time(),
         }]),
-        discard_recovered_clinical_write=lambda operation: calls.append(("discard", operation)),
+        discard_recovered_clinical_write=lambda operation: calls.append(("discard", operation)) or True,
         retry_recovered_clinical_write=lambda *args: pytest.fail("a conflict was retried"),
     )
     shell.container = SimpleNamespace(
@@ -1357,6 +1455,7 @@ def test_recovered_clinical_conflict_refreshes_central_data_without_retrying(she
     actions = [button for button in dialog.findChildren(QPushButton) if button.objectName() == "DialogOkBtn"]
     assert [button.text() for button in actions] == ["Обновить"]
     actions[0].click()
+    _wait_for(lambda: len(calls) == 3)
     assert calls == [("central", 21), ("refresh", True), ("discard", "operation")]
 
 
@@ -1394,7 +1493,7 @@ def test_recovered_confirmed_failure_offers_explicit_retry_or_cancel(shell, acti
 
     service = SimpleNamespace(
         retry_recovered_clinical_write=retry,
-        discard_recovered_clinical_write=lambda operation: calls.append(("discard", operation)),
+        discard_recovered_clinical_write=lambda operation: calls.append(("discard", operation)) or True,
     )
     show_recovered_writes(shell, service, [{
         "state": "failed", "operation_id": "operation", "retryable": True, "admission_id": 21,
@@ -1405,6 +1504,7 @@ def test_recovered_confirmed_failure_offers_explicit_retry_or_cancel(shell, acti
     assert calls == []
     next(button for button in actions if button.text() == action).click()
     expected = [("retry", "operation"), ("refresh", 21)] if action == "Повторить запись" else [("discard", "operation")]
+    _wait_for(lambda: bool(calls))
     assert calls == expected
 
 
@@ -1414,7 +1514,7 @@ def test_recovery_of_abandoned_order_followup_does_not_offer_retry(shell):
     from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
 
     discarded = []
-    service = SimpleNamespace(discard_recovered_clinical_write=discarded.append)
+    service = SimpleNamespace(discard_recovered_clinical_write=lambda operation: discarded.append(operation) or True)
     show_recovered_writes(shell, service, [{
         "state": "dependency_abandoned", "operation_id": "followup",
     }], lambda: True, lambda _: None)
@@ -1422,6 +1522,7 @@ def test_recovery_of_abandoned_order_followup_does_not_offer_retry(shell):
     buttons = [button for button in dialog.findChildren(QPushButton) if button.objectName() == "DialogOkBtn"]
     assert [button.text() for button in buttons] == ["Понятно", "Отменить действие"]
     buttons[1].click()
+    _wait_for(lambda: bool(discarded))
     assert discarded == ["followup"]
 
 

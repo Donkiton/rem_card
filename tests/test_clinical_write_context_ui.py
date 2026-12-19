@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
@@ -571,6 +572,16 @@ def test_failed_balance_load_keeps_last_good_snapshot_and_reports_status(app):
     sync.shutdown()
 
 
+def _wait_for_discard(app, predicate):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return
+        time.sleep(0.005)
+    pytest.fail("Timed out waiting for the local journal or its Qt callback")
+
+
 @pytest.mark.parametrize("action", ["close", "esc", "shutdown", "cancel", "retry"])
 def test_busy_dialog_discards_only_explicit_cancel(app, tmp_path, action):
     from rem_card.app.clinical_write_journal import ClinicalWriteJournal
@@ -608,9 +619,181 @@ def test_busy_dialog_discards_only_explicit_cancel(app, tmp_path, action):
     )
 
     reopened = ClinicalWriteJournal(path, source, "doctor")
+    if action == "cancel":
+        _wait_for_discard(app, lambda: not reopened.read())
     remaining = [(row["state"], row["retryable"]) for row in reopened.read()]
     assert remaining == ([] if action == "cancel" else [("failed", 1)])
     assert retried == ([True] if action == "retry" else [])
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_busy_journal_retries_only_explicit_discard_off_ui_thread(app, tmp_path, recovery):
+    from rem_card.app.clinical_write_journal import ClinicalWriteJournal
+    from rem_card.services.clinical_write import ClinicalWriteCoordinator, clinical_write
+    from rem_card.services.data_service import DataService
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    journal = ClinicalWriteJournal(tmp_path / "pending.db", str(tmp_path / "central.db"), "doctor")
+    coordinator = ClinicalWriteCoordinator(None, None, journal, "generation", "doctor", DataService._terminal_write_state)
+    service = SimpleNamespace(_clinical_writes=coordinator)
+    service.discard_recovered_clinical_write = DataService.discard_recovered_clinical_write.__get__(service)
+    operation = clinical_write(service, "upsert_hourly_output", 1, SHIFT, 8, "urine", 60, target="fluid")
+    coordinator.prepare(operation, "balance:1")
+    busy = sqlite3.OperationalError("database is locked")
+    assert coordinator.failed(operation.operation_id, busy) == "failed"
+    initial = journal.read()
+    attempts, writes = [], []
+    remove = journal.remove
+
+    def tracked_remove(operation_id, **kwargs):
+        attempts.append((operation_id, threading.get_ident()))
+        return remove(operation_id, **kwargs)
+
+    journal.remove = tracked_remove
+    parent = QWidget()
+
+    def click(text):
+        dialog = app.activeModalWidget()
+        next(button for button in dialog.findChildren(QPushButton) if button.text() == text).click()
+
+    with closing(sqlite3.connect(journal.path)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        if recovery:
+            show_recovered_writes(parent, service, initial, lambda: True, writes.append)
+            click("Отменить действие")
+        else:
+            controller = BalanceController(service, 1, SHIFT)
+            controller.grid = parent
+            QTimer.singleShot(0, lambda: click("Отменить"))
+            controller._show_write_failure(
+                busy, controller._context_key(), controller._context_generation,
+                "Синтетическая запись", operation, lambda: writes.append("retry"),
+            )
+        _wait_for_discard(app, lambda: app.activeModalWidget() is not None)
+        assert journal.read() == initial
+        assert [b.text() for b in app.activeModalWidget().findChildren(QPushButton, "DialogOkBtn")] == [
+            "Повторить отмену", "Отложить",
+        ]
+
+    click("Повторить отмену")
+    _wait_for_discard(app, lambda: not journal.read())
+    assert [op for op, _ in attempts] == [operation.operation_id] * 2
+    assert all(worker != threading.get_ident() for _, worker in attempts)
+    assert not writes
+
+
+def test_discard_false_defers_recovery_and_never_resubmits_on_escape(app):
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    parent = QWidget()
+    calls = []
+
+    def refuse(operation):
+        calls.append(operation)
+        return False
+
+    show_recovered_writes(parent, SimpleNamespace(discard_recovered_clinical_write=refuse), [
+        {"state": "failed", "operation_id": "first", "retryable": True},
+        {"state": "unknown", "operation_id": "second"},
+    ], lambda: True, lambda _: None)
+    app.activeModalWidget().findChildren(QPushButton, "DialogOkBtn")[1].click()
+    _wait_for_discard(app, lambda: app.activeModalWidget() is not None)
+    assert app.activeModalWidget().findChild(QPushButton, "DialogOkBtn").text() == "Повторить отмену"
+    QTest.keyClick(app.activeModalWidget(), Qt.Key_Escape)
+    _wait_for_discard(app, lambda: app.activeModalWidget() is not None)
+    assert app.activeModalWidget().findChild(QPushButton, "DialogOkBtn").text() == "Понятно"
+    assert calls == ["first"]
+
+
+def test_recovery_discard_finishes_without_reopening_a_closed_session(app):
+    from rem_card.ui.shared.async_call import AsyncCallThread
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    parent = QWidget()
+    session_active = True
+    started, release = threading.Event(), threading.Event()
+
+    def remove(_operation):
+        started.set()
+        release.wait(2)
+        raise sqlite3.OperationalError("database is locked")
+
+    show_recovered_writes(parent, SimpleNamespace(discard_recovered_clinical_write=remove), [
+        {"state": "failed", "operation_id": "first", "retryable": True},
+    ], lambda: session_active, lambda _: None)
+    app.activeModalWidget().findChildren(QPushButton, "DialogOkBtn")[1].click()
+    assert started.wait(1)
+    session_active = False
+    release.set()
+    assert AsyncCallThread.shutdown_all(timeout_ms=2000)
+    app.processEvents()
+    assert app.activeModalWidget() is None
+
+
+def test_balance_discard_error_does_not_open_a_dialog_while_leaving_role(app):
+    from rem_card.ui.shared.clinical_write_dialog import discard_clinical_write
+
+    shell = QWidget()
+    grid = QWidget(shell)
+    shell.show()
+    release = threading.Event()
+    checked = []
+
+    def remove():
+        release.wait(2)
+        return False
+
+    discard_clinical_write(grid, remove, message="Баланс жидкости", is_current=lambda: checked.append(True) or True)
+    shell._leaving = True
+    release.set()
+    _wait_for_discard(app, lambda: checked)
+    assert not grid.findChildren(QPushButton, "DialogOkBtn")
+
+
+def test_failed_retry_keeps_previously_dismissed_recovery_records_deferred(app):
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    parent = QWidget()
+    records = [{"state": "unknown", "operation_id": "deferred"},
+               {"state": "failed", "operation_id": "second", "retryable": True}]
+    service = SimpleNamespace(
+        retry_recovered_clinical_write=lambda op, on_success, on_error: on_error(RuntimeError()),
+        recover_clinical_writes=lambda on_success, on_error: on_success(records),
+    )
+    show_recovered_writes(parent, service, records, lambda: True, lambda _: None)
+    app.activeModalWidget().reject()
+    _wait_for_discard(app, lambda: app.activeModalWidget() is not None)
+    app.activeModalWidget().findChild(QPushButton, "DialogOkBtn").click()
+    _wait_for_discard(app, lambda: app.activeModalWidget() is not None)
+    assert app.activeModalWidget().findChild(QPushButton, "DialogOkBtn").text() == "Повторить запись"
+
+
+def test_discard_parent_rechecks_followup_before_offering_retry(app):
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    parent = QWidget()
+    removed = []
+    deferred = {"state": "unknown", "operation_id": "deferred"}
+    first = {"state": "failed", "operation_id": "first", "retryable": True}
+    child = {"state": "failed", "operation_id": "child", "parent_operation_id": "first", "retryable": True}
+
+    def recheck(*, on_success, on_error):
+        assert removed == ["first"]
+        assert threading.current_thread() is threading.main_thread()
+        on_success([deferred, dict(child, state="dependency_abandoned", retryable=False)])
+
+    service = SimpleNamespace(
+        discard_recovered_clinical_write=lambda op: removed.append(op) or True,
+        recover_clinical_writes=recheck,
+    )
+    show_recovered_writes(parent, service, [deferred, first, child], lambda: True, lambda _: None)
+    app.activeModalWidget().reject()
+    _wait_for_discard(app, lambda: app.activeModalWidget() is not None)
+    app.activeModalWidget().findChildren(QPushButton, "DialogOkBtn")[1].click()
+    _wait_for_discard(app, lambda: app.activeModalWidget() is not None)
+    assert [b.text() for b in app.activeModalWidget().findChildren(QPushButton, "DialogOkBtn")] == [
+        "Понятно", "Отменить действие",
+    ]
 
 
 def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed_revision(app, monkeypatch):

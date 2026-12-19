@@ -1,12 +1,14 @@
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QCoreApplication, Qt, QTimer
+from PySide6.QtWidgets import QPushButton
 from shiboken6 import isValid
 
 from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
 from rem_card.services.clinical_write import (
-    ClinicalJournalBusy, ClinicalOrderDependencyPending, is_retryable_clinical_failure,
+    ClinicalJournalBusy, ClinicalOrderDependencyPending, ClinicalWrite, is_retryable_clinical_failure,
 )
 from rem_card.services.concurrency import DataConflictError
 from rem_card.services.write_dispatch import service_write_failure_state
+from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
 
@@ -42,7 +44,67 @@ def defer_clinical_intake_exit(window, containers, resume, stay):
     return True
 
 
-def show_clinical_write_failure(parent, error, *, message, refresh=None, retry=None, discard=None, fallback=None):
+def discard_clinical_write(parent, discard, *, message, on_removed=None, on_deferred=None, is_current=None):
+    """Only the journal operation runs off the GUI thread. Retry never resubmits the write."""
+    action = getattr(discard, "__self__", None)
+    if isinstance(action, ClinicalWrite) and not action.is_journaled:
+        # A rejected local intake has no durable command to remove.
+        return
+
+    def current():
+        if QCoreApplication.closingDown() or (parent is not None and not isValid(parent)):
+            return False
+        if is_current is not None and not is_current():
+            return False
+        widget = parent
+        while widget is not None:
+            if getattr(widget, "_is_closing", False) or getattr(widget, "_leaving", False):
+                return False
+            widget = widget.parentWidget()
+        return True
+
+    def completed(removed):
+        if not current():
+            return
+        if removed:
+            if on_removed:
+                on_removed()
+            return
+        dialog = CustomMessageBox(
+            "Отмена не подтверждена",
+            f"{message}\n\nНе удалось подтвердить удаление действия из локального журнала. "
+            "Повторите отмену или проверьте действие при следующем входе.",
+            parent=parent, action_buttons=[("Повторить отмену", CustomMessageBox.Retry),
+                                           ("Отложить", CustomMessageBox.Ok)],
+        )
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        for button in dialog.findChildren(QPushButton, "DialogOkBtn"):
+            button.setAutoDefault(False)
+
+        def decided(choice):
+            if current():
+                if choice == CustomMessageBox.Retry:
+                    start()
+                elif on_deferred:
+                    on_deferred()
+
+        dialog.finished.connect(decided)
+        dialog.open()
+
+    def start():
+        worker = AsyncCallThread(discard)
+        worker.succeeded.connect(completed, Qt.QueuedConnection)
+        worker.failed.connect(lambda _error: completed(False), Qt.QueuedConnection)
+        try:
+            worker.start()
+        except RuntimeError:
+            completed(False)
+
+    start()
+
+
+def show_clinical_write_failure(parent, error, *, message, refresh=None, retry=None, discard=None, fallback=None,
+                                on_discarded=None):
     discard = discard or getattr(error, "discard_clinical_write", None)
     retry = retry or getattr(error, "retry_clinical_write", None)
     if isinstance(error, DataConflictError) and refresh is not None:
@@ -53,7 +115,7 @@ def show_clinical_write_failure(parent, error, *, message, refresh=None, retry=N
         if response == CustomMessageBox.Ok:
             refresh()
             if discard is not None:
-                discard()
+                discard_clinical_write(parent, discard, message=message, on_removed=on_discarded)
         return
 
     if service_write_failure_state(error) == "unknown":
@@ -77,7 +139,7 @@ def show_clinical_write_failure(parent, error, *, message, refresh=None, retry=N
         if response == CustomMessageBox.Retry:
             retry()
         elif response == CustomMessageBox.Cancel and discard is not None:
-            discard()
+            discard_clinical_write(parent, discard, message=message, on_removed=on_discarded)
         return
 
     if fallback is not None:

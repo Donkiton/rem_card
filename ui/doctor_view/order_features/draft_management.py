@@ -21,7 +21,8 @@ from rem_card.services.orders_sync_observability import record_orders_sync_event
 from rem_card.services.shift_service import ShiftService
 from rem_card.services.write_dispatch import service_write_failure_state
 from rem_card.ui.shared.clinical_write_dialog import (
-    refresh_clinical_write_context, show_clinical_write_failure, show_detached_clinical_write_failure,
+    discard_clinical_write, refresh_clinical_write_context, show_clinical_write_failure,
+    show_detached_clinical_write_failure,
 )
 import time
 
@@ -920,16 +921,16 @@ class DraftManagementMixin:
             self.check_drafts()
             self.localDraftResolutionFinished.emit(False)
             if service is self.service and self._is_current_context(target_admission_id, target_shift_date):
-                retry, discard = submit, operation.discard
+                retry, on_discarded = submit, None
                 message = "Не удалось сохранить лист назначений."
                 if followup is not None and state == "failed" and is_retryable_clinical_failure(exc):
-                    retry, discard = self._failed_draft_chain_actions(operation, queued, followup, submit)
+                    retry, on_discarded = self._failed_draft_chain_actions(queued, followup, submit)
                 if queued is not None:
                     message = "Не удалось подтвердить первое сохранение. Проверьте результат перед новым вводом."
                 elif accepted is not None and not operation.is_journaled:
                     message = "Повторное сохранение не принято в локальный журнал. Изменения остались в черновике."
                 show_clinical_write_failure(
-                    self, exc, message=message, retry=retry, discard=discard,
+                    self, exc, message=message, retry=retry, discard=operation.discard, on_discarded=on_discarded,
                     refresh=lambda: refresh_clinical_write_context(
                         service, lambda: self._refresh_after_draft_conflict(payload), target_admission_id,
                     ),
@@ -978,25 +979,23 @@ class DraftManagementMixin:
             if "outcome" in accepted:
                 finish_accepted(*accepted.pop("outcome"))
 
-    @staticmethod
-    def _failed_draft_chain_actions(operation, queued, followup, submit):
+    def _failed_draft_chain_actions(self, queued, followup, submit):
         def retry():
             submit(restore_followup=(queued, followup))
 
-        def discard():
-            if not operation.discard():
-                return
-
+        def parent_removed():
             def discard_followup(outcome, _value):
                 if outcome == "error":
-                    followup["operation"].discard()
+                    discard_clinical_write(
+                        self, followup["operation"].discard, message="Повторное сохранение листа назначений.",
+                    )
 
             if "outcome" in followup:
                 discard_followup(*followup.pop("outcome"))
             else:
                 followup["callback"] = discard_followup
 
-        return retry, discard
+        return retry, parent_removed
 
     def clear_drafts(self):
         if not self.admission_id or self._forced_read_only: return

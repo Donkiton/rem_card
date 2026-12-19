@@ -6,11 +6,22 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from rem_card.app.db_access_classifier import classify_database_access
 from rem_card.app.role_admission import file_identity
+
+
+def is_sqlite_busy(exc: Exception) -> bool:
+    if not isinstance(exc, sqlite3.Error):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return classify_database_access(exc).category == "locked_busy"
 
 
 def _digest(value: object) -> str:
@@ -51,12 +62,26 @@ def unprotect_bytes(payload: bytes) -> bytes:
 
 
 class ClinicalWriteJournal:
-    def __init__(self, path: str | Path, source: str, role: str):
+    def __init__(self, path: str | Path, source: str, role: str, *, defer_if_busy: bool = False):
         self.path = Path(path)
         self.source = database_key(source)
         self.role = role
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with self._connect() as conn:
+        self._schema_ready = False
+        self._schema_lock = threading.Lock()
+        try:
+            with self._connect(timeout=0 if defer_if_busy else 0.25):
+                pass
+        except sqlite3.Error as exc:
+            # Keep the original role, source and coordinator. Intake or recovery
+            # will finish initialization on its own worker when the lock clears.
+            if not defer_if_busy or not is_sqlite_busy(exc):
+                raise
+
+    def _ensure_schema(self, conn):
+        with self._schema_lock:
+            if self._schema_ready:
+                return
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS clinical_write_intents (
@@ -87,6 +112,7 @@ class ClinicalWriteJournal:
                 "CREATE INDEX IF NOT EXISTS order_write_projection_scope "
                 "ON order_write_projections(source, role, recorded_at)"
             )
+            self._schema_ready = True
 
     def store_order_projection(self, operation_id, generation, payload):
         now = time.time()
@@ -117,15 +143,17 @@ class ClinicalWriteJournal:
         return unprotect_payload(row["payload"]) if row else None
 
     @contextmanager
-    def _connect(self):
+    def _connect(self, *, timeout=0.25):
         if os.name != "nt":
             descriptor = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
             os.close(descriptor)
-        conn = sqlite3.connect(self.path, timeout=0.25, isolation_level=None)
+        conn = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA secure_delete=ON")
+            if not self._schema_ready:
+                self._ensure_schema(conn)
             yield conn
         finally:
             conn.close()

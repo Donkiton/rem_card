@@ -657,6 +657,15 @@ class MainWindow(QMainWindow):
         if worker is None or worker is not self._runtime_outage_worker:
             return
         container, data_service, role = self._runtime_outage_context
+        intake_state = getattr(data_service, "clinical_intake_exit_state", None)
+        if (self._runtime_outage_context_is_current(container, data_service)
+                and callable(intake_state) and intake_state()[0]):
+            # A drain timeout may precede the last *local* intake result.
+            # Keep the transition registered while the GUI remains responsive.
+            QTimer.singleShot(25, self, lambda: self._complete_runtime_outage_drain(
+                worker, outcome=outcome, error=error,
+            ))
+            return
         self._runtime_outage_worker = None
         self._runtime_outage_context = None
         resume_exit = getattr(self, "_runtime_outage_exit_callback", None)
@@ -664,6 +673,20 @@ class MainWindow(QMainWindow):
         if not self._runtime_outage_context_is_current(container, data_service):
             return
         try:
+            take_notices = getattr(data_service, "take_shutdown_intake_notices", None)
+            if callable(take_notices):
+                from rem_card.ui.shared.custom_message_box import CustomMessageBox
+
+                notices = take_notices()
+                for start in range(0, len(notices), 5):
+                    CustomMessageBox.warning(
+                        None, "Локальный журнал не принял действия",
+                        "\n\n".join(notices[start:start + 5])
+                        + "\n\nПосле входа проверьте карту и список восстановления. "
+                        "Действия вне журнала автоматически не повторятся.",
+                    )
+                    if not self._runtime_outage_context_is_current(container, data_service):
+                        return
             if error is not None:
                 raise error
             if role == ROLE_NURSE:
