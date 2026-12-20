@@ -1,0 +1,6 @@
+interface:
+  display_name: "Сверка документации РемКарты"
+  short_description: "Обновить документацию по истории объединённых PR"
+
+policy:
+  allow_implicit_invocation: false
