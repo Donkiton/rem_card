@@ -29,7 +29,7 @@ from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.version import APP_VERSION
 from rem_card.app.unified_db_schema import SCHEMA_REQUIRED_CLIENT_VERSION
 from rem_card.app.startup_check_worker import (
-    StartupCheckAborted, check_startup_cancelled, startup_access_waiter,
+    StartupCheckAborted, check_startup_cancelled, startup_access_waiter, wait_for_schema_migration,
 )
 from rem_card.app import role_admission
 from rem_card.app.sqlite_shared import (
@@ -51,11 +51,16 @@ DB_LOCK_WAIT_SEC = 60
 LOCK_HEARTBEAT_SEC = 5
 CLIENT_POLICY_LOCK_WAIT_SEC = 5.0
 CLIENT_POLICY_LOCK_RETRY_SEC = 0.05
+_POLICY_RETRY_DELAYS = (0.035, 0.055, 0.1, 0.2, 0.4, 0.4)
 STARTUP_GUARD_QUICKCHECK_ENV = "REMCARD_STARTUP_GUARD_QUICKCHECK_OK"
 
 
 class StartupPolicyError(RuntimeError):
     pass
+
+
+class _RecheckAfterMigration(Exception):
+    """Restart admission from policy validation with no pre-migration snapshot."""
 
 
 @dataclass
@@ -311,6 +316,20 @@ def _default_client_policy() -> dict[str, Any]:
     }
 
 
+def _policy_io(operation, action):
+    # Windows reports an open destination as ACCESS_DENIED and a held
+    # source as SHARING_VIOLATION. Never fall back to writing in place.
+    for attempt in range(len(_POLICY_RETRY_DELAYS) + 1):
+        try:
+            return action()
+        except OSError as exc:
+            code = getattr(exc, "winerror", None)
+            if code not in (5, 32, 33) or attempt == len(_POLICY_RETRY_DELAYS):
+                raise
+            event("client_policy_retry", operation=operation, winerror=code, attempt=attempt + 1)
+            (startup_access_waiter() or time.sleep)(_POLICY_RETRY_DELAYS[attempt])
+
+
 def _write_client_policy_atomically(policy_path: str, policy: dict[str, Any]) -> None:
     """Keep the last complete access policy if writing/replacing its successor fails."""
     parent = os.path.dirname(os.path.abspath(policy_path))
@@ -325,13 +344,16 @@ def _write_client_policy_atomically(policy_path: str, policy: dict[str, Any]) ->
             json.dump(policy, fh, ensure_ascii=False, indent=2)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(temporary_path, policy_path)
-    finally:
+        _policy_io("replace", partial(os.replace, temporary_path, policy_path))
+    except BaseException:
         if temporary_path is not None:
             try:
-                os.remove(temporary_path)
+                _policy_io("cleanup", partial(os.remove, temporary_path))
             except FileNotFoundError:
                 pass
+            except (OSError, StartupCheckAborted) as cleanup:
+                event("client_policy_cleanup_failed", winerror=getattr(cleanup, "winerror", None))
+        raise
 
 
 @contextmanager
@@ -349,7 +371,7 @@ def _client_policy_write_lock(policy_path: str):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise StartupPolicyError("Политика доступа к базе занята. Повторите запуск программы.")
-        time.sleep(min(CLIENT_POLICY_LOCK_RETRY_SEC, remaining))
+        (startup_access_waiter() or time.sleep)(min(CLIENT_POLICY_LOCK_RETRY_SEC, remaining))
     try:
         yield
     finally:
@@ -358,9 +380,12 @@ def _client_policy_write_lock(policy_path: str):
 
 
 def _read_client_policy(policy_path: str) -> tuple[dict[str, Any], bool]:
-    try:
+    def read():
         with open(policy_path, "r", encoding="utf-8") as fh:
-            policy = json.load(fh)
+            return json.load(fh)
+
+    try:
+        policy = _policy_io("read", read)
     except FileNotFoundError:
         return _default_client_policy(), True
     if not isinstance(policy, dict):
@@ -425,6 +450,17 @@ def _load_or_create_client_policy(baza_dir: str, role: Optional[str]) -> dict[st
             details={"policy_path": policy_path, "required_db_profile": NETWORK_SAFE_DB_PROFILE},
         )
 
+    min_version = _validate_client_policy(policy)
+    write_audit_event(
+        "client_policy_loaded",
+        baza_dir=baza_dir,
+        role=role,
+        details={"policy_path": policy_path, "min_client_version": min_version},
+    )
+    return policy
+
+
+def _validate_client_policy(policy: dict[str, Any]) -> str:
     min_version = str(policy.get("min_client_version") or REQUIRED_CLIENT_POLICY_VERSION)
     if _compare_client_versions(APP_VERSION, min_version) < 0:
         raise StartupPolicyError("Версия программы устарела. Работа с базой заблокирована. Обновите программу.")
@@ -435,13 +471,7 @@ def _load_or_create_client_policy(baza_dir: str, role: Optional[str]) -> dict[st
     if bool(policy.get("wal_allowed_on_shared_db")):
         raise StartupPolicyError("Работа заблокирована: WAL для сетевой базы запрещён.")
 
-    write_audit_event(
-        "client_policy_loaded",
-        baza_dir=baza_dir,
-        role=role,
-        details={"policy_path": policy_path, "min_client_version": min_version},
-    )
-    return policy
+    return min_version
 
 
 def update_client_policy_min_version(
@@ -458,6 +488,7 @@ def update_client_policy_min_version(
     with _client_policy_write_lock(policy_path):
         policy, created = _read_client_policy(policy_path)
         changed = _complete_client_policy(policy) or created
+        _validate_client_policy(policy)
         target = str(min_client_version or REQUIRED_CLIENT_POLICY_VERSION)
         if _compare_client_versions(target, SCHEMA_REQUIRED_CLIENT_VERSION) < 0:
             target = SCHEMA_REQUIRED_CLIENT_VERSION
@@ -521,6 +552,9 @@ def _acquire_lock_with_wait(
                 _release_lock(lock, heartbeat)
                 raise
             return lock, heartbeat
+        if (source == "db_profile" and role in {"doctor", "nurse"}
+                and wait_for_schema_migration(lock_path, timeout=deadline - time.monotonic())):
+            raise _RecheckAfterMigration()
         now = time.time()
         if now - last_log >= 10:
             last_log = now
@@ -662,9 +696,16 @@ def _check_quick_with_retries(
     # A worker making a snapshot would yield to the lock held by its own
     # parent. Recovery needs a direct read of the source under that lock.
     check = getattr(runner, "recheck_under_writer", _check_quick) if under_writer_lock else _check_quick
-    for attempt in range(1, attempts):
+    attempt = 0
+    while True:
+        attempt += 1
         ok, result, confirmed_corruption = check(db_path)
         if ok or confirmed_corruption or not _is_retryable_availability_error(result):
+            return ok, result, confirmed_corruption
+        if (not under_writer_lock and role in {"doctor", "nurse"}
+                and wait_for_schema_migration(os.path.join(os.path.dirname(db_path), "db.lock"))):
+            raise _RecheckAfterMigration()
+        if attempt >= attempts:
             return ok, result, confirmed_corruption
         write_audit_event(
             "db_guard_retry",
@@ -673,7 +714,6 @@ def _check_quick_with_retries(
             details={"db_path": db_path, "attempt": attempt, "reason": result},
         )
         (startup_access_waiter() or time.sleep)(2.0)
-    return check(db_path)
 
 
 def _publish_startup_quickcheck_result(db_path: str, *, check_mode="full", full_checked_at_epoch=None) -> None:
@@ -742,6 +782,22 @@ def _startup_scan_expired(checked_monotonic, checked_epoch):
             or not 0 <= time.time() - checked_epoch < role_admission.ADMISSION_TTL_SEC)
 
 
+def _confirm_startup_state(db_path, admission_probe, state, generation):
+    current = admission_probe(db_path)
+    if generation != role_admission.admission_generation():
+        return False
+    if current == state:
+        return True
+    # A fast migration can finish between releasing db_profile and the
+    # confirmation probe. Never carry the old snapshot across this boundary.
+    if current and current["identity"] == state["identity"] and any(
+            current.get(key) != state.get(key) for key in ("migration", "revision")):
+        raise _RecheckAfterMigration()
+    if current is None and wait_for_schema_migration(os.path.join(os.path.dirname(db_path), "db.lock")):
+        raise _RecheckAfterMigration()
+    return False
+
+
 def _remember_startup_admission(runner, db_path, admission_probe, *, generation,
                                 checked_monotonic, checked_at_epoch):
     state = getattr(runner, "admission_receipt", None)
@@ -751,8 +807,8 @@ def _remember_startup_admission(runner, db_path, admission_probe, *, generation,
     requires_confirmation = snapshot or getattr(runner, "requires_confirmation", False)
     try:
         identity_matches = role_admission.file_identity(db_path) == state["identity"]
-        if requires_confirmation and (not identity_matches or admission_probe(db_path) != state
-                         or generation != role_admission.admission_generation()):
+        if requires_confirmation and (not identity_matches or not _confirm_startup_state(
+                db_path, admission_probe, state, generation)):
             raise RuntimeError("Состояние базы изменилось во время подготовки. Повторите вход.")
         if not identity_matches:
             return
@@ -1422,6 +1478,15 @@ def recover_shared_db_with_locks(
 
 
 def run_startup_db_guard(role: Optional[str] = None) -> StartupGuardResult:
+    for _ in range(2):
+        try:
+            return _startup_guard_attempt(role)
+        except _RecheckAfterMigration:
+            check_startup_cancelled()
+    raise StartupCheckAborted("migration_timeout")
+
+
+def _startup_guard_attempt(role: Optional[str]) -> StartupGuardResult:
     generation = role_admission.admission_generation()
     try:
         result = _run_startup_db_guard(role, generation=generation)
@@ -1465,6 +1530,8 @@ def _run_startup_db_guard(role: Optional[str], *, generation: int) -> StartupGua
         _ensure_guard_dirs(baza_dir)
         write_audit_event("db_guard_start", baza_dir=baza_dir, role=role, details={"baza_dir": baza_dir})
         _load_or_create_client_policy(baza_dir, role)
+    except StartupCheckAborted:
+        raise
     except Exception as exc:
         write_audit_event(
             "db_guard_failed",
@@ -1692,7 +1759,7 @@ def _run_startup_db_guard(role: Optional[str], *, generation: int) -> StartupGua
         check_startup_cancelled()
         check_step = "corruption_recovery"
         return recover_shared_db_with_locks(baza_dir=baza_dir, db_path=db_path, role=role, failure_reason=result)
-    except StartupCheckAborted:
+    except (StartupCheckAborted, _RecheckAfterMigration):
         # Cancellation/timeout is not corruption or an emergency-mode offer.
         raise
     except TimeoutError as exc:

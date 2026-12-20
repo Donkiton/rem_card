@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import sqlite3
@@ -188,6 +189,47 @@ class ClinicalOrderDependencyAbandoned(DataConflictError):
 _RECOVERY_READ_BUDGET_SEC = 1.0
 _RECOVERY_SQLITE_BUSY_SEC = 0.1
 _RECOVERY_READ_UNAVAILABLE = object()
+_SET_MARK_METHODS = {"set_nurse_order_mark", "set_doctor_order_mark"}
+_CANCEL_MARK_METHODS = {"cancel_nurse_order_mark", "cancel_doctor_order_mark"}
+_CLOSED_INTENTS = {"confirmed", "superseded"}
+_CURRENT_MARK_CELL = """
+    SELECT COALESCE(a.version, 0), a.actual_time, o.is_committed
+    FROM administrations a JOIN orders o ON o.id=a.order_id
+    WHERE a.id=? AND a.is_committed=1 AND COALESCE(a.status, '') NOT IN ('cancelled', 'deleted')
+      AND COALESCE(o.status, '') NOT IN ('cancelled', 'deleted')
+      AND a.id=(SELECT MAX(id) FROM administrations
+                WHERE order_id=a.order_id AND is_committed=1
+                  AND DATETIME(planned_time)=DATETIME(a.planned_time))
+"""
+
+
+def _mark_identity(decoded):
+    """Keep the original version guard even for cancellations without a click time."""
+    target, method, args, kwargs = decoded
+    if target != "facade" or method not in _SET_MARK_METHODS | _CANCEL_MARK_METHODS or not args:
+        return None
+    admin_id, version = args[0], kwargs.get("expected_version")
+    if type(admin_id) is not int or admin_id <= 0 or type(version) is not int or version < 0:
+        return None
+    if method in _CANCEL_MARK_METHODS:
+        return method, admin_id, None, version, None
+    if len(args) != 2 or set(kwargs) - {"marked_at", "expected_version", "performer_id"}:
+        return None
+    from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED
+
+    mark, performer = args[1], kwargs.get("performer_id")
+    if performer is not None and type(performer) is not int:
+        return None
+    if mark not in (NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED):
+        return None
+    return method, admin_id, mark, version, performer
+
+
+def _mark_request_id(generation, identity, marked_at):
+    # The receipt retains its unique operation_id. Index an opaque fingerprint of
+    # the exact second command so its time and target can be checked after restart.
+    payload = json.dumps([generation, identity, marked_at], separators=(",", ":"))
+    return "clinical-mark-v1:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class _ClinicalRecoveryProbe:
@@ -256,6 +298,42 @@ class _ClinicalRecoveryProbe:
         except OSError:
             # A failed SMB probe cannot establish that a missing receipt is final.
             return True
+
+    def reconcile_mark(self, row, identity, original_time, node_id):
+        method, admin_id, mark, version, performer = identity
+        current = self.fetch_one(_CURRENT_MARK_CELL, (admin_id,))
+        if current is _RECOVERY_READ_UNAVAILABLE:
+            return "unknown", False
+        if current is None:
+            return "conflict", False
+        # A doctor's edit can temporarily revert a published order to a draft.
+        if current[2] != 1:
+            return "unknown", False
+        if current[0] == version:
+            return "failed", True
+        if mark is None or not isinstance(original_time, datetime) or not node_id or node_id.startswith("legacy-"):
+            return "conflict", False
+        try:
+            if current[0] != version + 1 or datetime.fromisoformat(current[1]) <= original_time:
+                return "conflict", False
+        except (ValueError, TypeError):
+            return "conflict", False
+        # Verify the indexed receipt and the still-current, committed cell in
+        # one read. A cancelled, replaced or subsequently edited mark cannot match.
+        proof = self.fetch_one(
+            _CURRENT_MARK_CELL + """
+              AND a.version=? AND a.actual_time=? AND a.comment=? AND a.performer_id IS ?
+              AND EXISTS (SELECT 1 FROM runtime_write_receipts r
+                          WHERE r.request_id=? AND r.request_id<>'' AND r.operation_id<>?
+                            AND r.source=? AND r.role=? AND r.node_id=?
+                            AND r.committed_at > STRFTIME('%Y-%m-%d %H:%M:%f', ?, 'unixepoch'))""",
+            (admin_id, version + 1, current[1], mark, performer,
+             _mark_request_id(self.generation, identity, current[1]), row["operation_id"],
+             f"clinical:{method}", row["role"], node_id, row["accepted_at"]),
+        )
+        if proof is _RECOVERY_READ_UNAVAILABLE or (proof and proof[2] != 1):
+            return "unknown", False
+        return ("superseded" if proof else "conflict"), False
 
 
 def _pack(value):
@@ -467,6 +545,10 @@ class ClinicalWriteCoordinator:
         operation_id = row["operation_id"]
         decoded = self._decode_row(row)
         _target, method, _args, kwargs = decoded
+        identity = _mark_identity(decoded) if method in _SET_MARK_METHODS else None
+        request_id = None
+        if identity and isinstance(kwargs.get("marked_at"), datetime):
+            request_id = _mark_request_id(row["generation"], identity, kwargs["marked_at"].isoformat())
         parent = kwargs.get("parent_operation_id") if method == "commit_local_order_followup" else None
         # Older receipts stored their projection in the local journal. Resolve
         # the fallback before taking the shared DB lock, including for retries.
@@ -520,8 +602,9 @@ class ClinicalWriteCoordinator:
                 ) else "null"
             with transaction_body_step("receipt_insert"):
                 cursor.execute(
-                    "INSERT INTO runtime_write_receipts (operation_id, source, node_id, role, result_json) VALUES (?, ?, ?, ?, ?)",
-                    (operation_id, f"clinical:{method}", self.db._node_id, self.role, result_json),
+                    "INSERT INTO runtime_write_receipts (operation_id, source, node_id, role, result_json, request_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (operation_id, f"clinical:{method}", self.db._node_id, self.role, result_json, request_id),
                 )
             if preceding is not None:
                 result = dict(result, preceding_projection=preceding)
@@ -683,13 +766,19 @@ class ClinicalWriteCoordinator:
             ) if value)
         return context
 
-    def _recover_retryable(self, row, probe):
+    def _recover_retryable(self, row, probe, receipt_absent):
         try:
-            _target, method, _args, kwargs = self._validated_command(row)
+            decoded = self._validated_command(row)
+            _target, method, _args, kwargs = decoded
         except ClinicalIntentUnreadable:
             return "unreadable", False
         except DataConflictError:
             return "conflict", False
+        identity = _mark_identity(decoded)
+        if identity:
+            if not receipt_absent:
+                return "unknown", False
+            return probe.reconcile_mark(row, identity, kwargs.get("marked_at"), self.db._node_id)
         if method != "commit_local_order_followup":
             return "failed", True
         parent = kwargs["parent_operation_id"]
@@ -723,7 +812,7 @@ class ClinicalWriteCoordinator:
                 if resolved is not None and not resolved[1]:
                     return resolved
             if state in {"pending", "unknown"} or retryable:
-                return self._recover_retryable(row, probe)
+                return self._recover_retryable(row, probe, confirmed is False)
         return state, retryable
 
     def _settle_recovery_row(self, row, state, retryable, is_cancelled):
@@ -731,7 +820,7 @@ class ClinicalWriteCoordinator:
         with self._active_lock:
             if is_cancelled() or operation_id in self._active or self.journal.read(operation_id) != [row]:
                 return False
-            if state == "confirmed":
+            if state in _CLOSED_INTENTS:
                 self.journal.remove(operation_id)
                 self._unrecorded_failures.pop(operation_id, None)
                 return False
@@ -754,7 +843,7 @@ class ClinicalWriteCoordinator:
                     if operation_id in self._active:
                         continue
                 state, retryable = self._recovery_state(row, probe)
-                context = self._report_context(row, probe) if state != "confirmed" else {}
+                context = self._report_context(row, probe) if state not in _CLOSED_INTENTS else {}
                 if probe.wrong_database:
                     state, retryable = "wrong_database", False
                 if self._settle_recovery_row(row, state, retryable, is_cancelled):

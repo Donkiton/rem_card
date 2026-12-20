@@ -14,19 +14,25 @@ class StartupCheckAborted(RuntimeError):
     def __init__(self, reason="cancelled", *, cleanup_failed=False):
         self.reason = reason
         self.cleanup_failed = cleanup_failed
-        super().__init__("Вход отменён." if reason == "cancelled" else
-                         "Проверка базы не завершена. Повторите вход после проверки соединения.")
+        messages = {
+            "cancelled": "Вход отменён.",
+            "migration_timeout": "Обновление базы ещё не завершено. Повторите вход через несколько минут.",
+        }
+        super().__init__(messages.get(reason, "Проверка базы не завершена. Повторите вход после проверки соединения."))
 
 
 _runner = ContextVar("startup_readonly_check_runner", default=None)
+_migration_deadline = ContextVar("startup_migration_deadline", default=None)
 
 
 @contextmanager
 def startup_check_runner(runner):
     token = _runner.set(runner)
+    budget = _migration_deadline.set(None)
     try:
         yield
     finally:
+        _migration_deadline.reset(budget)
         _runner.reset(token)
 
 
@@ -44,6 +50,46 @@ def startup_access_waiter():
     """Keep admission cancellable without involving Qt outside role startup."""
     runner = current_startup_check_runner()
     return getattr(runner, "wait_for_access", None) or getattr(runner, "wait_retry", None)
+
+
+def wait_for_schema_migration(lock_path, *, timeout=60.0):
+    """Only wait for a live schema owner following a failed admission probe.
+
+    A released persistent db.lock still contains metadata. The holder probe
+    checks the system lock too. It never authorizes access or removes the file.
+    """
+    runner = current_startup_check_runner()
+    if not lock_path or runner is None:
+        return False
+    from rem_card.app.sqlite_shared import describe_sqlite_lock_holder
+
+    # Do not renew the migration budget when admission restarts or bootstrap
+    # encounters a second owner. Ordinary lock retry deadlines stay separate.
+    deadline = min(time.monotonic() + timeout, _migration_deadline.get() or float("inf"))
+
+    def poll(notify):
+        waited = False
+        wait = getattr(runner, "wait_recovery_lock", time.sleep)
+        while True:
+            check_startup_cancelled()
+            holder = describe_sqlite_lock_holder(lock_path)
+            if holder.get("holder_source") not in {"schema_init", "schema_migration"}:
+                return waited
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StartupCheckAborted("migration_timeout")
+            if not waited:
+                notify()
+                waited = True
+            wait(min(0.5, remaining))
+
+    responsive = getattr(runner, "wait_for_migration", None)
+    waited = responsive(poll) if responsive else poll(lambda: None)
+    if waited:
+        from rem_card.app.role_admission import invalidate_role_admission
+        _migration_deadline.set(deadline)
+        invalidate_role_admission()
+    return waited
 
 
 def _read_only_probe(path, sender, diagnostics, admission_mode=None, workspace=None, timeout=90.0):

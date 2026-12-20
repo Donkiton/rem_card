@@ -1,5 +1,4 @@
 import logging
-import json
 import os
 import socket
 import sqlite3
@@ -10,8 +9,11 @@ from datetime import datetime
 from typing import Any, Iterator, Optional
 
 from rem_card.app.sqlite_shared import FileWriteLock, backup_connection
-from rem_card.app.startup_check_worker import startup_access_waiter
-from rem_card.app.startup_db_guard import _compare_client_versions, update_client_policy_min_version
+from rem_card.app.startup_check_worker import startup_access_waiter, wait_for_schema_migration
+from rem_card.app.startup_db_guard import (
+    _compare_client_versions, _complete_client_policy, _read_client_policy,
+    _validate_client_policy, update_client_policy_min_version,
+)
 from rem_card.app.unified_db_schema import (
     SCHEMA_REQUIRED_CLIENT_VERSION,
     ensure_unified_schema,
@@ -24,6 +26,7 @@ from rem_card.app.client_build_profile import (
 
 
 SCHEMA_MIGRATION_LOCK_TIMEOUT_SEC = 60.0
+_MIGRATION_RETRY_WINDOW_SEC = 60 * 60
 
 
 @dataclass(frozen=True)
@@ -47,21 +50,27 @@ def _controller_owner_id(controller: Any) -> str:
     return str(getattr(controller, "owner_id", "") or f"{socket.gethostname()}:{os.getpid()}:schema_migration")
 
 
-def _wait_for_migration_lock(lock: FileWriteLock, owner_id: str, source: str, retry_delay: float = 0.2):
+def _wait_for_migration_lock(lock: FileWriteLock, owner_id: str, source: str, retry_delay: float = 0.2,
+                             *, network_startup: bool = False):
     # Миграция с резервной копией может длиться дольше обычной записи в БД.
     deadline = time.monotonic() + SCHEMA_MIGRATION_LOCK_TIMEOUT_SEC
     while time.monotonic() < deadline:
         if lock.acquire(owner_id=owner_id, source=source):
             return
         remaining = deadline - time.monotonic()
+        if network_startup:
+            network_startup = False
+            if wait_for_schema_migration(getattr(lock, "lock_path", None), timeout=remaining):
+                continue
         if remaining > 0:
             (startup_access_waiter() or time.sleep)(min(retry_delay, remaining))
     raise sqlite3.OperationalError("Could not acquire db lock for schema migration")
 
 
-def _acquire_controller_file_lock(controller: Any, source: str):
+def _acquire_controller_file_lock(controller: Any, source: str, *, network_startup: bool = False):
     retry_delay = max(0.05, float(getattr(controller, "retry_delay_sec", 0.2)))
-    _wait_for_migration_lock(controller.lock, _controller_owner_id(controller), source, retry_delay)
+    _wait_for_migration_lock(controller.lock, _controller_owner_id(controller), source, retry_delay,
+                             network_startup=network_startup)
 
 
 def _acquire_file_lock(lock_path: str, owner_id: str, source: str, logger: logging.Logger):
@@ -119,6 +128,22 @@ def _create_validated_backup(
     source: str,
 ) -> str:
     backup_path = _build_backup_path(backup_dir, "pre_migration")
+    # A previous attempt can have published a valid backup before policy
+    # replacement failed. Still take and validate a fresh snapshot under db.lock.
+    try:
+        previous = max(
+            (os.path.join(backup_dir, name) for name in os.listdir(backup_dir)
+             if name.startswith("pre_migration_") and name.endswith(".db")),
+            default=None,
+        )
+    except OSError:
+        previous = None
+    if previous:
+        try:
+            if not 0 <= time.time() - os.path.getmtime(previous) <= _MIGRATION_RETRY_WINDOW_SEC:
+                previous = None
+        except OSError:
+            previous = None
     return backup_connection(
         conn,
         backup_path,
@@ -126,6 +151,7 @@ def _create_validated_backup(
         logger=logger,
         validate=True,
         source=source,
+        reuse_identical_to=previous,
     )
 
 
@@ -152,15 +178,18 @@ def _require_existing_policy_floor(policy_path: Optional[str]) -> None:
     if policy_path is None:
         return
     try:
-        with open(policy_path, "r", encoding="utf-8") as fh:
-            policy = json.load(fh)
-    except (FileNotFoundError, ValueError) as exc:
+        policy, missing = _read_client_policy(policy_path)
+    except ValueError as exc:
         raise RuntimeError("schema incompatible: обязательная политика доступа к базе недоступна") from exc
-    floor = str(policy.get("min_client_version") or "") if isinstance(policy, dict) else ""
+    if missing:
+        raise RuntimeError("schema incompatible: обязательная политика доступа к базе недоступна")
+    floor = str(policy.get("min_client_version") or "")
     if not floor or _compare_client_versions(floor, SCHEMA_REQUIRED_CLIENT_VERSION) < 0:
         raise RuntimeError(
             "schema incompatible: обязательное обновление политики базы требует сборки с миграциями"
         )
+    _complete_client_policy(policy)
+    _validate_client_policy(policy)
 
 
 def _ensure_after_lock(
@@ -241,7 +270,8 @@ def ensure_unified_schema_with_migration_backup(
 
     if controller is not None:
         with controller.connection_guard(conn):
-            _acquire_controller_file_lock(controller, source)
+            _acquire_controller_file_lock(
+                controller, source, network_startup=source == "schema_init" and getattr(runtime_context, "is_network", False))
             try:
                 return _ensure_after_lock(
                     conn,

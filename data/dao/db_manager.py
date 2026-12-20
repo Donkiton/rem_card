@@ -72,7 +72,7 @@ from rem_card.app.runtime_paths import (
 )
 from rem_card.app.schema_migration_guard import ensure_unified_schema_with_migration_backup
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
-from rem_card.app.startup_check_worker import StartupCheckAborted, startup_access_waiter
+from rem_card.app.startup_check_worker import startup_access_waiter, wait_for_schema_migration
 from rem_card.app.startup_db_guard import (
     is_confirmed_db_corruption_reason,
     is_retryable_db_availability_reason,
@@ -439,14 +439,14 @@ class DatabaseManager:
         try:
             self._verify_quick_integrity_or_restore()
             self._measure_startup_phase("schema_init_ms", self._init_unified_schema)
-        except StartupCheckAborted as exc:
+        except BaseException as exc:
             # Bootstrap has no container to close this connection yet.
             if self._remcard_conn is not None:
                 try:
                     connection_diagnostics.close_connection(self._remcard_conn)
                 except Exception:
                     exc.cleanup_failed = True
-                    logger.exception("Could not close the database after cancelling startup")
+                    logger.exception("Could not close the database after startup failed")
                 else:
                     self._remcard_conn = self._journal_conn = None
             raise
@@ -1128,6 +1128,7 @@ class DatabaseManager:
     def _acquire_connection_profile_lock(self, profile_lock: FileWriteLock, owner_id: str):
         lock_started = time.perf_counter()
         deadline = lock_started + CONNECTION_PROFILE_LOCK_TIMEOUT_SEC
+        network = getattr(getattr(self, "runtime_context", None), "is_network", False)
         attempts = 0
         while True:
             attempts += 1
@@ -1145,6 +1146,10 @@ class DatabaseManager:
                 return
 
             remaining = deadline - time.perf_counter()
+            if (network and (attempts == 1 or remaining <= 0)
+                    and wait_for_schema_migration(getattr(profile_lock, "lock_path", None))):
+                self._startup_pre_connect_fingerprint = None
+                continue
             if remaining <= 0:
                 self._record_startup_metric(
                     "connection_lock_wait_ms",

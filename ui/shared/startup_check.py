@@ -154,7 +154,24 @@ def role_startup_check_runner(cancel, preparing):
         preparing(_RECOVERING_ACCESS)
         responsive_startup_wait(cancel, seconds)
 
+    def wait_for_migration(poll):
+        if threading.get_ident() != gui_thread:
+            return poll(lambda: None)
+        detected = threading.Event()
+        shown = False
+
+        def display():
+            nonlocal shown
+            if detected.is_set() and not shown and not cancel.is_set():
+                shown = True
+                preparing("Выполняется обновление базы данных. Вход продолжится автоматически…")
+
+        result = _run_responsive_startup_work(lambda: poll(detected.set), update_progress=display)
+        check_cancelled()
+        return result
+
     check.check_cancelled = check_cancelled
+    check.wait_for_migration = wait_for_migration
     check.recover_rollback_journal = recover_rollback_journal
     check.wait_recovery_lock = wait_recovery_lock
     check.wait_for_access = wait_for_access
