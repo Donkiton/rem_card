@@ -1,0 +1,3 @@
+interface:
+  display_name: "Оформление PR РемКарты"
+  short_description: "Подготовить или обновить короткое или полное описание PR"
