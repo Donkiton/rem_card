@@ -1,0 +1,3 @@
+interface:
+  display_name: "Постановка задачи РемКарты"
+  short_description: "Оформить GitHub Issue для передачи работы в другой чат"

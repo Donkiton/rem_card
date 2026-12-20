@@ -21,6 +21,8 @@
 
 ## Действующие регламенты
 
+- [Приоритеты разработки](development_priorities.md) · [постановка задачи и передача этапов](../.agents/skills/issue-create/SKILL.md) · [исправление по Issue](../.agents/skills/issue-fix/SKILL.md).
+
 - [public_release_automation.md](public_release_automation.md) - автоматическое обновление сайта и README через подписанные PR после публикации GitHub Release; одноразовая настройка GitHub App.
 - [windows_installer.md](windows_installer.md) - исходники WPF-установщика, сборка из принятого full ZIP и изолированная приёмка обоих языков.
 - `versioning.md` - версия, changelog и full release-сборка.
