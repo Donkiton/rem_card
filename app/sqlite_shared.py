@@ -828,6 +828,34 @@ def backup_new_database_snapshot(
     )
 
 
+def _matches_validated_snapshot(previous: str, candidate: str, digest: str) -> bool:
+    """Compare only closed snapshots. Never hash the live SQLite database."""
+    try:
+        if os.path.islink(previous) or not os.path.isfile(previous):
+            return False
+        with open(backup_meta_path(previous), encoding="utf-8") as fh:
+            meta = json.load(fh)
+        # Two workstations can reach the same directory through different
+        # UNC aliases. Only open the local directory entry, never the meta path.
+        if not isinstance(meta, dict) or os.path.basename(str(meta.get("backup_path"))) != os.path.basename(previous):
+            return False
+        expected = {
+            "size_bytes": os.path.getsize(candidate), "sha256": digest,
+            "quick_check": "ok", "integrity_check": "ok", "db_profile": NETWORK_SAFE_DB_PROFILE,
+        }
+        if any(meta.get(k) != v for k, v in expected.items()):
+            return False
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                os.lstat(previous + suffix)
+            except FileNotFoundError:
+                continue
+            return False
+        return _sha256_file(previous) == digest
+    except (OSError, ValueError):
+        return False
+
+
 def backup_connection(
     conn: sqlite3.Connection,
     backup_path: str,
@@ -841,6 +869,7 @@ def backup_connection(
     lock_wait_sec: float = 60.0,
     pages: int = -1,
     progress: Optional[Callable[[int, int, int], None]] = None,
+    reuse_identical_to: Optional[str] = None,
 ):
     logger = logger or logging.getLogger(__name__)
 
@@ -851,13 +880,13 @@ def backup_connection(
         return _backup_snapshot(
             nullcontext(conn), backup_path, invalid_dir=invalid_dir, logger=logger, validate=validate,
             source=source, pages=pages, progress=progress, check_cancelled=check_cancelled,
-            new_destination=False,
+            new_destination=False, reuse_identical_to=reuse_identical_to,
         )
 
 
 def _backup_snapshot(
     connection_scope, backup_path, *, invalid_dir, logger, validate, source, pages, progress,
-    check_cancelled, new_destination,
+    check_cancelled, new_destination, reuse_identical_to=None,
 ) -> str:
     started = time.perf_counter()
     backup_result = "error"
@@ -898,6 +927,11 @@ def _backup_snapshot(
                 sha256 = _sha256_file(temp_path)
 
         check_cancelled()
+        if validate and reuse_identical_to and _matches_validated_snapshot(reuse_identical_to, temp_path, sha256):
+            backup_path = reuse_identical_to
+            _write_backup_audit("backup_reused", backup_path, {"sha256": sha256, "source": source})
+            backup_result = "ok"
+            return backup_path
         meta_path = backup_meta_path(backup_path)
         with _backup_phase("publication", source):
             if new_destination:

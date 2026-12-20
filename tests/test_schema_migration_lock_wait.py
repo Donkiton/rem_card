@@ -496,3 +496,188 @@ def test_policy_update_cannot_replace_invalid_policy_with_default(tmp_path, payl
         startup_db_guard.update_client_policy_min_version(str(policy), "5.1.11")
     assert policy.read_text(encoding="utf-8") == payload
     assert sorted(tmp_path.iterdir()) == [policy]
+
+
+def _windows_error(code):
+    error = PermissionError("synthetic sharing failure")
+    error.winerror = code
+    return error
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_policy_retry_keeps_old_policy_until_atomic_publication(legacy_database, monkeypatch, winerror):
+    conn, policy, kwargs = legacy_database(27)
+    original = policy.read_bytes()
+    replace = startup_db_guard.os.replace
+    attempts = []
+
+    def share_violation(source, destination):
+        if Path(destination) == policy:
+            assert policy.read_bytes() == original
+            assert not unified_db_schema.is_unified_schema_ready(conn)
+            attempts.append(source)
+            if len(attempts) <= 2:
+                raise _windows_error(winerror)
+        return replace(source, destination)
+
+    monkeypatch.setattr(startup_db_guard.os, "replace", share_violation)
+    result = guard.ensure_unified_schema_with_migration_backup(conn, **kwargs)
+    assert result.migrated and result.policy_updated
+    assert len(attempts) == 3 and len(set(attempts)) == 1
+    assert sorted(policy.parent.iterdir()) == [policy]
+    assert json.loads(policy.read_text())["custom"]["retained"]
+    assert list(Path(kwargs["backup_dir"]).glob("*.db")) == [Path(result.backup_path)]
+
+
+@pytest.mark.parametrize("change", ["none", "database", "backup", "metadata", "journal", "old", "alias"])
+def test_migration_retry_only_reuses_byte_identical_validated_backup(legacy_database, monkeypatch, change):
+    conn, policy, kwargs = legacy_database(27)
+    with monkeypatch.context() as patch:
+        def denied(*args):
+            raise OSError("policy offline")
+
+        patch.setattr(startup_db_guard, "_write_client_policy_atomically", denied)
+        with pytest.raises(OSError, match="policy offline"):
+            guard.ensure_unified_schema_with_migration_backup(conn, **kwargs)
+    previous, = Path(kwargs["backup_dir"]).glob("*.db")
+    if change == "database":
+        conn.execute("INSERT INTO patients(full_name) VALUES('later synthetic row')")
+        conn.commit()
+    elif change == "backup":
+        damaged = bytearray(previous.read_bytes())
+        damaged[-1] ^= 1
+        previous.write_bytes(damaged)
+    elif change == "metadata":
+        from rem_card.app.sqlite_shared import backup_meta_path
+        Path(backup_meta_path(str(previous))).write_text("{}", encoding="utf-8")
+    elif change == "journal":
+        Path(str(previous) + "-journal").touch()
+    elif change == "old":
+        guard.os.utime(previous, (1_600_000_000, 1_600_000_000))
+    elif change == "alias":
+        from rem_card.app.sqlite_shared import backup_meta_path
+        meta = Path(backup_meta_path(str(previous)))
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        data["backup_path"] = "//other-name/share/" + previous.name
+        meta.write_text(json.dumps(data), encoding="utf-8")
+    result = guard.ensure_unified_schema_with_migration_backup(conn, **kwargs)
+    assert result.migrated and previous.exists()
+    reusable = change in {"none", "alias"}
+    assert (Path(result.backup_path) == previous) == reusable
+    assert len(list(previous.parent.glob("*.db"))) == (1 if reusable else 2)
+    assert not list(previous.parent.glob("*.tmp"))
+    with sqlite3.connect(result.backup_path) as snapshot:
+        assert snapshot.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert snapshot.execute("SELECT COUNT(*) FROM patients").fetchone()[0] == 1 + (change == "database")
+    snapshot.close()
+
+
+def test_migration_rechecks_policy_if_newer_client_raised_floor(legacy_database):
+    conn, policy, kwargs = legacy_database(27)
+    policy.write_text('{"min_client_version":"9.9.9"}', encoding="utf-8")
+    original = policy.read_bytes()
+    with pytest.raises(startup_db_guard.StartupPolicyError, match="устарела"):
+        guard.ensure_unified_schema_with_migration_backup(conn, **kwargs)
+    assert policy.read_bytes() == original
+    assert not unified_db_schema.is_unified_schema_ready(conn)
+
+
+def test_policy_exhaustion_preserves_original_error_and_foreign_files(tmp_path, monkeypatch):
+    policy = tmp_path / "client_policy.json"
+    policy.write_bytes(b'{"min_client_version":"5.1.1"}')
+    foreign = tmp_path / ".client_policy_foreign.tmp"
+    foreign.write_bytes(b"untouched")
+    attempts, waits, events = [], [], []
+    remove = startup_db_guard.os.remove
+
+    def denied(src, dst):
+        attempts.append(src)
+        raise _windows_error(5)
+
+    def held(path):
+        if path in attempts:
+            raise _windows_error(32)
+        return remove(path)
+
+    monkeypatch.setattr(startup_db_guard, "startup_access_waiter", lambda: waits.append)
+    monkeypatch.setattr(startup_db_guard, "event", lambda stage, **kw: events.append(stage))
+    monkeypatch.setattr(startup_db_guard.os, "replace", denied)
+    monkeypatch.setattr(startup_db_guard.os, "remove", held)
+    with pytest.raises(PermissionError) as error:
+        startup_db_guard._write_client_policy_atomically(str(policy), {"value": 2})
+    assert error.value.winerror == 5 and events[-1] == "client_policy_cleanup_failed"
+    assert len(attempts) == 1 + len(startup_db_guard._POLICY_RETRY_DELAYS)
+    assert len(set(attempts)) == 1 and sum(waits) < 3
+    assert policy.read_bytes() == b'{"min_client_version":"5.1.1"}'
+    assert foreign.read_bytes() == b"untouched"
+
+
+def test_cancel_policy_retry_releases_locks_without_ddl(legacy_database, monkeypatch):
+    conn, policy, kwargs = legacy_database(27)
+    original = policy.read_bytes()
+    replace = startup_db_guard.os.replace
+
+    def busy(src, dst):
+        if Path(dst) == policy:
+            raise _windows_error(32)
+        return replace(src, dst)
+
+    def cancel(_seconds):
+        raise startup_db_guard.StartupCheckAborted()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(startup_db_guard.os, "replace", busy)
+        patch.setattr(startup_db_guard, "startup_access_waiter", lambda: cancel)
+        with pytest.raises(startup_db_guard.StartupCheckAborted):
+            guard.ensure_unified_schema_with_migration_backup(conn, **kwargs)
+    assert policy.read_bytes() == original
+    assert sorted(policy.parent.iterdir()) == [policy]
+    assert not unified_db_schema.is_unified_schema_ready(conn)
+    assert guard.ensure_unified_schema_with_migration_backup(conn, **kwargs).migrated
+
+
+def test_busy_policy_read_retries_without_repairing(tmp_path, monkeypatch):
+    policy = tmp_path / "client_policy.json"
+    policy.write_bytes(b'{"custom":true}')
+    reads = []
+
+    def read(path, *args, **kwargs):
+        reads.append(path)
+        if len(reads) == 1:
+            raise _windows_error(32)
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(startup_db_guard, "open", read, raising=False)
+    assert startup_db_guard._read_client_policy(str(policy)) == ({"custom": True}, False)
+    assert len(reads) == 2 and policy.read_bytes() == b'{"custom":true}'
+
+
+@pytest.mark.parametrize("reason", ["denied", "incompatible"])
+def test_policy_failure_during_bootstrap_closes_open_database(legacy_database, monkeypatch, tmp_path, reason):
+    from dataclasses import replace
+    from rem_card.app.db_runtime_context import build_emergency_runtime_context
+    from rem_card.app.sqlite_shared import db_writer_busy
+    from rem_card.data.dao import db_manager
+
+    conn, policy, kwargs = legacy_database(27)
+    context = replace(build_emergency_runtime_context(str(tmp_path)), mode="network", is_network=True,
+                      is_emergency=False, medical_db_path=kwargs["db_path"], medical_client_policy_path=str(policy))
+    opened = []
+    monkeypatch.setattr(db_manager, "get_client_id", lambda: "synthetic")
+    monkeypatch.setattr(db_manager.DatabaseManager, "_verify_quick_integrity_or_restore",
+                        lambda manager: opened.append(manager._remcard_conn))
+    if reason == "denied":
+        def denied(*args):
+            raise _windows_error(19)
+
+        monkeypatch.setattr(startup_db_guard, "_write_client_policy_atomically", denied)
+        expected = PermissionError
+    else:
+        policy.write_bytes(b'{"min_client_version":"9.9.9"}')
+        expected = startup_db_guard.StartupPolicyError
+    with pytest.raises(expected):
+        db_manager.DatabaseManager(kwargs["db_path"], runtime_context=context, role="doctor")
+    assert not db_writer_busy(context.medical_db_lock_path)
+    assert not unified_db_schema.is_unified_schema_ready(conn)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")

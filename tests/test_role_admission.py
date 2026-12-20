@@ -62,6 +62,12 @@ def _enter(runner, role="doctor"):
 
 @pytest.mark.parametrize("attempts", [1, 3])
 def test_busy_source_waits_only_between_checks(database, attempts):
+    from rem_card.app.sqlite_shared import FileWriteLock
+
+    # Persistent metadata from a previous migration must not extend normal retries.
+    stale = FileWriteLock(str(database.with_name("db.lock")))
+    assert stale.acquire("previous", "schema_init")
+    assert stale.release()
     probes, waits = [], []
 
     def busy(path):
@@ -77,6 +83,126 @@ def test_busy_source_waits_only_between_checks(database, attempts):
     assert waits == [2.0] * (attempts - 1)
 
 
+@pytest.mark.parametrize("stage", ["snapshot", "profile", "confirmation", "policy_changed"])
+def test_migration_restarts_admission_without_reusing_old_snapshot(database, monkeypatch, stage):
+    from rem_card.app.sqlite_shared import FileWriteLock
+    from rem_card.app.startup_snapshot import _WRITER_BUSY
+
+    writer = FileWriteLock(str(database.with_name("db.lock")))
+    runner = _runner()
+    runner.requires_confirmation = True
+    policies, checks, discarded = [], [], []
+
+    def policy(_root, role):
+        policies.append(role)
+        if stage == "policy_changed" and len(policies) == 2:
+            raise guard.StartupPolicyError("Требуется новая версия")
+
+    def scan(path):
+        checks.append(path)
+        if len(checks) == 1:
+            if stage != "confirmation":
+                assert writer.acquire("other", "schema_init")
+            if stage == "snapshot":
+                return _WRITER_BUSY
+            runner.startup_snapshot = {"old": True}
+        return runner(path)
+
+    def finish_migration(_seconds):
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("INSERT INTO schema_migrations VALUES (2)")
+        assert writer.release()
+
+    def discard():
+        if getattr(runner, "startup_snapshot", None):
+            discarded.append(runner.startup_snapshot)
+            runner.startup_snapshot = None
+
+    original_probe = runner.admission_probe
+
+    def confirm(path):
+        if stage == "confirmation" and len(checks) == 1:
+            assert writer.acquire("other", "schema_init")
+            finish_migration(0)
+        return original_probe(path)
+
+    monkeypatch.setattr(guard, "_load_or_create_client_policy", policy)
+    monkeypatch.setattr(guard, "_check_quick", scan)
+    runner.wait_recovery_lock = finish_migration
+    runner.discard_snapshot = discard
+    runner.admission_probe = confirm
+    try:
+        result = _enter(runner, "nurse")
+    finally:
+        writer.release()
+    assert policies == ["nurse", "nurse"]
+    assert discarded == ([] if stage == "snapshot" else [{"old": True}])
+    receipt, _ = admission.recent_admission(str(database))
+    if stage == "policy_changed":
+        assert not result.ok and result.user_message == "Требуется новая версия"
+        assert receipt is None and len(checks) == 1 and admission.HANDOFF_ENV not in os.environ
+    else:
+        assert result.ok and len(checks) == 2
+        assert receipt["state"]["migration"] == 2 and receipt["snapshot"] is None
+
+
+def test_schema_wait_is_bounded_and_leaves_other_owner_intact(database, monkeypatch):
+    from rem_card.app import startup_check_worker
+    from rem_card.app.sqlite_shared import FileWriteLock, db_writer_busy
+    from rem_card.app.startup_snapshot import _WRITER_BUSY
+
+    writer = FileWriteLock(str(database.with_name("db.lock")))
+    assert writer.acquire("other", "schema_migration")
+    runner = _runner()
+    waits = []
+    runner.wait_recovery_lock = waits.append
+    monkeypatch.setattr(startup_check_worker, "time", SimpleNamespace(monotonic=lambda: sum(waits), sleep=waits.append))
+    monkeypatch.setattr(guard, "_check_quick", lambda _path: _WRITER_BUSY)
+    try:
+        with pytest.raises(StartupCheckAborted, match="Обновление базы") as error:
+            _enter(runner)
+        assert error.value.reason == "migration_timeout"
+        assert sum(waits) == pytest.approx(60) and db_writer_busy(writer.lock_path)
+        assert admission.HANDOFF_ENV not in os.environ
+    finally:
+        writer.release()
+
+
+def test_migration_during_profile_open_waits_past_normal_deadline_and_drops_handoff(database, monkeypatch):
+    from rem_card.app import startup_check_worker
+    from rem_card.app.sqlite_shared import FileWriteLock
+    from rem_card.data.dao import db_manager
+
+    runner = _runner()
+    assert _enter(runner).ok and admission.HANDOFF_ENV in os.environ
+    manager = SimpleNamespace(runtime_context=SimpleNamespace(is_network=True),
+                              _record_startup_metric=lambda *_args: None,
+                              _startup_pre_connect_fingerprint={"old": True})
+    lock = FileWriteLock(str(database.with_name("db.lock")))
+    writer = FileWriteLock(lock.lock_path)
+    waits = []
+
+    def advance(seconds):
+        waits.append(seconds)
+        if sum(waits) >= 18:
+            assert writer.release()
+
+    clock = SimpleNamespace(monotonic=lambda: sum(waits), perf_counter=lambda: sum(waits), sleep=advance)
+    monkeypatch.setattr(db_manager, "time", clock)
+    monkeypatch.setattr(db_manager, "CONNECTION_PROFILE_LOCK_TIMEOUT_SEC", 12)
+    monkeypatch.setattr(startup_check_worker, "time", clock)
+    assert writer.acquire("other", "schema_init")
+    try:
+        with startup_check_runner(runner):
+            db_manager.DatabaseManager._acquire_connection_profile_lock(manager, lock, "self")
+        lock.assert_owned()
+        assert sum(waits) == 18 and manager._startup_pre_connect_fingerprint is None
+        assert admission.HANDOFF_ENV not in os.environ and admission.recent_admission(str(database))[0] is None
+    finally:
+        lock.release()
+        writer.release()
+
+
 @pytest.fixture
 def cancel_during_access_wait():
     from PySide6.QtCore import QTimer
@@ -85,13 +211,17 @@ def cancel_during_access_wait():
 
     app = QApplication.instance() or QApplication([])
     cancel = threading.Event()
+    messages = []
 
     def preparing(message):
-        if message == "Восстановление доступа к общей базе данных…":
+        messages.append((message, threading.get_ident()))
+        if message == "Восстановление доступа к общей базе данных…" or "обновление базы" in message:
             # Only a responsive GUI loop will process this cancellation.
             QTimer.singleShot(0, cancel.set)
 
-    yield role_startup_check_runner(cancel, preparing)
+    runner = role_startup_check_runner(cancel, preparing)
+    runner.messages = messages
+    yield runner
     app.processEvents()
 
 
@@ -105,8 +235,9 @@ def test_exclusive_sqlite_before_snapshot_shows_access_wait_and_accepts_cancel(d
 
 
 @pytest.mark.parametrize("stage", ["profile", "migration"])
+@pytest.mark.parametrize("source", ["clinical", "schema_init"])
 def test_bootstrap_writer_wait_accepts_cancel_and_closes_partial_connection(
-        database, cancel_during_access_wait, monkeypatch, stage):
+        database, cancel_during_access_wait, monkeypatch, stage, source):
     from dataclasses import replace
     from rem_card.app import schema_migration_guard
     from rem_card.app.db_runtime_context import build_emergency_runtime_context
@@ -124,15 +255,18 @@ def test_bootstrap_writer_wait_accepts_cancel_and_closes_partial_connection(
 
     def block_after_profile(manager):
         opened.append(manager._remcard_conn)
-        assert blocker.acquire("other", "clinical")
+        assert blocker.acquire("other", source)
 
     monkeypatch.setattr(db_manager.DatabaseManager, "_verify_quick_integrity_or_restore", block_after_profile)
     if stage == "profile":
-        assert blocker.acquire("other", "clinical")
+        assert blocker.acquire("other", source)
     try:
         with startup_check_runner(cancel_during_access_wait), pytest.raises(StartupCheckAborted) as error:
             db_manager.DatabaseManager(str(database), runtime_context=context, role="doctor")
         assert error.value.reason == "cancelled" and not error.value.cleanup_failed
+        text, thread = cancel_during_access_wait.messages[-1]
+        assert ("обновление базы" in text) == (source == "schema_init")
+        assert thread == threading.get_ident()
         assert db_writer_busy(context.medical_db_lock_path)
         if stage == "migration":
             with pytest.raises(sqlite3.ProgrammingError, match="closed"):

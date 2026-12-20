@@ -149,6 +149,154 @@ def test_restart_offers_explicit_retry_and_keeps_role_scope(client):
     assert db.state() == ((120, 1), 1)
 
 
+@pytest.mark.parametrize("role,mark", [
+    ("nurse", "nurse_executed"), ("nurse", "nurse_not_executed"), ("doctor", "nurse_executed"),
+    ("doctor", "nurse_not_executed"),
+])
+def test_recovery_closes_only_superseded_order_mark(client, role, mark):
+    db, start, _ = client
+    writer = start(role=role)
+    _seed_mark_fixture(db, writer)
+    method = f"set_{role}_order_mark"
+    first = clinical_write(writer.facade, method, 15, mark, expected_version=0, marked_at=datetime(2026, 1, 1, 9))
+    writer.prepare(first, "mark")
+    writer.failed(first.operation_id, sqlite3.OperationalError("database is locked"))
+    assert start(role=role).recover()[0]["retryable"]
+    later = datetime(2026, 1, 1, 9, 0, 7, 123456)
+    repeat = clinical_write(writer.facade, method, 15, mark, expected_version=0, marked_at=later)
+    writer.prepare(repeat, "mark")()
+    assert start(role=role).recover() == []
+    assert not writer.journal.read()
+    with closing(sqlite3.connect(db.db_path)) as central:
+        assert central.execute("SELECT version,comment,actual_time FROM administrations").fetchall() == [
+            (1, mark, later.isoformat()),
+        ]
+        assert central.execute("SELECT operation_id FROM runtime_write_receipts").fetchall() == [(repeat.operation_id,)]
+
+
+def _seed_mark_fixture(db, writer):
+    from rem_card.services.order_domain_service import OrderDomainService
+
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        conn.execute("INSERT INTO patients (id, full_name) VALUES (1,'Synthetic')")
+        conn.execute("INSERT INTO admissions (id,patient_id,bed_number,history_number,admission_datetime) "
+                     "VALUES (1,1,1,'X','2026-01-01')")
+        conn.execute("INSERT INTO orders (id,admission_id,datetime,text,is_committed) "
+                     "VALUES (1,1,'2026-01-01','Synthetic',1)")
+        conn.execute("INSERT INTO administrations (id,order_id,cell_role,planned_time,status,is_committed) "
+                     "VALUES (15,1,'single','2026-01-01T09:00:00','planned',1)")
+    db.remcard_transaction = lambda: closing(db.connection.cursor())
+    domain = OrderDomainService(db)
+    domain._legacy_statuses_sanitized = True
+    writer.facade.set_nurse_order_mark = domain.set_nurse_status
+    writer.facade.set_doctor_order_mark = domain.set_doctor_status
+
+
+@pytest.mark.parametrize("case", [
+    "legacy_receipt", "other_node", "other_role", "other_method", "earlier", "other_mark",
+    "performer", "undo", "changed_time", "cancelled_order", "newer_cell", "no_receipt",
+    "unconfirmed", "wrong_generation", "prior_receipt", "equal_time", "fallback_node",
+])
+def test_recovery_keeps_order_mark_without_matching_central_proof(client, monkeypatch, case):
+    db, start, _ = client
+    writer = start(role="nurse")
+    _seed_mark_fixture(db, writer)
+    if case == "fallback_node":
+        db._node_id = "legacy-host:rem_card"
+    method = "set_nurse_order_mark"
+    first = clinical_write(writer.facade, method, 15, "nurse_executed", expected_version=0,
+                           marked_at=datetime(2026, 1, 1, 9, 0, 1))
+    writer.prepare(first, "mark")
+    writer.failed(first.operation_id, sqlite3.OperationalError("database is locked"))
+    repeat = clinical_write(
+        writer.facade, method, 15, "nurse_not_executed" if case == "other_mark" else "nurse_executed",
+        expected_version=0, marked_at=datetime(2026, 1, 1, 9, 0, {"earlier": 0, "equal_time": 1}.get(case, 7)),
+        performer_id=3 if case == "performer" else None,
+    )
+    writer.prepare(repeat, "mark")()
+    mutations = {
+        "legacy_receipt": "UPDATE runtime_write_receipts SET request_id=NULL",
+        "prior_receipt": "UPDATE runtime_write_receipts SET committed_at='2000-01-01 00:00:00.000'",
+        "other_node": "UPDATE runtime_write_receipts SET node_id='another'",
+        "other_role": "UPDATE runtime_write_receipts SET role='doctor'",
+        "other_method": "UPDATE runtime_write_receipts SET source='clinical:set_doctor_order_mark'",
+        "undo": "UPDATE administrations SET version=2, comment='', actual_time=NULL",
+        "changed_time": "UPDATE administrations SET actual_time='2026-01-01T09:00:08'",
+        "cancelled_order": "UPDATE orders SET status='cancelled'",
+        "newer_cell": "INSERT INTO administrations (order_id,cell_role,planned_time,status,is_committed) "
+                      "VALUES (1,'single','2026-01-01T09:00:00','planned',1)",
+        "no_receipt": "DELETE FROM runtime_write_receipts",
+    }
+    if case in mutations:
+        with closing(sqlite3.connect(db.db_path)) as central, central:
+            central.execute(mutations[case])
+    reopened = start(role="nurse")
+    expected = "conflict"
+    if case == "unconfirmed":
+        from rem_card.services.clinical_write import _ClinicalRecoveryProbe
+
+        monkeypatch.setattr(_ClinicalRecoveryProbe, "_shared_writer_active", lambda self: True)
+        expected = "unknown"
+    if case == "wrong_generation":
+        reopened.generation = "different"
+        expected = "wrong_database"
+    report, = reopened.recover()
+    assert report["state"] == expected and not report["retryable"]
+    row, = reopened.journal.read()
+    assert row["operation_id"] == first.operation_id
+
+
+def test_order_mark_recovery_defers_until_parent_order_is_published_again(client):
+    db, start, _ = client
+    writer = start(role="nurse")
+    _seed_mark_fixture(db, writer)
+
+    def mark(second):
+        return clinical_write(writer.facade, "set_nurse_order_mark", 15, "nurse_executed",
+                              expected_version=0, marked_at=datetime(2026, 1, 1, 9, 0, second))
+
+    def publish(value):
+        with closing(sqlite3.connect(db.db_path)) as central, central:
+            central.execute("UPDATE orders SET status=NULL, is_committed=?", (value,))
+
+    first = mark(1)
+    writer.prepare(first, "mark")
+    writer.failed(first.operation_id, sqlite3.OperationalError("database is locked"))
+    publish(0)
+    assert writer.recover()[0]["state"] == "unknown"
+    publish(1)
+    assert writer.recover()[0]["retryable"]
+    writer.prepare(mark(2), "mark")()
+    publish(0)
+    assert writer.recover()[0]["state"] == "unknown"
+    publish(1)
+    assert writer.recover() == []
+
+
+@pytest.mark.parametrize("method", ["set_nurse_order_mark", "cancel_nurse_order_mark", "cancel_doctor_order_mark"])
+def test_recovery_rejects_stale_order_mark_even_after_cancellation(client, method):
+    db, start, _ = client
+    role = "doctor" if "doctor" in method else "nurse"
+    writer = start(role=role)
+    _seed_mark_fixture(db, writer)
+    if method.startswith("set_"):
+        action = clinical_write(writer.facade, method, 15, "nurse_executed",
+                                expected_version=0, marked_at=datetime.now())
+    else:
+        action = clinical_write(writer.facade, method, 15, expected_version=0)
+    writer.prepare(action, "mark")
+    writer.failed(action.operation_id, sqlite3.OperationalError("database is locked"))
+    assert start(role=role).recover()[0]["retryable"]
+    with closing(sqlite3.connect(db.db_path)) as central, central:
+        if method.startswith("set_"):
+            central.execute("UPDATE orders SET status='cancelled'")
+        else:
+            central.execute("UPDATE administrations SET version=1")
+    report, = start(role=role).recover()
+    assert report["state"] == "conflict" and not report["retryable"]
+    assert writer.journal.read()[0]["operation_id"] == action.operation_id
+
+
 def test_restart_reconciles_lost_acknowledgement_without_duplicate(client):
     db, start, action = client
     writer = start()
