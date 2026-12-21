@@ -1555,3 +1555,38 @@ def test_journaled_save_can_leave_and_reports_later_failure_without_touching_oth
         assert [failure["admission_id"] for failure in failures] == [1, 1]
     finally:
         widget.shutdown()
+
+
+@pytest.mark.parametrize("journal_first", [False, True])
+@pytest.mark.parametrize("event", ["echo", "newer", "gap", "inactive", "partial", "wrong_context"])
+def test_full_post_save_read_only_covers_its_exact_notification(journal_first, event):
+    from rem_card.services.read_coordinator import ReadCoordinator
+
+    widget, service = _make_widget()
+    try:
+        coordinator = ReadCoordinator(service)
+        service.read_coordinator = coordinator
+        key = widget._current_context_key()
+        widget._last_polled_context_key = ("old",) if event == "wrong_context" else key
+        widget._post_finalize_change_id = widget._last_polled_change_id = 100
+        widget._post_finalize_projection_pending = True
+        coordinator.orders_commit_read_active = lambda context, cursor: (
+            event != "inactive" and context.cache_key() == key and cursor == 100
+        )
+        invalidations = []
+        coordinator.invalidate_tab = lambda context, reason: invalidations.append(reason)
+        forced = dict(forced=True, force_sources=["orders_finalize:1"], changes=[],
+                      last_change_id=100, previous_change_id=100)
+        version = 101 if event == "newer" else 100
+        journal = dict(
+            scope="global", forced=False, changed_entities=["orders"], last_change_id=version,
+            previous_change_id=98 if event == "partial" else version - 1, gap_detected=event == "gap",
+            changes=[dict(admission_id=1, entity_name="orders", id=version)],
+        )
+        for payload in ([journal, forced] if journal_first else [forced, journal]):
+            widget.handle_data_changes(payload)
+        assert invalidations == ([] if event == "echo" else ["change_log_orders"])
+        assert widget._pending_change_reload == (event != "echo")
+        assert widget._last_polled_change_id == version
+    finally:
+        widget.close()

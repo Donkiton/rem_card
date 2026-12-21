@@ -192,8 +192,9 @@ def test_timeout_after_copy_keeps_page_progress_age_separate_from_current_stage(
     outcome = next(fields for _, fields in telemetry if fields.get("event") == "attempt_outcome")
     assert outcome["stage"] == "verify_local" and outcome["stage_state"] == "started"
     assert outcome["copy_pages_remaining"] == 0
-    assert outcome["last_progress_age_ms"] == outcome["stage_wait_ms"] == pytest.approx(200.0)
-    assert outcome["copy_progress_age_ms"] == pytest.approx(300.0)
+    # Verification has its own 350 ms budget, polled every 100 ms.
+    assert outcome["last_progress_age_ms"] == outcome["stage_wait_ms"] == pytest.approx(400.0)
+    assert outcome["copy_progress_age_ms"] == pytest.approx(500.0)
 
 
 @pytest.mark.parametrize("worker_result", [False, True])
@@ -314,7 +315,7 @@ def test_copy_progress_stays_throttled_per_time_not_per_page(tmp_path, monkeypat
     class Source:
         def backup(self, target, *, progress, **_kwargs):
             for remaining in range(1000, -1, -1):
-                progress(0, remaining, 1000)
+                progress(0 if remaining else daily.sqlite3.SQLITE_DONE, remaining, 1000)
         def close(self):
             pass
     monkeypatch.setattr(daily.sqlite3, "connect", lambda *_a, **_k: Source())

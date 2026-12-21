@@ -178,3 +178,32 @@ class SyncCoordinator:
                 if source.startswith(prefix):
                     scopes.update(mapped_scopes)
         return scopes
+
+
+def orders_notification_cursor(payload, admission_id):
+    """Only an unambiguous change window can match a confirmed full orders read."""
+    if (payload.get("gap_detected") or payload.get("reason")
+            or (payload.get("sync_actions") or {}).get("full_refresh_required")):
+        return 0
+    sources = SyncCoordinator._force_sources(payload)
+    if payload.get("forced"):
+        if not sources or any(source != f"orders_finalize:{admission_id}" for source in sources):
+            return 0
+    elif sources or payload.get("scope") != "global" or "previous_change_id" not in payload:
+        return 0
+    changes = payload.get("changes") or []
+    if not changes or not SyncCoordinator._changed_entities(payload).issubset({"orders", "administrations"}):
+        return 0
+    try:
+        cursor = int(payload.get("last_change_id") or 0)
+        previous = int(payload.get("previous_change_id"))
+        if previous < 0 or cursor - previous != len(changes):
+            return 0
+        for expected, change in enumerate(changes, previous + 1):
+            if (change.get("entity_name") not in {"orders", "administrations"}
+                    or int(change.get("admission_id") or 0) != admission_id
+                    or int(change.get("id") or 0) != expected or change.get("settings_change")):
+                return 0
+        return cursor
+    except (TypeError, ValueError, OverflowError):
+        return 0

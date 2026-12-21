@@ -1,6 +1,7 @@
 import os
 import time
 import threading
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Callable, List, Optional
 from ..data.dto.remcard_dto import PatientDTO
@@ -90,6 +91,9 @@ class PatientService:
     def _release_due_outcome_beds_operation(self) -> int:
         # The DAO rechecks the deadline and occupancy inside the transaction.
         released = self.dao.release_due_outcome_beds(delay_minutes=self.outcome_release_delay_minutes)
+        return self._report_outcome_release(released)
+
+    def _report_outcome_release(self, released):
         if released > 0:
             logger.info(
                 "Auto-release completed: %s patient(s) removed from beds after outcome timeout (%s min).",
@@ -142,47 +146,58 @@ class PatientService:
             logger.warning("Auto-release check skipped: lifecycle DataService is unavailable")
             return False
 
-        settled = False
+        finished = threading.Event()
 
         def _on_settled(_state, _payload):
-            nonlocal settled
+            finished.set()
+
+        def finish_check():
             with self._outcome_release_guard:
-                if not settled:
-                    settled = True
-                    self._outcome_release_worker_active = False
+                self._outcome_release_worker_active = False
 
         def _on_error(exc: Exception):
             logger.warning("Auto-release check failed: %s", exc)
 
         def check_then_submit():
-            accepted = False
             try:
                 if not self._check_outcome_release_due():
                     if on_success:
                         self.data_service.deliver_background_read_result(on_success, 0)
                     return
-                accepted = bool(self.data_service.enqueue_write(
-                    description="auto_release_outcome_beds",
-                    operation=self._release_due_outcome_beds_operation,
-                    on_success=on_success,
-                    on_error=_on_error,
-                    on_settled=_on_settled,
-                    write_metadata={
-                        "queue_deadline_sec": 10.0,
-                        "write_budget_ms": 1500,
-                        "queue_retries_left": 1,
-                    },
-                ))
+                reserve = self.dao.reserve_due_outcome_beds if getattr(self.dao, "shared_outcome_release", False) else None
+                scope = (reserve(self.outcome_release_delay_minutes) if reserve
+                         else nullcontext(self._release_due_outcome_beds_operation))
+                with scope as release:
+                    if not release:
+                        if on_success:
+                            self.data_service.deliver_background_read_result(on_success, 0)
+                        return
+                    # Keep SMB release on this background thread. In particular,
+                    # a synchronous queue rejection must not leak the election.
+                    accepted = bool(self.data_service.enqueue_write(
+                        description="auto_release_outcome_beds",
+                        operation=(lambda: self._report_outcome_release(release())) if reserve else release,
+                        on_success=on_success,
+                        on_error=_on_error,
+                        on_settled=_on_settled,
+                        write_metadata={
+                            "queue_deadline_sec": 10.0,
+                            "write_budget_ms": 1500,
+                            "queue_retryable": not reserve,
+                            "queue_retries_left": 1,
+                        },
+                    ))
+                    if accepted:
+                        finished.wait()
             except Exception as exc:
                 _on_error(exc)
             finally:
-                if not accepted:
-                    _on_settled(None, None)
+                finish_check()
 
         try:
             threading.Thread(target=check_then_submit, name="RemCardBedReleaseCheck", daemon=True).start()
         except Exception as exc:
-            _on_settled(None, None)
+            finish_check()
             logger.warning("Auto-release check could not be submitted: %s", exc)
             return False
         return True

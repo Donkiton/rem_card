@@ -2360,6 +2360,12 @@ class ReadCoordinator:
         except (IndexError, TypeError, ValueError):
             return False
 
+    def orders_commit_read_active(self, context: OrdersContext, cursor: int) -> bool:
+        with self._orders_refresh_lock:
+            active = self._orders_active_refreshes.get(context.cache_key())
+            return bool(cursor > 0 and active and active.get("status") == "active"
+                        and active.get("committed_change_id") == cursor)
+
     def invalidate_orders_for_admission(
         self,
         admission_id: int,

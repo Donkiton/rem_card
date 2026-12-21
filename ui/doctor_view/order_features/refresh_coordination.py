@@ -5,6 +5,7 @@ from datetime import datetime
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.logger import logger
 from rem_card.services.orders_sync_observability import record_orders_sync_event
+from rem_card.services.sync_coordinator import orders_notification_cursor
 from rem_card.ui.doctor_view.order_features.constants import ORDERS_POST_FINALIZE_WATCHDOG_MS
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.orders_display_diagnostics import finish_orders_display
@@ -173,6 +174,11 @@ class RefreshCoordinationMixin:
             logger.exception("[OrdersWidget] Failed to build context for handle_data_changes")
             return
         context_key = context.cache_key()
+        if (self._post_finalize_projection_pending and self._last_polled_context_key == context_key
+                and self._post_finalize_change_id == self._last_polled_change_id
+                and orders_notification_cursor(payload, self.admission_id) == self._post_finalize_change_id
+                and coordinator.orders_commit_read_active(context, self._post_finalize_change_id)):
+            return
         self._snapshot_stale = True
         if scoped_change_id > 0:
             self._last_polled_change_id = max(int(self._last_polled_change_id or 0), scoped_change_id)
@@ -215,8 +221,17 @@ class RefreshCoordinationMixin:
         if not matched_prefixes:
             return False
         if "orders_finalize:" in matched_prefixes:
+            if (payload.get("gap_detected") or payload.get("reason")
+                    or (payload.get("sync_actions") or {}).get("full_refresh_required")):
+                return False
+            if payload.get("changes") and not orders_notification_cursor(payload, self.admission_id):
+                return False
+            if any(source != f"orders_finalize:{self.admission_id}" for source in sources):
+                return False
             try:
                 payload_change_id = int(payload.get("last_change_id") or 0)
+                if not payload.get("changes") and int(payload.get("previous_change_id")) != payload_change_id:
+                    return False
                 applied_change_id = int(self._last_polled_change_id or 0)
             except (TypeError, ValueError):
                 return False
