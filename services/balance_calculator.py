@@ -1,3 +1,4 @@
+import math
 import re
 import time
 import threading
@@ -6,6 +7,21 @@ from typing import List, Dict, Optional, Tuple
 from rem_card.data.dto.remcard_dto import OrderDTO, OrderStatus
 from rem_card.services.balance_errors import IncompleteBalanceError
 from rem_card.services.prescription_engine import engine
+
+_MG_PER_UNIT = {
+    "g": 1000.0, "г": 1000.0, "mg": 1.0, "мг": 1.0,
+    "mcg": 0.001, "мкг": 0.001, "ug": 0.001, "µg": 0.001, "μg": 0.001,
+}
+_ML_PER_UNIT = {"ml": 1.0, "мл": 1.0, "l": 1000.0, "л": 1000.0}
+
+
+def _positive_number(value) -> float:
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+    return number if math.isfinite(number) and number > 0 else 0.0
+
 
 class BalanceCalculator:
     """РљР»Р°СЃСЃ РґР»СЏ СЂР°СЃС‡РµС‚Р° Р±Р°Р»Р°РЅСЃР° РІРІРµРґРµРЅРЅС‹С… Р¶РёРґРєРѕСЃС‚РµР№ РЅР° РѕСЃРЅРѕРІРµ РЅР°Р·РЅР°С‡РµРЅРёР№."""
@@ -89,13 +105,7 @@ class BalanceCalculator:
         return None
 
     @staticmethod
-    def _calc_preparat_vol(order: OrderDTO, drug_info: dict) -> float:
-        d_unit_lower = BalanceCalculator._normalize_unit_token(order.dose_unit)
-        if d_unit_lower in ("ml", "\u043c\u043b", "l", "\u043b"):
-            vol = order.dose_value
-            if d_unit_lower in ("l", "\u043b"): vol *= 1000
-            return vol
-            
+    def _is_solution(order: OrderDTO, drug_info: dict) -> bool:
         form_key = drug_info.get("form_key", "")
         clean_latin = str(order.latin or "")
         prefix_match = re.match(r'^([A-Za-z]+\.)\s+', clean_latin)
@@ -106,27 +116,44 @@ class BalanceCalculator:
                     form_key = f_k
                     break
         
-        form_unit = BalanceCalculator._normalize_unit_token(drug_info.get("form_unit", drug_info.get("unit", "")))
-        is_volume_form = form_unit in ("ml", "\u043c\u043b", "l", "\u043b")
         form_name_ru = engine.forms.get(form_key, {}).get("name_ru", "").lower()
-        is_solution = (
+        return (
             "\u0440\u0430\u0441\u0442\u0432\u043e\u0440" in form_name_ru
             or "СЂР°СЃС‚РІРѕСЂ" in form_name_ru
-            or (form_key and form_key.startswith("solution"))
+            or str(form_key).startswith("solution")
         )
-        
-        if is_volume_form and is_solution:
-            forms = drug_info.get("forms", [])
-            default_dose = drug_info.get("default_dose", 0)
-            if forms and default_dose > 0:
-                try:
-                    form_vol = float(forms[0])
-                    if form_unit in ("l", "\u043b"):
-                        form_vol *= 1000
-                    return (order.dose_value / float(default_dose)) * form_vol
-                except (ValueError, TypeError):
-                    pass
-        return 0.0
+
+    @classmethod
+    def _calc_preparat_vol(cls, order: OrderDTO, drug_info: dict) -> float:
+        unit = cls._normalize_unit_token(order.dose_unit)
+        dose = _positive_number(order.dose_value)
+        if unit in _ML_PER_UNIT:
+            return dose * _ML_PER_UNIT[unit]
+        if unit not in _MG_PER_UNIT or not cls._is_solution(order, drug_info):
+            return 0.0
+
+        dose_mg = dose * _MG_PER_UNIT[unit]
+        concentration = _positive_number(drug_info.get("concentration_mg_ml"))
+        if concentration:
+            return dose_mg / concentration
+
+        # Старые карточки без концентрации задают объём первой формы
+        # на дозу по умолчанию. Сравниваем только массы в одинаковых единицах.
+        forms = drug_info.get("forms")
+        form_unit = cls._normalize_unit_token(drug_info.get("form_unit"))
+        default_unit = cls._normalize_unit_token(drug_info.get("unit"))
+        default_mg = _positive_number(drug_info.get("default_dose")) * _MG_PER_UNIT.get(default_unit, 0)
+        if not default_mg or not forms or form_unit not in _ML_PER_UNIT:
+            return 0.0
+        form_ml = _positive_number(forms[0]) * _ML_PER_UNIT[form_unit]
+        return dose_mg / default_mg * form_ml
+
+    @staticmethod
+    def _is_inhalation(comment: str) -> bool:
+        # В назначении хранится название выбранного пути, он может отличаться
+        # от пути по умолчанию в карточке препарата.
+        match = re.search(r"\[ROUTE:([^\]]+)\]", comment or "", re.IGNORECASE)
+        return bool(match and engine.is_inhalation_route(match.group(1)))
 
     @staticmethod
     def get_order_volumes(order: OrderDTO) -> Tuple[float, float, str]:
@@ -135,8 +162,16 @@ class BalanceCalculator:
         preparat_vol = 0.0
         category = "preparat"
 
-        d_key = str(order.drug_key or "").lower().strip()
-        drug_info = engine.drugs.get(d_key, {})
+        if BalanceCalculator._is_inhalation(order.comment):
+            return 0.0, 0.0, category
+
+        key = str(order.drug_key or "").strip()
+        d_key = key.lower()
+        drugs = engine.drugs
+        drug_info = drugs.get(key) or drugs.get(d_key, {})
+        if not drug_info and key:
+            # Диалог сохраняет ключ в нижнем регистре, в справочнике регистр произвольный.
+            drug_info = next((data for code, data in drugs.items() if code.lower() == d_key), {})
         if not drug_info or "group" not in drug_info:
             clean_latin = str(order.latin or "")
             prefix_match = re.match(r'^([A-Za-z]+\.)\s+', clean_latin)

@@ -350,6 +350,12 @@ class OrderInputHandler:
             found_prefix,
             dose,
         )
+        # При быстром вводе через «*» путь берётся из карточки. Явный
+        # выбор имеет приоритет, в том числе для препарата с другим путём.
+        _, route = OrderInputHandler._extract_route_value(text)
+        if engine.is_inhalation_route(route or admin_type):
+            route = route or engine.admin_types.get("spray", {}).get("name_ru") or "Ингаляционно"
+            diluent_part = f"{diluent_part} [ROUTE:{route}]".strip()
         otype = OrderInputHandler._order_type_for_admin(admin_type, text)
 
         return OrderDTO(
