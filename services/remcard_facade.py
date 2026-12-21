@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 from PySide6.QtCore import QObject
 from rem_card.app.logger import logger
+from rem_card.services.sync_coordinator import orders_notification_cursor
 from rem_card.app.local_metrics import record_metric
 from ..data.dao.sync_cursor import is_cursor_newer, normalize_sync_cursor
 from ..data.dao.patient_status_dao import InitialStatusOutcome
@@ -143,31 +144,6 @@ def read_scoped_snapshot(method):
             return method(self, *args, **kwargs)
 
     return wrapper
-
-
-def _finalize_notification_cursor(payload, admission_id):
-    """Только однозначное уведомление о локальном сохранении одной карты."""
-    if (not payload.get("forced") or payload.get("gap_detected")
-            or (payload.get("sync_actions") or {}).get("full_refresh_required")):
-        return 0
-    sources = list(payload.get("force_sources") or [])
-    if payload.get("force_source"):
-        sources.append(payload["force_source"])
-    if not sources or any(source != f"orders_finalize:{admission_id}" for source in sources):
-        return 0
-    changes = payload.get("changes") or []
-    try:
-        cursor = int(payload.get("last_change_id") or 0)
-        if changes and all(
-            change.get("entity_name") in {"orders", "administrations"}
-            and int(change.get("admission_id") or 0) == admission_id
-            and 0 < int(change.get("id") or 0) <= cursor
-            for change in changes
-        ) and any(int(change["id"]) == cursor for change in changes):
-            return cursor
-    except (TypeError, ValueError):
-        pass
-    return 0
 
 
 class RemCardService(QObject):
@@ -355,7 +331,7 @@ class RemCardService(QObject):
                     }
                     if admission_ids:
                         for admission_id in admission_ids:
-                            cursor = _finalize_notification_cursor(payload, admission_id)
+                            cursor = orders_notification_cursor(payload, admission_id)
                             coordinator.invalidate_orders_for_admission(
                                 admission_id,
                                 reason="change_log_orders",

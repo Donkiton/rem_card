@@ -87,8 +87,10 @@ def test_orders_finalize_is_silent_only_for_same_client_force_source():
         "force_sources": ["orders_finalize:5"],
         "changed_entities": ["orders", "administrations"],
         "last_change_id": 42,
+        "previous_change_id": 42,
     }
     fake_widget = SimpleNamespace(
+        admission_id=5,
         _LOCAL_SILENT_FORCE_PREFIXES=OrdersWidget._LOCAL_SILENT_FORCE_PREFIXES,
         _ORDERS_CHANGE_ENTITIES=OrdersWidget._ORDERS_CHANGE_ENTITIES,
         _last_polled_change_id=42,

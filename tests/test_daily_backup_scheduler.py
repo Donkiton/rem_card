@@ -150,7 +150,10 @@ def test_progress_distinguishes_read_copy_upload_and_verify_without_record_data(
     assert result["status"] == "success"
     started = [item["stage"] for item in progress if item["state"] == "started"]
     assert started == ["read_wait", "copy", "verify_local", "upload", "verify_upload", "publish",
-                       "done_marker", "prune", "worker_finalize"]
+                       "done_marker", "worker_finalize"]
+    cleanup = daily._perform_daily_backup(dict(config, prune_only=True), progress_callback=progress.append)
+    assert cleanup["reason"] == "pruned"
+    assert [item["state"] for item in progress if item["stage"] == "prune"] == ["started", "completed"]
     assert all(event["attempt_id"] == config["job_token"] for event in progress)
     assert all("sensitive row" not in repr(item) for item in progress)
     copied = [item for item in progress if item["stage"] == "copy" and item["state"] == "progress"][-1]
@@ -270,8 +273,11 @@ def test_copy_budget_yields_shared_locks_and_defers_without_publishing(tmp_path:
     assert not Path(paths["snapshot_lease"]).exists()
     assert not Path(paths["reservation"]).exists()
     assert not Path(paths["staging"]).exists()
-    # The next ordinary attempt can publish the same intact source.
-    assert daily._perform_daily_backup(config)["status"] == "success"
+    # The other workstation cannot bypass the shared delay.
+    peer = dict(config, role="nurse", job_token=uuid.uuid4().hex)
+    assert daily._perform_daily_backup(peer)["reason"] == "shared_backoff"
+    daily._atomic_json(paths["schedule"], {"retry_at": time.time() - 1, "attempt": 1})
+    assert daily._perform_daily_backup(peer)["status"] == "success"
 
 
 def test_unrelated_timeout_keeps_failure_classification(tmp_path: Path, monkeypatch) -> None:
@@ -433,6 +439,8 @@ def test_same_size_corrupt_daily_copy_is_not_deduplicated_and_can_be_repaired(tm
     assert capture.value["status"] == "failure", "same-size SHA corruption must not report already_done"
 
     monkeypatch.setattr(daily, "_bounded_sqlite_copy", original_copy)
+    assert daily._perform_daily_backup(config)["reason"] == "shared_backoff"
+    daily._atomic_json(daily._daily_paths(config)["schedule"], {"retry_at": time.time() - 1, "attempt": 1})
     repaired = daily._perform_daily_backup(_config(tmp_path, backup_date="2026-10-17"))
     assert repaired["status"] == "success" and repaired["reason"] == "created"
     assert validate_sqlite_file(str(backup)) == (True, "ok")
@@ -956,3 +964,176 @@ def test_database_manager_starts_default_scheduler_only_for_network_clinical_rol
     assert not manager._start_daily_backup_scheduler()
     assert not created
     assert manager.get_daily_backup_probe()["status"] == "disabled_runtime_scope"
+
+
+def _hold_clinical_intent(path, ready, release):
+    from rem_card.app.sqlite_shared import clinical_writer_intent
+
+    with clinical_writer_intent(path):
+        ready.set()
+        release.wait(10)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows advisory writer byte")
+@pytest.mark.parametrize("during", [False, True])
+def test_daily_snapshot_yields_to_another_process(tmp_path, monkeypatch, during):
+    config = _config(tmp_path, backup_date="2026-12-20")
+    _make_database(tmp_path / "medical.db")
+    with sqlite3.connect(config["database_path"]) as db:
+        db.execute("INSERT INTO records VALUES (zeroblob(524288))")
+    config["copy_pages"] = 16
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    writer = ctx.Process(target=_hold_clinical_intent, args=(config["database_lock_path"], ready, release))
+    connect = sqlite3.connect
+    steps = []
+
+    class Source(sqlite3.Connection):
+        def backup(self, *args, progress, **kwargs):
+            def step(status, remaining, total):
+                steps.append(remaining)
+                if len(steps) == 1:
+                    writer.start()
+                    assert ready.wait(5)
+                progress(status, remaining, total)
+
+            super().backup(*args, progress=step, **kwargs)
+
+    def open_db(*args, **kwargs):
+        if kwargs.get("uri"):
+            kwargs["factory"] = Source
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", open_db)
+    try:
+        if not during:
+            writer.start()
+            assert ready.wait(5)
+        with pytest.raises(daily.DailyBackupDeferred, match="clinical_writer_waiting"):
+            daily._perform_daily_backup(config)
+        assert len(steps) == int(during)
+        assert not db_writer_busy(config["database_lock_path"])
+        paths = daily._daily_paths(config)
+        assert not any(Path(paths[key]).exists() for key in ("done", "staging", "backup", "snapshot_lease"))
+    finally:
+        release.set()
+        if writer.pid:
+            writer.join(5)
+            assert writer.exitcode == 0
+
+
+def _exit_at_copy(config):
+    def interrupted(event):
+        if event["stage"] == "copy":
+            os._exit(7)
+
+    daily._perform_daily_backup(config, progress_callback=interrupted)
+
+
+def test_peer_waits_after_worker_death_then_restores_same_date(tmp_path):
+    _make_database(tmp_path / "medical.db")
+    config = _config(tmp_path, backup_date="2026-12-20")
+    worker = multiprocessing.get_context("spawn").Process(target=_exit_at_copy, args=(config,))
+    worker.start()
+    worker.join(10)
+    assert worker.exitcode == 7
+    peer = dict(config, role="nurse", job_token=uuid.uuid4().hex)
+    assert daily._perform_daily_backup(peer)["reason"] == "shared_backoff"
+    schedule = daily._daily_paths(config)["schedule"]
+    daily._atomic_json(schedule, {"retry_at": time.time() - 1, "attempt": 1})
+    result = daily._perform_daily_backup(peer)
+    assert result["reason"] == "created"
+    shutil.copyfile(result["backup_path"], tmp_path / "restore.db")
+    with sqlite3.connect(tmp_path / "restore.db") as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT value FROM records").fetchone() == ("saved",)
+
+
+def test_failed_maintenance_retries_without_copy(tmp_path, monkeypatch):
+    _make_database(tmp_path / "medical.db")
+    config = _config(tmp_path, backup_date="2026-12-20")
+    assert daily._perform_daily_backup(config)["reason"] == "created"
+    config.update(prune_only=True)
+    prune = daily._prune_validated_daily_backups
+    monkeypatch.setattr(daily, "_bounded_sqlite_copy", lambda *a, **k: pytest.fail("unexpected copy"))
+
+    def fail(*args):
+        raise OSError("simulated cleanup failure")
+
+    monkeypatch.setattr(daily, "_prune_validated_daily_backups", fail)
+    with pytest.raises(OSError, match="cleanup failure"):
+        daily._perform_daily_backup(config)
+    assert Path(daily._daily_paths(config)["done"]).exists()
+    monkeypatch.setattr(daily, "_prune_validated_daily_backups", prune)
+    assert daily._perform_daily_backup(config)["reason"] == "pruned"
+    monkeypatch.setattr(daily, "_prune_validated_daily_backups", fail)
+    peer = dict(config, role="nurse", prune_only=False)
+    assert daily._perform_daily_backup(peer)["prune_status"] == "completed"
+    assert daily._perform_daily_backup(config)["pruned"] == 0
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "digest"])
+def test_incomplete_upload_keeps_previous_restore_point(tmp_path, monkeypatch, failure):
+    _make_database(tmp_path / "medical.db")
+    previous = daily._perform_daily_backup(_config(tmp_path, backup_date="2026-12-19"))
+    config = _config(tmp_path, backup_date="2026-12-20")
+
+    def upload(_source, target, **kwargs):
+        Path(target).write_bytes(b"partial")
+        if failure == "disconnect":
+            raise OSError("network interrupted")
+
+    monkeypatch.setattr(daily, "_upload_local_staging", upload)
+    with pytest.raises(OSError):
+        daily._perform_daily_backup(config)
+    paths = daily._daily_paths(config)
+    assert not any(Path(paths[key]).exists() for key in ("done", "backup", "publication_staging"))
+    assert daily._validated_daily_backup(previous["backup_path"], backup_date="2026-12-19",
+                                         source_path=config["database_path"])[0]
+
+
+def test_peer_repairs_missing_marker_without_new_copy(tmp_path, monkeypatch):
+    _make_database(tmp_path / "medical.db")
+    config = _config(tmp_path, backup_date="2026-12-20")
+    paths = daily._daily_paths(config)
+    atomic = daily._atomic_json
+
+    def fail_marker(path, payload):
+        if path == paths["done"]:
+            raise OSError("marker failed")
+        atomic(path, payload)
+
+    monkeypatch.setattr(daily, "_atomic_json", fail_marker)
+    with pytest.raises(OSError, match="marker failed"):
+        daily._perform_daily_backup(config)
+    monkeypatch.setattr(daily, "_atomic_json", atomic)
+    monkeypatch.setattr(daily, "_bounded_sqlite_copy", lambda *a, **k: pytest.fail("unexpected copy"))
+    assert daily._perform_daily_backup(dict(config, role="nurse"))["reason"] == "already_done"
+    assert json.loads(Path(paths["done"]).read_text())["sha256"] == _sha(Path(paths["backup"]))
+
+
+def test_prune_access_failure_is_retryable(tmp_path, monkeypatch):
+    _make_database(tmp_path / "medical.db")
+    config = _config(tmp_path, backup_date="2026-12-20")
+    assert daily._perform_daily_backup(config)["reason"] == "created"
+
+    def inaccessible(path):
+        raise PermissionError("delayed metadata")
+
+    monkeypatch.setattr(daily.os.path, "getmtime", inaccessible)
+    with pytest.raises(PermissionError):
+        daily._perform_daily_backup(dict(config, prune_only=True))
+
+
+def test_same_reservation_name_does_not_freeze_retry_clock(tmp_path):
+    _make_database(tmp_path / "medical.db")
+    config = _config(tmp_path, backup_date="2026-12-20")
+    config.update(deferred_retry_sec=0.1)
+    paths = daily._daily_paths(config)
+    Path(config["health_dir"]).mkdir()
+    with daily._daily_reservation(paths["reservation"], "first") as (_, now):
+        assert daily._claim_daily_attempt(config, paths, now) == 0
+    time.sleep(0.15)
+    with daily._daily_reservation(paths["reservation"], "second") as (_, now):
+        assert daily._claim_daily_attempt(config, paths, now) == 0
+        assert daily._claim_daily_attempt(config, paths, now) == pytest.approx(0.2, abs=0.001)

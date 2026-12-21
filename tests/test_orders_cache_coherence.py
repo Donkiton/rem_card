@@ -900,9 +900,10 @@ def test_full_orders_publication_is_fenced_at_store(retirement, force_refresh, m
 
 @pytest.mark.parametrize("event", [
     "echo", "newer", "unscoped", "gap", "mixed", "unknown_id", "full_refresh", "other_source",
-    "no_confirmation", "old_snapshot", "nurse", "incomplete",
+    "no_confirmation", "old_snapshot", "nurse", "incomplete", "missing_start", "mixed_admissions",
 ])
-def test_post_finalize_only_coalesces_proven_commit_echo(event):
+@pytest.mark.parametrize("journal_first", [False, True])
+def test_post_finalize_only_coalesces_proven_commit_echo(event, journal_first):
     from rem_card.services.sync_coordinator import SyncCoordinator
 
     started = threading.Event()
@@ -952,11 +953,24 @@ def test_post_finalize_only_coalesces_proven_commit_echo(event):
             changes.append({"admission_id": 17, "entity_name": "administrations", "id": 101})
         payload = SyncCoordinator.classify({
             "forced": True, "force_sources": ["orders_finalize:18" if event == "other_source" else "orders_finalize:17"],
-            "gap_detected": event == "gap", "last_change_id": version,
+            "gap_detected": event == "gap", "last_change_id": version, "previous_change_id": version - 1,
             "reason": "manual_refresh" if event == "full_refresh" else "",
             "changes": [] if event == "unscoped" else changes, "changed_entities": ["orders"],
         })
-        facade._handle_data_changes_for_cache(payload)
+        if event == "missing_start":
+            payload.pop("previous_change_id")
+        if event == "mixed_admissions":
+            payload["previous_change_id"] = 98
+            payload["changes"].insert(0, {"admission_id": 18, "entity_name": "orders", "id": 99})
+        journal = dict(payload, forced=False, force_sources=[], scope="global")
+        if event == "other_source":
+            journal["force_sources"] = payload["force_sources"]
+        for message in ([journal, payload] if journal_first else [payload, journal]):
+            facade._handle_data_changes_for_cache(message)
+        if event == "echo":
+            assert coordinator.orders_commit_read_active(context, 100)
+            assert not coordinator.orders_commit_read_active(nurse, 100)
+            assert not coordinator.orders_commit_read_active(context, 101)
     finally:
         release.set()
         thread.join(3)

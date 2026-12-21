@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -242,6 +243,7 @@ def _daily_paths(config: dict[str, Any]) -> dict[str, str]:
     return {
         "backup": backup_path,
         "done": os.path.join(health_dir, f"daily_central_backup_{backup_date}.done.json"),
+        "schedule": os.path.join(health_dir, f"daily_central_backup_{backup_date}.schedule.json"),
         "reservation": os.path.join(health_dir, f"daily_central_backup_{backup_date}.lock"),
         # Keep the legacy key for cleanup callers while making its local-disk
         # ownership explicit. Publication staging always lives beside backup.
@@ -343,6 +345,13 @@ def _bounded_sqlite_copy(
         _bounded_sqlite_copy_observed(config, staging_path, progress_callback=progress_callback)
 
 
+def _yield_to_clinical_writer(lock_path):
+    from rem_card.app.sqlite_shared import clinical_writer_waiting
+
+    if clinical_writer_waiting(lock_path):
+        raise DailyBackupDeferred("clinical_writer_waiting")
+
+
 def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=None):
     """Copy to local disk under the shared DB lock, then release it promptly."""
     from rem_card.app.sqlite_shared import FileWriteLock, configure_connection
@@ -364,6 +373,7 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
     read_started = time.monotonic()
     _emit_progress(progress_callback, "read_wait", "started", **progress_identity)
     try:
+        _yield_to_clinical_writer(config["database_lock_path"])
         source = sqlite3.connect(
             uri,
             uri=True,
@@ -377,7 +387,10 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
         configure_connection(source, readonly=True)
         mark_stage("backup_file_lock_wait")
         lock_deadline = time.monotonic() + max(0.1, float(config.get("database_lock_wait_sec", 1.5)))
-        while not database_lock.acquire(owner_id, DAILY_DATABASE_LOCK_SOURCE):
+        while True:
+            _yield_to_clinical_writer(config["database_lock_path"])
+            if database_lock.acquire(owner_id, DAILY_DATABASE_LOCK_SOURCE):
+                break
             if time.monotonic() >= lock_deadline:
                 _emit_progress(
                     progress_callback,
@@ -389,6 +402,7 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
                 raise DailyBackupDeferred("central_database_lock_busy")
             time.sleep(0.05)
         acquired = True
+        _yield_to_clinical_writer(config["database_lock_path"])
         _emit_progress(
             progress_callback,
             "read_wait",
@@ -413,12 +427,14 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
 
         def _progress(_status: int, remaining: int, total: int) -> None:
             nonlocal last_progress, last_callback, max_gap, last_pages, last_sample, restarts
+            if _status != sqlite3.SQLITE_DONE:
+                _yield_to_clinical_writer(config["database_lock_path"])
             now = time.monotonic()
             tick = clock_seconds()
             max_gap = max(max_gap, tick - last_callback)
             last_callback = tick
             expired = now >= copy_deadline
-            if expired or now - last_progress >= 0.5 or remaining == 0:
+            if expired or now - last_progress >= 0.5 or _status == sqlite3.SQLITE_DONE:
                 if not expired:
                     database_lock.assert_owned()
                 last_progress = now
@@ -446,6 +462,7 @@ def _bounded_sqlite_copy_observed(config, staging_path, *, progress_callback=Non
 
         with observe("daily_backup", database=database_path, connection=source, stage="backup_copy"), \
                 connection_lifetimes.statement_scope(source, source="daily_backup"):
+            _yield_to_clinical_writer(config["database_lock_path"])
             source.backup(
                 target,
                 pages=max(16, int(config.get("copy_pages", 256))),
@@ -565,7 +582,7 @@ def _quarantine_failed_staging(staging_path: str, invalid_dir: str, reason: str)
         return ""
 
 
-def _lightweight_daily_metadata(path: str, *, backup_date: str, source_path: str) -> tuple[bool, dict[str, Any]]:
+def _lightweight_daily_metadata(path: str, *, backup_date: str, source_path: str, strict_io=False) -> tuple[bool, dict[str, Any]]:
     from rem_card.app.sqlite_shared import backup_meta_path
 
     try:
@@ -588,7 +605,11 @@ def _lightweight_daily_metadata(path: str, *, backup_date: str, source_path: str
         if metadata.get("quick_check") != "ok" or metadata.get("integrity_check") != "ok":
             return False, metadata
         return True, metadata
-    except Exception:
+    except (FileNotFoundError, TypeError, ValueError, OverflowError):
+        return False, {}
+    except OSError:
+        if strict_io:
+            raise
         return False, {}
 
 
@@ -597,14 +618,11 @@ def _daily_digest_matches(path: str, *, backup_date: str, source_path: str) -> t
     valid, metadata = _lightweight_daily_metadata(
         path,
         backup_date=backup_date,
-        source_path=source_path,
+        source_path=source_path, strict_io=True,
     )
     if not valid:
         return False, metadata
-    try:
-        return _sha256(path) == str(metadata.get("sha256") or ""), metadata
-    except OSError:
-        return False, metadata
+    return _sha256(path) == str(metadata.get("sha256") or ""), metadata
 
 
 def _prune_validated_daily_backups(config: dict[str, Any], protected_path: str) -> dict[str, int]:
@@ -614,10 +632,7 @@ def _prune_validated_daily_backups(config: dict[str, Any], protected_path: str) 
     max_count = max(2, int(config.get("max_count", 35)))
     cutoff = datetime.now() - timedelta(days=retention_days)
     validated: list[tuple[float, str]] = []
-    try:
-        names = os.listdir(backup_dir)
-    except OSError:
-        return {"deleted": 0, "validated": 0}
+    names = os.listdir(backup_dir)
 
     for name in names:
         match = _DAILY_NAME_RE.match(name)
@@ -627,13 +642,13 @@ def _prune_validated_daily_backups(config: dict[str, Any], protected_path: str) 
         ok, metadata = _lightweight_daily_metadata(
             path,
             backup_date=match.group(1),
-            source_path=str(config["database_path"]),
+            source_path=str(config["database_path"]), strict_io=True,
         )
         if not ok or metadata.get("backup_kind") != DAILY_BACKUP_KIND:
             continue
         try:
             validated.append((os.path.getmtime(path), path))
-        except OSError:
+        except FileNotFoundError:
             continue
 
     validated.sort(reverse=True)
@@ -660,17 +675,107 @@ def _prune_validated_daily_backups(config: dict[str, Any], protected_path: str) 
             except FileNotFoundError:
                 pass
             deleted += 1
-        except OSError:
+        except FileNotFoundError:
             continue
         if deleted >= 2:
             break
     return {"deleted": deleted, "validated": len(validated)}
 
 
-def _lock_heartbeat(lock: Any, stop_event: threading.Event, interval_sec: float, job_token: str) -> None:
-    while not stop_event.wait(max(0.25, interval_sec)):
-        if not lock.refresh(metadata={"heartbeat_job_token": job_token}):
-            return
+@contextmanager
+def _daily_reservation(path, owner_id):
+    """Keep the legacy exclusive name. On Windows the server retires it on last close."""
+    from rem_card.app.sqlite_shared import FileWriteLock
+
+    if os.name != "nt":
+        lock = FileWriteLock(path, logger=logger)
+        if not lock.acquire(owner_id, DAILY_BACKUP_SOURCE):
+            raise DailyBackupDeferred("reservation_busy")
+        try:
+            yield lock.assert_owned, time.time()
+        finally:
+            lock.release()
+        return
+
+    # O_TEMPORARY requests DELETE_ON_CLOSE, including process death and lost
+    # SMB sessions. Never unlink a reservation based on a remote PID or age.
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
+    except FileExistsError:
+        # A legacy worker may have left a JSON marker. The existing recovery
+        # protocol only retires a proven dead local owner.
+        if _read_lock_payload(path):
+            FileWriteLock(path, logger=logger).cleanup_abandoned(source=DAILY_BACKUP_SOURCE)
+        raise DailyBackupDeferred("reservation_busy") from None
+    try:
+        def verify():
+            # Fail closed if the server revoked this handle before publication.
+            os.fstat(fd)
+            os.fsync(fd)
+
+        # Use the share's timestamp. NTFS tunnelling can preserve the
+        # previous reservation's creation time when a name is reused.
+        yield verify, os.fstat(fd).st_mtime
+    finally:
+        os.close(fd)
+
+
+def _claim_daily_attempt(config, paths, now):
+    # Publish before touching the source, so a killed worker also backs off.
+    interval = float(config.get("deferred_retry_sec", 300.0))
+    try:
+        with open(paths["schedule"], encoding="utf-8") as handle:
+            schedule = json.load(handle)
+        due = float(schedule["retry_at"])
+        count = int(schedule["attempt"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError, OverflowError):
+        due, count = 0, 0
+    if math.isfinite(due) and 0 < due - now <= 24 * 3600:
+        return min(due - now, 3 * interval)
+    attempt = min(3, max(0, count) + 1)
+    _atomic_json(paths["schedule"], {"attempt": attempt, "retry_at": now + interval * attempt})
+    return 0
+
+
+def _run_daily_prune(config, paths, progress_callback, identity, verify):
+    started = time.monotonic()
+    _emit_progress(progress_callback, "prune", "started", **identity)
+    valid, metadata = _daily_digest_matches(
+        paths["backup"], backup_date=config["backup_date"], source_path=config["database_path"],
+    )
+    if not valid:
+        return {"status": "failure", "reason": "prune_unverified_backup"}
+    marker = _ensure_done_marker(paths, config, metadata)
+    deleted = 0
+    if not marker.get("pruned_at"):
+        verify()
+        deleted = _prune_validated_daily_backups(config, paths["backup"])["deleted"]
+        _atomic_json(paths["done"], dict(marker, pruned_at=datetime.now().astimezone().isoformat(timespec="seconds")))
+    _emit_progress(progress_callback, "prune", "completed", **identity,
+                   elapsed_ms=round((time.monotonic() - started) * 1000, 3))
+    return {"status": "success", "reason": "pruned", "pruned": deleted,
+            "prune_status": "completed"}
+
+
+def _ensure_done_marker(paths, config, metadata):
+    fields = {
+        "status": "success", "backup_date": str(config["backup_date"]),
+        "backup_path": paths["backup"], "sha256": metadata["sha256"],
+        "size_bytes": metadata["size_bytes"],
+    }
+    try:
+        with open(paths["done"], encoding="utf-8") as handle:
+            marker = json.load(handle)
+        if isinstance(marker, dict) and all(marker.get(k) == v for k, v in fields.items()):
+            return marker
+    except (FileNotFoundError, ValueError):
+        pass
+    marker = {
+        **fields, "completed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "host": socket.gethostname(), "pid": os.getpid(),
+    }
+    _atomic_json(paths["done"], marker)
+    return marker
 
 
 def _perform_daily_backup(
@@ -679,8 +784,6 @@ def _perform_daily_backup(
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     failure_callback: Callable[[BaseException], None] | None = None,
 ) -> dict[str, Any]:
-    from rem_card.app.sqlite_shared import FileWriteLock, validate_sqlite_file
-
     paths = _daily_paths(config)
     progress_identity = {"attempt_id": str(config.get("job_token") or ""),
                          "backup_date": str(config.get("backup_date") or "")}
@@ -688,37 +791,29 @@ def _perform_daily_backup(
     os.makedirs(str(config["backup_dir"]), exist_ok=True)
     os.makedirs(str(config["health_dir"]), exist_ok=True)
 
-    valid, _metadata = _daily_digest_matches(
-        backup_path,
-        backup_date=str(config["backup_date"]),
-        source_path=str(config["database_path"]),
-    )
-    if valid:
-        return {"status": "success", "reason": "already_done", "backup_path": backup_path}
-
     owner_id = f"daily-backup-job:{config['job_token']}"
-    reservation = FileWriteLock(paths["reservation"], stale_timeout_sec=24 * 60 * 60, logger=logger)
-    if not reservation.acquire(owner_id, DAILY_BACKUP_SOURCE):
-        return {"status": "deferred", "reason": "reservation_busy", "backup_path": backup_path}
-
-    heartbeat_stop = threading.Event()
-    heartbeat = threading.Thread(
-        target=_lock_heartbeat,
-        args=(reservation, heartbeat_stop, float(config.get("heartbeat_sec", 2.0)), str(config["job_token"])),
-        name="RemCardDailyBackupHeartbeat",
-        daemon=True,
-    )
-    heartbeat.start()
-    try:
-        # Recheck after acquiring the cross-client reservation.
+    with _daily_reservation(paths["reservation"], owner_id) as (verify, now):
+        if config.get("prune_only"):
+            return _run_daily_prune(config, paths, progress_callback, progress_identity, verify)
         valid, _metadata = _daily_digest_matches(
-            backup_path,
-            backup_date=str(config["backup_date"]),
-            source_path=str(config["database_path"]),
+            backup_path, backup_date=str(config["backup_date"]), source_path=str(config["database_path"]),
         )
         if valid:
-            return {"status": "success", "reason": "already_done", "backup_path": backup_path}
+            marker = _ensure_done_marker(paths, config, _metadata)
+            return {"status": "success", "reason": "already_done", "backup_path": backup_path,
+                    "prune_status": "completed" if marker.get("pruned_at") else "pending"}
+        wait = _claim_daily_attempt(config, paths, now)
+        if wait:
+            return {"status": "deferred", "reason": "shared_backoff", "retry_after_sec": wait}
+        return _create_daily_backup(config, paths, owner_id, verify, progress_identity,
+                                    progress_callback, failure_callback)
 
+
+def _create_daily_backup(config, paths, owner_id, verify, progress_identity, progress_callback, failure_callback):
+    from rem_card.app.sqlite_shared import FileWriteLock, validate_sqlite_file
+
+    backup_path = paths["backup"]
+    try:
         database_path = str(config["database_path"])
         if not os.path.isfile(database_path):
             return {"status": "failure", "reason": "source_missing", "backup_path": backup_path}
@@ -797,6 +892,7 @@ def _perform_daily_backup(
             size_bytes=os.path.getsize(publication_staging_path), upload_hash_ms=upload_hash_ms,
         )
         _emit_progress(progress_callback, "publish", "started", **progress_identity)
+        verify()
         os.replace(publication_staging_path, backup_path)
         metadata = _write_daily_metadata(backup_path, config=config, sha256=sha256)
         valid, metadata = _lightweight_daily_metadata(
@@ -820,32 +916,15 @@ def _perform_daily_backup(
         )
         marker_started = time.monotonic()
         _emit_progress(progress_callback, "done_marker", "started", **progress_identity)
-        _atomic_json(
-            paths["done"],
-            {
-                "status": "success",
-                "backup_date": str(config["backup_date"]),
-                "completed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "backup_path": backup_path,
-                "sha256": metadata.get("sha256"),
-                "size_bytes": metadata.get("size_bytes"),
-                "host": socket.gethostname(),
-                "pid": os.getpid(),
-            },
-        )
+        _ensure_done_marker(paths, config, metadata)
         _emit_progress(progress_callback, "done_marker", "completed", **progress_identity,
                        elapsed_ms=round((time.monotonic() - marker_started) * 1000, 3))
-        prune_started = time.monotonic()
-        _emit_progress(progress_callback, "prune", "started", **progress_identity)
-        prune = _prune_validated_daily_backups(config, backup_path)
-        _emit_progress(progress_callback, "prune", "completed", **progress_identity,
-                       elapsed_ms=round((time.monotonic() - prune_started) * 1000, 3))
-        return {
-            "status": "success",
-            "reason": "created",
-            "backup_path": backup_path,
-            "pruned": prune.get("deleted", 0),
-        }
+        try:
+            os.remove(paths["schedule"])
+        except OSError:
+            # Publication is complete and takes precedence over an old retry.
+            pass
+        return {"status": "success", "reason": "created", "backup_path": backup_path}
     except BaseException as exc:
         # Capture the failing work phase before finally reports its own phase.
         # The callback is diagnostic only and cannot replace the original error.
@@ -868,9 +947,6 @@ def _perform_daily_backup(
                 os.remove(owned_staging)
             except OSError:
                 pass
-        heartbeat_stop.set()
-        heartbeat.join(timeout=1.0)
-        reservation.release()
         _emit_progress(progress_callback, "worker_finalize", "completed", **progress_identity,
                        elapsed_ms=round((time.monotonic() - finalize_started) * 1000, 3))
 
@@ -1103,6 +1179,14 @@ def _dead_worker_artifacts_released(
         # remain, and a subsequent writer must acquire the OS lock itself.
         if not path or is_persistent_db_lock(path):
             continue
+        if os.name == "nt" and source == DAILY_BACKUP_SOURCE:
+            # A live peer's delete-on-close reservation cannot be opened
+            # for JSON reads. A dead worker cannot own that handle.
+            try:
+                if os.stat(path).st_size == 0:
+                    continue
+            except FileNotFoundError:
+                continue
         if not _owned_lock_released(
             path, worker_pid=worker_pid, owner_source=source,
             owner_user_id=f"daily-backup-job:{job_token}",
@@ -1218,6 +1302,7 @@ class DailyBackupScheduler:
             "role": self.role,
         }
         self._completed_date = ""
+        self._pruned_date = ""
 
     def start(self) -> bool:
         if self.role not in {"doctor", "nurse"}:
@@ -1316,7 +1401,8 @@ class DailyBackupScheduler:
         snapshot["stage_durations_ms"] = dict(context.get("stage_durations_ms", {}))
         snapshot.update({key: context[key] for key in _PROGRESS_FIELDS if key in context})
         if snapshot.get("attempt_elapsed_ms") is not None:
-            snapshot["worker_budget_left_ms"] = round(max(0, self.worker_timeout_sec*1000-snapshot["attempt_elapsed_ms"]), 3)
+            deadline = context.get("_deadline", context["_started"] + self.worker_timeout_sec)
+            snapshot["worker_budget_left_ms"] = round(max(0, deadline - now) * 1000, 3)
         return snapshot
 
     def _diagnose(self, event: str, *, attempt_id: str | None = None, **fields: Any) -> None:
@@ -1341,7 +1427,7 @@ class DailyBackupScheduler:
         if message.get("attempt_id") == context["attempt_id"]:
             if stage == "done_marker" and context["stage_state"] == "completed":
                 context.update(publication_status="ready", prune_status="pending")
-            elif stage == "prune" and context.get("publication_status") == "ready":
+            elif stage == "prune":
                 context["prune_status"] = context["stage_state"]
         if message.get("state") == "completed" and stage and len(context.get("stage_durations_ms", {})) < 16:
             context.setdefault("stage_durations_ms", {})[stage] = _diagnostic_number(message.get("elapsed_ms"))
@@ -1385,7 +1471,7 @@ class DailyBackupScheduler:
                     )
                     wait_sec = self._reap_retry_sec
                     continue
-                if backup_date == self._completed_date:
+                if backup_date == self._pruned_date:
                     wait_sec = self.check_interval_sec
                     continue
                 idle, idle_reason = self._idle()
@@ -1395,6 +1481,8 @@ class DailyBackupScheduler:
                     wait_sec = self.deferred_retry_sec
                     continue
                 try:
+                    if backup_date == self._completed_date:
+                        schedule_reason = "maintenance"
                     result = self._run_worker(backup_date)
                 except Exception as exc:
                     # Coordination/pipe/termination failures are job outcomes,
@@ -1408,11 +1496,15 @@ class DailyBackupScheduler:
                 if self._has_owned_resources():
                     wait_sec = self._reap_retry_sec
                 elif result.get("status") == "success":
+                    if result.get("prune_status") == "completed":
+                        self._pruned_date = backup_date
                     self._completed_date = backup_date
                     wait_sec = self.check_interval_sec
                 elif result.get("status") == "deferred":
-                    wait_sec = self.deferred_retry_sec
+                    wait_sec = max(0.05, float(result.get("retry_after_sec", self.deferred_retry_sec)))
                 else:
+                    if result.get("reason") == "prune_unverified_backup":
+                        self._completed_date = ""
                     wait_sec = self.failure_retry_sec
         finally:
             stopped = self._terminate_current_process()
@@ -1431,6 +1523,8 @@ class DailyBackupScheduler:
             "retention_days": self.retention_days,
             "max_count": self.max_count,
             "emit_progress": True,
+            "prune_only": backup_date == self._completed_date,
+            "deferred_retry_sec": self.deferred_retry_sec,
         }
 
     def _run_worker(self, backup_date: str) -> dict[str, Any]:
@@ -1502,7 +1596,15 @@ class DailyBackupScheduler:
                             self._observe_progress(message)
                         except Exception:
                             pass
-                        current_stage = str(message.get("stage") or current_stage)
+                        next_stage = str(message.get("stage") or current_stage)
+                        if next_stage != current_stage and next_stage in {
+                            "verify_local", "upload", "verify_upload", "publish",
+                        }:
+                            # Only after the snapshot released db.lock. Progress
+                            # within a phase cannot extend its hard deadline.
+                            deadline = time.monotonic() + self.worker_timeout_sec
+                            self._attempt_diagnostic["_deadline"] = deadline
+                        current_stage = next_stage
                         stage_state = str(message.get("state") or stage_state)
                         stage_elapsed_ms = message.get("elapsed_ms")
                         self._update_probe(
@@ -1548,7 +1650,7 @@ class DailyBackupScheduler:
                 }
         finally:
             publication_ready = self._attempt_diagnostic.get("publication_status") == "ready"
-            if publication_ready and self._attempt_diagnostic.get("prune_status") != "completed":
+            if current_stage == "prune" and stage_state != "completed":
                 failure_stage = (result or {}).get("failure_stage")
                 self._attempt_diagnostic["prune_status"] = "failed" if failure_stage == "prune" else "interrupted"
             self._attempt_diagnostic.update(

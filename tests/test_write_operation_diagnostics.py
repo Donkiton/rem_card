@@ -540,3 +540,23 @@ def test_clinical_access_and_completion_budgets(database, file_lock_observations
     assert not connection.in_transaction
     assert not shared.db_writer_busy(controller.lock_path)
     assert connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == int(expected == "committed")
+
+
+@pytest.mark.skipif(shared.os.name != "nt", reason="Windows range locks")
+def test_announcement_retries_a_colliding_probe(tmp_path, monkeypatch):
+    path = str(tmp_path / "db.lock")
+    acquire = shared._ByteLock.acquire
+    attempts = []
+
+    def collide(lock, **kwargs):
+        if lock.shared:
+            attempts.append(1)
+            if len(attempts) == 1:
+                return False
+        return acquire(lock, **kwargs)
+
+    monkeypatch.setattr(shared._ByteLock, "acquire", collide)
+    with shared.clinical_writer_intent(path):
+        assert shared.clinical_writer_waiting(path)
+    assert not shared.clinical_writer_waiting(path)
+    assert len(attempts) == 2

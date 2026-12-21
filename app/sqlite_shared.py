@@ -1355,7 +1355,15 @@ def clinical_writer_intent(path):
     intent = _ByteLock(Path(path), shared=True, offset=_DatabaseGate.MAX_METADATA + 1)
     try:
         try:
-            intent.acquire(blocking=False)
+            # A simultaneous exclusive probe can briefly own the signalling
+            # byte. Retry only the announcement, never the clinical command.
+            for attempt in range(3):
+                if intent.acquire(blocking=False):
+                    break
+                if attempt < 2:
+                    time.sleep(0.005)
+            else:
+                _write_metric("clinical_writer_intent_unavailable", 1)
         except OSError:
             # The normal exclusive lock is still mandatory.
             _write_metric("clinical_writer_intent_unavailable", 1)
@@ -1367,10 +1375,28 @@ def clinical_writer_intent(path):
             _write_metric("clinical_writer_intent_release_failed", 1)
 
 
+@contextmanager
+def outcome_release_slot(path):
+    """Elect one maintenance client without taking the clinical write lock."""
+    if not path or not is_persistent_db_lock(path):
+        yield True
+        return
+    # flock covers an entire file, so keep its election off the main DB gate.
+    target = Path(path) if os.name == "nt" else Path(path).with_name("outcome_release.lock")
+    slot = _ByteLock(target, shared=False, offset=_DatabaseGate.MAX_METADATA + 2)
+    try:
+        yield slot.acquire(blocking=False) and not clinical_writer_waiting(path)
+    finally:
+        slot.release()
+
+
 def replica_writer_busy(path):
-    if db_writer_busy(path):
-        return True
-    if os.name != "nt" or not is_persistent_db_lock(path):
+    return db_writer_busy(path) or clinical_writer_waiting(path)
+
+
+def clinical_writer_waiting(path):
+    """Probe only the advisory byte, even while we own the exclusive DB gate."""
+    if os.name != "nt" or not path or not is_persistent_db_lock(path):
         return False
     probe = _ByteLock(Path(path), shared=False, offset=_DatabaseGate.MAX_METADATA + 1)
     try:

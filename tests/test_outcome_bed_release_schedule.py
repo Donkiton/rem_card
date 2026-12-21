@@ -272,8 +272,12 @@ def test_real_sqlite_releases_at_exact_thirty_minute_boundary(db, clock, status)
     assert db.conn.execute("SELECT status FROM beds").fetchone()[0] == "FREE"
 
 
-@pytest.mark.parametrize("change", ["cancel", "postpone", "replace_patient"])
-def test_transaction_rechecks_racing_outcome_or_bed_change(db, clock, change):
+@pytest.mark.parametrize("change", ["cancel", "postpone", "correct_due_time", "replace_patient", "replace_due_patient"])
+def test_transaction_rechecks_racing_outcome_or_bed_change(db, clock, change, tmp_path):
+    db.runtime_context = SimpleNamespace(mode="network")
+    db._runtime_role = "nurse"
+    db._fetch_all_central = db.fetch_all_remcard
+    db.medical_db_lock_path = str(tmp_path / "db.lock")
     _outcome(db)
     original_write = db.run_write_operation
 
@@ -282,8 +286,12 @@ def test_transaction_rechecks_racing_outcome_or_bed_change(db, clock, change):
             db.conn.execute("UPDATE patient_status_events SET end_time = '2026-10-03T08:00:00'")
         elif change == "postpone":
             db.conn.execute("UPDATE patient_status_events SET start_time = '2026-10-03T07:59:00'")
+        elif change == "correct_due_time":
+            db.conn.execute("UPDATE patient_status_events SET start_time = '2026-10-03T07:20:00'")
         else:
             db.conn.execute("UPDATE beds SET current_admission_id = 2")
+            if change == "replace_due_patient":
+                db.conn.execute("UPDATE patient_status_events SET admission_id = 2")
         db.conn.commit()
         return original_write(operation, **kwargs)
 
@@ -321,3 +329,123 @@ def test_invalid_time_closed_outcome_and_free_bed_do_not_create_deadlines(db, cl
     db.conn.execute("UPDATE patient_status_events SET end_time = NULL")
     db.conn.execute("UPDATE beds SET status = 'FREE'")
     assert dao.get_next_outcome_bed_release_at() is None
+
+
+def _hold_release_slot(path, ready, stop):
+    import os
+    from rem_card.app.sqlite_shared import outcome_release_slot
+
+    with outcome_release_slot(path) as elected:
+        assert elected
+        ready.set()
+        stop.wait(10)
+        os._exit(7)
+
+
+@pytest.mark.parametrize("status", ["TRANSFERRED", "DEAD"])
+def test_contender_rechecks_after_peer_exit_and_lost_commit(db, clock, tmp_path, status):
+    import multiprocessing
+
+    _outcome(db, status)
+    db.runtime_context = SimpleNamespace(mode="network")
+    db._runtime_role = "doctor"
+    db._fetch_all_central = db.fetch_all_remcard
+    db.medical_db_lock_path = str(tmp_path / "db.lock")
+    ctx = multiprocessing.get_context("spawn")
+    ready, stop = ctx.Event(), ctx.Event()
+    peer = ctx.Process(target=_hold_release_slot, args=(db.medical_db_lock_path, ready, stop))
+    peer.start()
+    service = PatientService(PatientDAO(db))
+    try:
+        assert ready.wait(5)
+        assert service.maybe_release_due_outcome_beds(force=True) == 0
+        assert not service._outcome_release_schedule_known
+        assert db.conn.execute("SELECT status FROM beds").fetchone()[0] == "OCCUPIED"
+    finally:
+        stop.set()
+        peer.join(5)
+    assert peer.exitcode == 7
+    original = db.run_write_operation
+    writes = []
+
+    def lost_reply(op, **kwargs):
+        writes.append(original(op, **kwargs))
+        raise OSError("lost commit response")
+
+    db.run_write_operation = lost_reply
+    clock.advance(16)
+    assert service.maybe_release_due_outcome_beds() == 0
+    assert writes == [1]
+    assert db.conn.execute("SELECT is_active FROM admissions WHERE id=1").fetchone()[0] == 0
+    # The local schedule still sees the previous occupant. Only the central
+    # precheck is allowed to decide whether another write is needed.
+    db._fetch_all_central = db.fetch_all_remcard
+    db.fetch_all_remcard = lambda *_: [{"outcome_time": "2026-10-03 07:30:00"}]
+    clock.advance(16)
+    assert service.maybe_release_due_outcome_beds() == 0
+    assert writes == [1]
+
+
+def test_slow_elected_reconciliation_does_not_block_user_queue(tmp_path):
+    started, resume, saved = threading.Event(), threading.Event(), threading.Event()
+    data = _service_harness()
+
+    def central(*args):
+        started.set()
+        assert resume.wait(5)
+        return []
+
+    db = SimpleNamespace(
+        runtime_context=SimpleNamespace(mode="network"), _runtime_role="nurse",
+        medical_db_lock_path=str(tmp_path / "db.lock"), _fetch_all_central=central,
+        fetch_all_remcard=lambda *_: [{"outcome_time": "2020-01-01 10:00:00"}],
+    )
+    service = PatientService(PatientDAO(db), data)
+    try:
+        assert service.maybe_release_due_outcome_beds_async(force=True)
+        assert started.wait(3)
+        assert not data.write_outcomes()
+        assert data.enqueue_write("status_rollback:1", saved.set)
+        assert saved.wait(1)
+    finally:
+        resume.set()
+        assert _wait_until(lambda: not service._outcome_release_worker_active)
+        assert data.shutdown(timeout=1)
+
+
+def test_failed_release_rolls_back_then_peer_can_finish(db, clock, tmp_path):
+    _outcome(db)
+    db.runtime_context = SimpleNamespace(mode="network")
+    db._runtime_role = "doctor"
+    db._fetch_all_central = db.fetch_all_remcard
+    db.medical_db_lock_path = str(tmp_path / "db.lock")
+    original = db.run_write_operation
+
+    def fail(op, **kwargs):
+        def rollback(cursor):
+            assert op(cursor) == 1
+            raise RuntimeError("interrupted")
+        return original(rollback, **kwargs)
+
+    db.run_write_operation = fail
+    assert PatientService(PatientDAO(db)).maybe_release_due_outcome_beds(force=True) == 0
+    assert db.conn.execute("SELECT status FROM beds").fetchone()[0] == "OCCUPIED"
+    db.run_write_operation = original
+    assert PatientService(PatientDAO(db)).maybe_release_due_outcome_beds(force=True) == 1
+
+
+@pytest.mark.parametrize("mode,role", [
+    ("emergency", "doctor"), ("emergency", "nurse"), ("opblock_offline", "opblock"),
+    ("snapshot", "doctor"), ("network", "operblock"),
+])
+def test_local_runtime_preserves_original_read_and_skips_election(db, clock, monkeypatch, mode, role):
+    from rem_card.data.dao import patient_dao
+
+    db.runtime_context = SimpleNamespace(mode=mode)
+    db._runtime_role = role
+    db._fetch_all_central = lambda *_: pytest.fail("unexpected direct central read")
+    monkeypatch.setattr(patient_dao, "outcome_release_slot", lambda *_: pytest.fail("unexpected election"))
+    _outcome(db)
+    dao = PatientDAO(db)
+    assert not dao.shared_outcome_release
+    assert dao.release_due_outcome_beds() == 1

@@ -1,6 +1,6 @@
 import os
 import sqlite3
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import List, Optional
 from datetime import datetime, timedelta
 from ..dto.remcard_dto import PatientDTO
@@ -8,10 +8,11 @@ from .patient_status_dao import PatientStatusDAO
 from ..dto.remcard_dto import PatientStatus
 from rem_card.app.patient_age import parse_date_value
 from ...app.logger import logger
+from ...app.roles import ROLE_DOCTOR, ROLE_NURSE, normalize_role_key
 from ...app.db_cycle_registry import discover_db_cycle_paths, select_db_paths_for_period
 from ...app.archive_schema_cache import get_archive_schema
 from ...app.sqlite_uri import build_sqlite_file_uri
-from ...app.sqlite_shared import configure_connection
+from ...app.sqlite_shared import clinical_writer_waiting, configure_connection, outcome_release_slot
 
 class PatientDAO:
     def __init__(self, db_manager):
@@ -362,11 +363,40 @@ class PatientDAO:
         и с момента исхода прошло не меньше delay_minutes.
         Возвращает количество освобожденных коек.
         """
-        delay_minutes = max(0, int(delay_minutes))
-        cutoff = (datetime.now() - timedelta(minutes=delay_minutes)).replace(microsecond=0).isoformat()
-        now_iso = datetime.now().replace(microsecond=0).isoformat()
-        released_counter = {"count": 0}
-        due_query = """
+        with self.reserve_due_outcome_beds(delay_minutes) as release:
+            return release() if release else 0
+
+    @property
+    def shared_outcome_release(self):
+        context = getattr(self.db, "runtime_context", None)
+        if getattr(context, "mode", None) != "network":
+            return False
+        role = normalize_role_key(getattr(self.db, "_runtime_role", ""))
+        return role in {ROLE_DOCTOR, ROLE_NURSE}
+
+    @contextmanager
+    def reserve_due_outcome_beds(self, delay_minutes):
+        """Elect and reconcile off the write queue. Hold until the result is known."""
+        lock_path = self.db.medical_db_lock_path if self.shared_outcome_release else None
+        with outcome_release_slot(lock_path) if lock_path else nullcontext(True) as elected:
+            if not elected:
+                yield None
+                return
+            delay_minutes = max(0, int(delay_minutes))
+            cutoff = (datetime.now() - timedelta(minutes=delay_minutes)).replace(microsecond=0).isoformat()
+            fetch = self.db._fetch_all_central if lock_path else self.db.fetch_all_remcard
+            rows = fetch(self._DUE_OUTCOME_QUERY, (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value, cutoff))
+            if not rows or clinical_writer_waiting(lock_path):
+                yield None
+                return
+            candidates = {self._outcome_identity(row) for row in rows} if lock_path else None
+            yield lambda: self._release_checked_outcome_beds(cutoff, lock_path, candidates)
+
+    @staticmethod
+    def _outcome_identity(row):
+        return row["bed_number"], row["admission_id"], row["status"], row["outcome_time"]
+
+    _DUE_OUTCOME_QUERY = """
             SELECT
                 b.bed_number AS bed_number,
                 b.current_admission_id AS admission_id,
@@ -382,19 +412,19 @@ class PatientDAO:
               AND DATETIME(pse.start_time) <= DATETIME(?)
         """
 
-        # Легкий read-only precheck, чтобы не открывать write-транзакцию без необходимости.
-        due_rows = self.db.fetch_all_remcard(
-            due_query,
-            (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value, cutoff),
-        )
-        if not due_rows:
+    def _release_checked_outcome_beds(self, cutoff, lock_path, candidates):
+        if clinical_writer_waiting(lock_path):
             return 0
+        now_iso = datetime.now().replace(microsecond=0).isoformat()
+        released_counter = {"count": 0}
 
         def operation(cursor):
-            cursor.execute(due_query, (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value, cutoff))
+            cursor.execute(self._DUE_OUTCOME_QUERY, (PatientStatus.TRANSFERRED.value, PatientStatus.DEAD.value, cutoff))
             due_rows = cursor.fetchall()
 
             for row in due_rows:
+                if candidates is not None and self._outcome_identity(row) not in candidates:
+                    continue
                 bed_number = int(row["bed_number"])
                 admission_id = int(row["admission_id"])
                 status = row["status"]
