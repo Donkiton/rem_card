@@ -473,6 +473,12 @@ class PrescriptionEngine:
     def normalize(self, text: str) -> str:
         return text.lower().replace(",", ".").strip()
 
+    def is_inhalation_route(self, route: str) -> bool:
+        """В назначениях сохраняется название пути, в справочнике — его код."""
+        value = str(route or "").strip().casefold()
+        name = self.admin_types.get("spray", {}).get("name_ru")
+        return bool(value) and value in ("ингаляционно", "spray", str(name or "").strip().casefold())
+
     def detect_star_drug(self, text: str) -> Tuple[Optional[str], Optional[Dict]]:
         """Ищет препарат по star_alias (быстрый ввод)"""
         self.reload_if_changed()

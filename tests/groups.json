@@ -57,6 +57,7 @@
     "tests/test_analytics_platform_repository.py",
     "tests/test_archive_readonly_service.py",
     "tests/test_archive_snapshot_and_legacy_index.py",
+    "tests/test_balance_drug_volumes.py",
     "tests/test_build_release_test_worktree.py",
     "tests/test_burn_calculator_lazy_loading.py",
     "tests/test_burn_infusion_calculator.py",
