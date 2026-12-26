@@ -1,7 +1,7 @@
 # Проверки RemCard
 
 GitHub Actions и локальный запуск используют `scripts/run_ci_checks.py`.
-Python 3.11 и зависимости из `requirements.txt` должны совпадать с CI.
+Python 3.12.10 и зависимости из `requirements.txt` должны совпадать с CI.
 Для отдельного локального окружения:
 
 ```powershell

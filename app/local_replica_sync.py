@@ -141,6 +141,7 @@ class LocalReplicaSync:
         self.last_sync_error: Optional[str] = None
         self.last_sync_error_class: str = ""
         self.consecutive_failures: int = 0
+        self._failure_started: float | None = None
         self.last_state: dict[str, Any] = {}
         self._failure_callback: Callable[[dict[str, Any]], None] | None = None
         self._next_retry_not_before: float = 0.0
@@ -361,11 +362,13 @@ class LocalReplicaSync:
             if self._local_writer_pending and self._local_writer_pending():
                 raise LocalReplicaWriterBusy()
             local_state = self._read_local_state()
+            worker_started = time.perf_counter()
             response = self._worker_client.sync(
                 local_state=local_state,
                 temp_db_path=temp_path,
                 timeout_sec=self.sync_timeout_sec,
             )
+            worker_finished = time.perf_counter()
             status = str(response.get("status") or "")
             state = dict(response.get("state") or {})
             with self._lock:
@@ -386,6 +389,7 @@ class LocalReplicaSync:
                 except OSError:
                     self.logger.warning("Replica source receipt could not be saved; next sync will use a full snapshot")
                 recovered_after = int(self.consecutive_failures)
+                failure_started, self._failure_started = self._failure_started, None
                 self.last_sync_ok_ts = time.time()
                 self.last_sync_error = None
                 self.last_sync_error_class = ""
@@ -393,11 +397,15 @@ class LocalReplicaSync:
                 self._current_backoff_sec = 0.0
                 self._next_retry_not_before = 0.0
                 self.last_state = state
+            published = time.perf_counter()
             self._record_health_after_success(status, recovered_after)
             record_metric(
                 "local_replica_sync_duration_ms",
                 round((time.perf_counter() - started) * 1000.0, 3),
                 result=status,
+                prepare_ms=round((worker_started - started) * 1000, 3),
+                worker_ms=round((worker_finished - worker_started) * 1000, 3),
+                publish_ms=round((published - worker_finished) * 1000, 3),
                 change_cursor=state.get("change_cursor"),
                 db_cycle=str(state.get("db_cycle") or ""),
                 sync_mode=str(response.get("sync_mode") or ""),
@@ -409,6 +417,8 @@ class LocalReplicaSync:
                     "local_replica_sync_recovered",
                     1,
                     failures=recovered_after,
+                    recovery_ms=round((published - failure_started) * 1000, 3)
+                    if failure_started is not None else None,
                     result=status,
                 )
                 self.logger.info(
@@ -481,6 +491,8 @@ class LocalReplicaSync:
                     getattr(exc, "remote_error_class", "")
                     or type(exc).__name__
                 )
+                if self._failure_started is None:
+                    self._failure_started = started
                 self.consecutive_failures += 1
                 failure_count = self.consecutive_failures
                 backoff_index = min(

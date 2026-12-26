@@ -13,7 +13,15 @@ from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 
+def require_build_python() -> None:
+    pin = Path(__file__).resolve().parents[1] / ".python-version"
+    required = pin.read_text(encoding="ascii").strip()
+    if platform.python_implementation() != "CPython" or platform.python_version() != required:
+        raise RuntimeError(f"Для сборки нужен CPython {required}. Запущен {platform.python_version()}.")
+
+
 def validate_build_environment(root: Path) -> dict:
+    require_build_python()
     requirements = (root / "requirements.txt").read_bytes()
     packages = {}
     failures = []

@@ -70,7 +70,7 @@ def test_history_is_time_and_size_bounded_and_excludes_patient_values(logs):
     report = logs()[-1]["incident"]
     assert len(report["recent"]) == 32 and report["recent_truncated"]
     assert "private_value" not in repr(report) and "expired" not in repr(report)
-    assert report["slow"] and report["app_version"] and report["diagnostic_schema"] == 2
+    assert report["slow"] and report["app_version"] and report["diagnostic_schema"] == 3
 
 
 def test_ui_watchdog_takes_one_live_sample_per_pause(logs):
@@ -172,3 +172,56 @@ def test_translated_access_error_preserves_native_code(logs, tmp_path):
     event, = [r for r in logs() if r["metric"] == "network_path_ms"]
     assert event["errno"] == 53 and event["step"] == "state_open_read"
     assert event["incident"]["failed"] and "private_value" not in repr(event)
+
+
+def test_incident_skips_busy_diagnostic_lock():
+    ready, release = threading.Event(), threading.Event()
+
+    def hold():
+        with waits._lock:
+            ready.set()
+            release.wait(2)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert ready.wait(1)
+        evidence = incidents.context()
+        assert evidence["active_db"] == [] and evidence["active_db_skipped"]
+        assert thread.is_alive()
+    finally:
+        release.set()
+        thread.join()
+
+
+def test_incident_on_contended_history_still_reaches_writer(logs):
+    results = []
+    writer = threading.Thread(target=lambda: results.append(local_metrics.record_metric("ui_pause_sample", 750)))
+    with incidents._LOCK:
+        writer.start()
+        writer.join(2)
+        completed = not writer.is_alive()
+    writer.join(2)
+    assert completed and results == [True]
+    event, = [r for r in logs() if r["metric"] == "ui_pause_sample"]
+    assert event["history_update_skipped"] and event["incident"]["history_skipped"]
+
+
+def test_runtime_counters_and_guard_phases_are_available(logs, tmp_path):
+    import os
+    import sys
+    from rem_card.app.unified_access import MaintenanceStore
+
+    store = MaintenanceStore(tmp_path)
+    store.control_dir.mkdir(parents=True)
+    store.state_guard_path.write_bytes(b"0")
+    assert store.read()["state"] == "unknown"  # No state file.
+    event, = [r for r in logs() if r.get("step") == "access_read"]
+    for phase in ("process_guard_ms", "file_guard_acquire_ms", "file_guard_release_ms"):
+        assert event[phase] >= 0
+    sample = event["incident"]
+    assert sample["python_version"] == sys.version.split()[0]
+    assert sample["sqlite_version"] == sqlite3.sqlite_version
+    assert sample["python_threads"] > 0 and sample["allocated_blocks"] > 0
+    if os.name == "nt":
+        assert min(sample[k] for k in ("working_set_bytes", "private_bytes", "process_handles")) > 0

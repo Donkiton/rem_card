@@ -88,6 +88,7 @@ def test_archive_status_movement_snapshot_uses_nested_readonly_scope(tmp_path):
     service, manager = create_archive_readonly_service(str(db_path))
     try:
         with manager.snapshot_read_scope("outer", force_central=True):
+            assert service.get_confirmed_change_id(admission_id=1) == manager.get_latest_change_id(admission_id=1)
             assert manager.current_snapshot_read_source() == "archive"
             assert manager._conn.in_transaction is True
             snapshot = service.status_service.get_movement_snapshot(1)

@@ -772,3 +772,32 @@ def test_status_change_payload_invalidates_only_relevant_completed_admission_key
     )
 
     assert invalidated == [7, 8]
+
+
+def test_initial_status_retries_only_busy_select_before_write(tmp_path):
+    path = tmp_path / "retry.db"
+    db = _AuthoritativeStatusDb(path)
+    shift = datetime(2026, 11, 8, 8)
+    holder = sqlite3.connect(path, isolation_level=None)
+    try:
+        db.conn.execute("PRAGMA busy_timeout=0")
+        holder.execute("BEGIN EXCLUSIVE")
+        probes = []
+        original = db.manager._get_central_write_connection_for_read
+
+        def get_connection(source):
+            probes.append(db.manager._current_thread_write_metadata()["write_deadline_monotonic"])
+            if len(probes) == 2:
+                holder.rollback()
+            return original(source)
+
+        db.manager._get_central_write_connection_for_read = get_connection
+        with db.manager.write_metadata_context({"write_budget_ms": 500}):
+            PatientStatusDAO(db.manager).ensure_initial_status(7, shift, shift)
+        assert len(probes) == 2 and probes[0] == probes[1]
+        assert db.write_entries == 1 and not db.conn.in_transaction
+        assert db.conn.execute("SELECT COUNT(*) FROM patient_status_events").fetchone()[0] == 1
+        assert db.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+    finally:
+        holder.close()
+        db.conn.close()

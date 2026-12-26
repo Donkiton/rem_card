@@ -19,7 +19,7 @@ updates:
           - "minor"
           - "patch"
     ignore:
-      # NumPy 2.5+ requires Python 3.12, while the application and CI use 3.11.
+      # Keep NumPy on the tested 2.4 series during the Python 3.12 transition.
       - dependency-name: "numpy"
         versions:
           - ">=2.5.0"

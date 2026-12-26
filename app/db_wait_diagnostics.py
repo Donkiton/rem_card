@@ -195,12 +195,17 @@ def current_operation():
     return None
 
 
-def active_summary():
-    with _lock:
+def active_summary(*, unavailable=None):
+    # Incident collection can run on the GUI thread or in the watchdog.
+    if not _lock.acquire(blocking=False):
+        return [] if unavailable is None else unavailable
+    try:
         now = time.monotonic()
         return [dict(operation_id=op.id, source=op.payload["source"], stage=_source(op.payload["stage"]),
                      thread_id=op.payload["thread_id"], elapsed_ms=round((now-op.started)*1000))
                 for op in list(_active.values())[:12]]
+    finally:
+        _lock.release()
 
 
 def _table_label(table):

@@ -8,6 +8,7 @@ from functools import wraps
 import os
 import re
 import sys
+import sqlite3
 import threading
 import time
 import uuid
@@ -79,8 +80,9 @@ def identity():
     if not version:
         from rem_card.app.version import APP_VERSION
         version = APP_VERSION
-    return dict(app_version=version, build_id=token(os.getenv("REMCARD_BUILD_ID") or f"{version}-diag2"),
-                diagnostic_schema=2, process_session=_PROCESS)
+    return dict(app_version=version, build_id=token(os.getenv("REMCARD_BUILD_ID") or f"{version}-diag3"),
+                diagnostic_schema=3, process_session=_PROCESS,
+                python_version=sys.version.split()[0], sqlite_version=sqlite3.sqlite_version)
 
 
 def stacks(thread_ids):
@@ -97,41 +99,59 @@ def stacks(thread_ids):
     return result
 
 
-def _memory_bytes():
-    if os.name == "nt":
-        import ctypes
-        # PROCESS_MEMORY_COUNTERS starts with two DWORDs followed by eight SIZE_Ts.
-        counters = (ctypes.c_size_t * 10)()
-        size = ctypes.sizeof(counters)
-        process = ctypes.c_void_p(ctypes.windll.kernel32.GetCurrentProcess())
-        if ctypes.windll.psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), size):
-            return counters[8 // ctypes.sizeof(ctypes.c_size_t) + 1]
-    else:
-        import resource
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return None
+def process_sample():
+    """Constant-size counters. No heap traversal or references to Qt objects."""
+    sample = {}
+    try:
+        sample["allocated_blocks"] = sys.getallocatedblocks()
+        sample["python_threads"] = threading.active_count()
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            # PROCESS_MEMORY_COUNTERS_EX: two DWORDs followed by nine SIZE_Ts.
+            offset = 8 // ctypes.sizeof(ctypes.c_size_t)
+            counters = (ctypes.c_size_t * (offset + 9))()
+            size = ctypes.sizeof(counters)
+            process = ctypes.c_void_p(ctypes.windll.kernel32.GetCurrentProcess())
+            if ctypes.windll.psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), size):
+                sample["working_set_bytes"] = counters[offset + 1]
+                sample["private_bytes"] = counters[offset + 8]
+            count = wintypes.DWORD()
+            if ctypes.windll.kernel32.GetProcessHandleCount(process, ctypes.byref(count)):
+                sample["process_handles"] = count.value
+        else:
+            import resource
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            sample["peak_rss_bytes"] = rss * (1 if sys.platform == "darwin" else 1024)
+    except Exception:
+        pass
+    return sample
 
 
 def context(now=None):
     global _LAST_CPU
     now = tick_ns() / 1e9 if now is None else now
     cpu = time.process_time()
-    with _LOCK:
+    if not _LOCK.acquire(blocking=False):
+        return dict(**identity(), **process_sample(), recent=[], recent_truncated=True, history_skipped=True)
+    try:
         events = [(round((now-t)*1000), name, state, elapsed) for t, name, state, elapsed in _HISTORY
                   if 0 <= now-t <= 30]
         wall, used = _LAST_CPU
         if now-wall >= 0.1:
             _LAST_CPU = now, cpu
+    finally:
+        _LOCK.release()
     result = dict(**identity(), recent=events[-32:], recent_truncated=len(events) > 32 or
                   (len(events) == _HISTORY.maxlen), cpu_window_ms=round((now-wall)*1000, 1),
                   process_cpu_ms=round((cpu-used)*1000, 1))
-    try:
-        result["working_set_bytes" if os.name == "nt" else "peak_rss_bytes"] = _memory_bytes()
-    except Exception:
-        pass
+    result.update(process_sample())
     waits = sys.modules.get("rem_card.app.db_wait_diagnostics")
     if waits is not None:
-        result["active_db"] = waits.active_summary()
+        skipped = object()
+        snapshot = waits.active_summary(unavailable=skipped)
+        result["active_db_skipped"] = snapshot is skipped
+        result["active_db"] = [] if snapshot is skipped else snapshot
     return result
 
 
@@ -202,7 +222,11 @@ def enrich(payload):
             evidence["started_at_estimate"] = (datetime.fromisoformat(payload["ts"])
                                                - timedelta(milliseconds=elapsed)).isoformat(timespec="milliseconds")
         payload["incident"] = evidence
-    with _LOCK:
+    if not _LOCK.acquire(blocking=False):
+        # The event itself still goes to the writer. Skip only the shared summary.
+        payload["history_update_skipped"] = True
+        return
+    try:
         _roll_day(payload["ts"][:10])
         _HISTORY.append((now, name if name in _DURATIONS or name in _INCIDENTS else "error",
                          state if state in _STATES else "other", elapsed))
@@ -217,6 +241,8 @@ def enrich(payload):
             _COUNTS["accepted_writes"] += 1
         if name == "local_replica_sync_duration_ms":
             _COUNTS["replica_syncs"] += 1
+    finally:
+        _LOCK.release()
 
 
 def tick_ns():
@@ -255,7 +281,7 @@ def timed_call(metric, step, function, args=(), kwargs=None, role=None):
         try:
             if reset is not None:
                 _ACCESS.reset(reset)
-                if error is None and access:
+                if error is None and "error" in access:
                     error = access["error"]
                     step = access["step"]
             elapsed = round((tick_ns()-started)/1e6, 3)
@@ -266,7 +292,8 @@ def timed_call(metric, step, function, args=(), kwargs=None, role=None):
                 record_metric(metric, elapsed, step=step, role=role or os.getenv("REMCARD_UI_ROLE", "unknown"),
                               outcome="error" if failed else "ok", error_class=type(error).__name__ if error else "",
                               winerror=getattr(error, "winerror", None), errno=getattr(error, "errno", None),
-                              release_step=getattr(error, "release_step", None))
+                              release_step=getattr(error, "release_step", None),
+                              **(access or {}).get("phases", {}))
         except Exception:
             pass
 
@@ -276,3 +303,10 @@ def access_error(step, error):
     access = _ACCESS.get()
     if access is not None:
         access.update(step=step, error=error)
+
+
+def access_phase(step, started):
+    """Attach guard timing to the outer access event after the lock is released."""
+    access = _ACCESS.get()
+    if access is not None:
+        access.setdefault("phases", {})[step] = round((tick_ns() - started) / 1e6, 3)

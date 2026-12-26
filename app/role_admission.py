@@ -49,6 +49,12 @@ def monotonic_full_check_time(checked_at_epoch: float) -> float:
     return time.monotonic() - age
 
 
+def windows_created_ns(info) -> int:
+    # Since Python 3.12, fstat().st_ctime_ns may be the last metadata change,
+    # while stat().st_ctime_ns still represents creation on the same file.
+    return info.st_birthtime_ns if hasattr(info, "st_birthtime_ns") else info.st_ctime_ns
+
+
 def file_identity(path: str) -> dict:
     stat = os.stat(path)
     if not stat.st_ino:
@@ -56,13 +62,13 @@ def file_identity(path: str) -> dict:
     identity = {"path": os.path.normcase(os.path.abspath(path)),
                 "device": int(stat.st_dev), "inode": int(stat.st_ino)}
     if os.name == "nt":
-        identity["created_ns"] = stat.st_ctime_ns
+        identity["created_ns"] = windows_created_ns(stat)
     return identity
 
 
 def read_admission_state(conn, path: str) -> dict:
     """Read schema metadata only; clinical writes do not expire admission."""
-    from rem_card.app.unified_db_schema import SCHEMA_FASTPATH_META_KEY
+    from rem_card.app.unified_db_schema import MEDICAL_MIGRATION_SQL, SCHEMA_FASTPATH_META_KEY
     identity = file_identity(path)
     root = os.path.dirname(os.path.dirname(path))
     if os.path.exists(os.path.join(root, "locks", "recovery.lock")):
@@ -80,7 +86,7 @@ def read_admission_state(conn, path: str) -> dict:
     migration = None
     revision = None
     if "schema_migrations" in tables:
-        migration = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+        migration = conn.execute(MEDICAL_MIGRATION_SQL).fetchone()[0]
     if "meta" in tables:
         row = conn.execute("SELECT value FROM meta WHERE key=?", (SCHEMA_FASTPATH_META_KEY,)).fetchone()
         revision = row[0] if row else None

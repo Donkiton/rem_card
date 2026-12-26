@@ -26,6 +26,7 @@ from rem_card.app.emergency_metadata import (
 )
 from rem_card.app.emergency_paths import active_session_dir, archived_session_dir
 from rem_card.app.emergency_remote_identity import validate_remote_identity_error
+from rem_card.app.emergency_compatibility import remote_schema_compatible
 from rem_card.app.emergency_restore_probe import (
     active_role_session_lock_paths,
     clear_merge_ready_marker,
@@ -278,7 +279,7 @@ class EmergencyModeAMergeService:
                 self.write_merge_report(result)
                 return result
 
-            remote_before = self._validate_remote_unchanged(session, prereq.context)
+            remote_before = self._validate_remote_unchanged(session, prereq.context, whole_file=True)
             if not remote_before.get("ok"):
                 result = self._blocked_result_from_status(
                     session,
@@ -304,7 +305,7 @@ class EmergencyModeAMergeService:
             )
             if self.before_replace_hook is not None:
                 self.before_replace_hook()
-            remote_before_replace = self._validate_remote_unchanged(session, prereq.context)
+            remote_before_replace = self._validate_remote_unchanged(session, prereq.context, whole_file=True)
             if not remote_before_replace.get("ok"):
                 result = self._blocked_result_from_status(
                     session,
@@ -587,7 +588,7 @@ class EmergencyModeAMergeService:
         *,
         db_lock: FileWriteLock,
     ) -> dict[str, str]:
-        recheck = self._validate_remote_unchanged(session, context)
+        recheck = self._validate_remote_unchanged(session, context, whole_file=True)
         if not recheck.get("ok"):
             raise EmergencyModeAMergeError(str(recheck.get("reason") or "remote changed before replacement"))
         pre_merge_path = _unique_pre_merge_path(context.medical_db_path, session.emergency_session_id)
@@ -833,16 +834,25 @@ class EmergencyModeAMergeService:
             "active_locks": active,
         }
 
-    def _validate_remote_unchanged(self, session: EmergencySessionMetadata, context: DbRuntimeContext) -> dict[str, Any]:
+    def _validate_remote_unchanged(
+        self, session: EmergencySessionMetadata, context: DbRuntimeContext, *, whole_file: bool = False,
+    ) -> dict[str, Any]:
         remote_validation = validate_medical_db_snapshot(context.medical_db_path)
         local_validation = validate_medical_db_snapshot(session.local_db_path)
         if not remote_validation.ok:
             return {"ok": False, "code": "remote_invalid", "reason": remote_validation.reason}
+        if not remote_schema_compatible(self.store.resolve_root(), session, remote_validation):
+            return {"ok": False, "code": "schema_incompatible", "reason": "remote/base schema mismatch"}
         identity_error = validate_remote_identity_error(session, context.medical_db_path, remote_validation)
         if identity_error:
             return {"ok": False, "code": "blocked_remote_identity_mismatch", "reason": identity_error}
         if not local_validation.ok:
             return {"ok": False, "code": "local_invalid", "reason": local_validation.reason}
+        if whole_file and (
+            local_validation.schema_version != remote_validation.schema_version
+            or local_validation.details != remote_validation.details
+        ):
+            return {"ok": False, "code": "schema_incompatible", "reason": "replacement would change remote schema"}
         remote_last = int(remote_validation.last_change_id or 0)
         base_last = int(session.base_last_change_id or 0)
         if remote_last < base_last:

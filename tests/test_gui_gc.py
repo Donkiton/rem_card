@@ -248,6 +248,8 @@ def test_routine_gc_volume_detail_expiry_and_slow_failure_diagnostics():
             now[0] = minute * 60
             assert controller.collect(2, reason='periodic_full') == 2
         assert len(records) <= 73
+        assert any("last_full_gc" in line and "allocated_blocks" in line and "age_sec" in line
+                   for _, line in records)
         assert sum(len(line.encode()) for _, line in records) < 20_000
         starts = [line for _, line in records if 'phase=begin' in line]
         assert len(starts) == 60 and all('windows' not in line for line in starts)

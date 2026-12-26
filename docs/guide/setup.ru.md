@@ -16,12 +16,12 @@
 
 ## Быстрый запуск из исходников
 
-Проект разрабатывается и проверяется на **Windows с Python 3.11**. Нужны Git и Python; файл `.env` не требуется.
+Проект разрабатывается и проверяется на **Windows с Python 3.12.10**. Нужны Git и Python; файл `.env` не требуется.
 
 ```powershell
 git clone https://github.com/Donkiton/rem_card.git
 cd rem_card
-py -3.11 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt

@@ -1,7 +1,7 @@
 import os
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -84,6 +84,9 @@ class DataUpdateMonitor(QThread):
         if self._paused:
             self._paused_ack_evt.set()
         self._persistent_read_conn = None
+        self._poll_read_result = None
+        self._busy_polls = 0
+        self._recovery_started = None
 
     def set_enabled(self, enabled: bool) -> None:
         with self._state_lock:
@@ -145,6 +148,11 @@ class DataUpdateMonitor(QThread):
     def _set_last_seen_id(self, change_id: int, *, observed_refresh_seq: int) -> None:
         with self._state_lock:
             self._last_seen_id = int(change_id)
+            # A fallback cursor can drive notifications but cannot certify a
+            # cached card or acknowledge a refresh against the central DB.
+            if self._poll_read_result and self._poll_read_result["outcome"] in ("busy", "deferred"):
+                self._last_seen_observed_monotonic = 0.0
+                return
             self._last_seen_observed_monotonic = time.monotonic()
             self._last_observed_refresh_seq = max(
                 self._last_observed_refresh_seq,
@@ -179,7 +187,31 @@ class DataUpdateMonitor(QThread):
         if self._persistent_read_conn is None:
             self._persistent_read_conn = opener(source="data_update_monitor", cancel_check=self._check_read_cancelled, defer_to_writer=True)
             record_metric("persistent_read_connection_open", 1, component="DataUpdateMonitor")
-        return scope(self._persistent_read_conn, force_central=True, cancel_check=self._check_read_cancelled, defer_to_writer=True)
+        return self._observed_poll(db, scope, self._persistent_read_conn)
+
+    @contextmanager
+    def _observed_poll(self, db, scope, conn):
+        observe = getattr(db, "monitor_read_result", None)
+        with observe(conn) if callable(observe) else nullcontext() as result:
+            with scope(conn, force_central=True, cancel_check=self._check_read_cancelled, defer_to_writer=True):
+                self._poll_read_result = result
+                try:
+                    yield
+                finally:
+                    self._poll_read_result = None
+        # Discard only our own handle after leaving its read scope. A cached
+        # cursor is still useful, but it does not prove that SMB has recovered.
+        outcome = result and result["outcome"]
+        self._busy_polls = self._busy_polls + 1 if outcome == "busy" else 0
+        if self._busy_polls >= 2:
+            if self._recovery_started is None:
+                self._recovery_started = time.monotonic()
+            self._close_persistent_read_connection()
+            record_metric("monitor_reader_discarded", 1, reason="consecutive_sqlite_locks")
+        elif outcome == "central" and self._recovery_started is not None:
+            elapsed = (time.monotonic() - self._recovery_started) * 1000
+            self._recovery_started = None
+            record_metric("monitor_reader_recovered_ms", round(elapsed, 3))
 
     def _check_read_cancelled(self):
         if self._is_shutting_down():
@@ -188,6 +220,7 @@ class DataUpdateMonitor(QThread):
     def _close_persistent_read_connection(self) -> None:
         conn = self._persistent_read_conn
         self._persistent_read_conn = None
+        self._busy_polls = 0
         if conn is None:
             return
         try:

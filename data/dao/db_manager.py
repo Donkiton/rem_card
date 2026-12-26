@@ -80,6 +80,7 @@ from rem_card.app.startup_db_guard import (
     recover_runtime_read_journal,
 )
 from rem_card.app.unified_db_schema import (
+    MEDICAL_MIGRATION_SQL,
     SCHEMA_FASTPATH_META_KEY,
     SCHEMA_FASTPATH_REV,
     SCHEMA_MIN_MIGRATION_VERSION,
@@ -1407,7 +1408,7 @@ class DatabaseManager:
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
                 ).fetchone()
                 if schema_table:
-                    migration_row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+                    migration_row = conn.execute(MEDICAL_MIGRATION_SQL).fetchone()
                     max_migration_version = int(migration_row[0] or 0) if migration_row else 0
                 else:
                     max_migration_version = 0
@@ -2471,9 +2472,23 @@ class DatabaseManager:
 
     @observed_call("initial_status_preflight")
     def _fetch_initial_status_preflight(self, query, params):
-        """One authoritative SELECT on the existing connection; never open or BEGIN."""
+        """Retry only a native BUSY on the coverage SELECT, never BEGIN or a write."""
         deadline = self._current_thread_write_metadata().get("write_deadline_monotonic")
         diagnostic = ReadOperationDiagnostics(getattr(self, "db_path", ""), "initial_status_preflight")
+        try:
+            return self._initial_status_select(query, params, deadline, diagnostic, reserve_retry=True)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                    or diagnostic.phase not in ("execute", "fetch_one")
+                    or not isinstance(deadline, (float, int)) or deadline - time.perf_counter() < 0.015):
+                raise
+        # Both mutexes and the cursor have been released. Keep the original deadline.
+        record_metric("initial_status_preflight_retry", 1, reason="SQLITE_BUSY")
+        time.sleep(0.005)
+        return self._initial_status_select(query, params, deadline, diagnostic, reserve_retry=False)
+
+    def _initial_status_select(self, query, params, deadline, diagnostic, *, reserve_retry):
+        diagnostic.phase = "acquire"
         try:
             with self._central_io_lock_scope("initial_status_preflight", deadline=deadline):
                 conn = self._get_central_write_connection_for_read("initial_status_preflight")
@@ -2490,6 +2505,8 @@ class DatabaseManager:
                             remaining_ms = max(0, int((deadline - time.perf_counter()) * 1000.0))
                             if remaining_ms <= 0:
                                 raise QueuedWriteDeadlineExceeded("Write budget exhausted before initial status preflight")
+                            if reserve_retry and remaining_ms >= 150:
+                                remaining_ms -= min(100, remaining_ms // 3)
                             conn.execute(f"PRAGMA busy_timeout={min(original_busy_timeout, remaining_ms)}")
                         cursor = conn.cursor()
                         diagnostic.phase = "execute"
@@ -2985,6 +3002,32 @@ class DatabaseManager:
         """
         with DatabaseManager._central_read_priority_scope(self, cancel_check=cancel_check, defer_to_writer=defer_to_writer):
             return self._open_readonly_central_connection()
+
+    @contextmanager
+    def monitor_read_result(self, conn):
+        """Track the result of a poll even when a locked read returns a cached cursor."""
+        state = self._thread_state
+        previous = getattr(state, "monitor_result", None)
+        result = {"connection": conn, "outcome": None}
+        state.monitor_result = result
+        try:
+            yield result
+        finally:
+            state.monitor_result = previous
+
+    def _observe_monitor_read(self, error=None):
+        state = self._thread_state
+        result = getattr(state, "monitor_result", None)
+        if result is None or result["connection"] is not getattr(state, "central_read_scope_conn", None):
+            return
+        if error is not None:
+            code = getattr(error, "sqlite_errorcode", 0) & 255
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                result["outcome"] = "busy"
+            elif result["outcome"] != "busy":
+                result["outcome"] = "deferred"
+        elif result["outcome"] is None:
+            result["outcome"] = "central"
 
     @contextmanager
     def existing_central_read_scope(
@@ -3962,9 +4005,13 @@ class DatabaseManager:
     def get_data_version(self) -> int:
         return self.get_latest_change_id()
 
-    def get_latest_change_id(self, admission_id: Optional[int] = None, include_global: bool = True) -> int:
+    def get_latest_change_id(
+        self, admission_id: Optional[int] = None, include_global: bool = True, *, require_central: bool = False,
+    ) -> int:
         scoped_cursor = getattr(self._thread_state, "snapshot_read_cursor", None)
         if scoped_cursor is not None:
+            if require_central and self.current_snapshot_read_source() == "local_replica":
+                raise sqlite3.OperationalError("Replica snapshot cannot confirm the central change cursor")
             current = max(0, int(scoped_cursor or 0))
             record_metric(
                 "latest_change_id",
@@ -4011,9 +4058,13 @@ class DatabaseManager:
 
         try:
             row = self._fetch_one_central_with_retry(query, params_tuple)
+            self._observe_monitor_read()
             used_central = True
         except sqlite3.OperationalError as exc:
             if not self._is_retryable_read_error(exc):
+                raise
+            self._observe_monitor_read(exc)
+            if require_central:
                 raise
             self._log_locked_read_throttled("get_latest_change_id: central DB locked, using cached cursor", exc)
             if self._local_replica:
@@ -4112,10 +4163,13 @@ class DatabaseManager:
         query += " ORDER BY id ASC"
         params_tuple = tuple(params)
         try:
-            return self._fetch_all_central_with_retry(query, params_tuple)
+            rows = self._fetch_all_central_with_retry(query, params_tuple)
+            self._observe_monitor_read()
+            return rows
         except sqlite3.OperationalError as exc:
             if not self._is_retryable_read_error(exc):
                 raise
+            self._observe_monitor_read(exc)
             self._log_locked_read_throttled("fetch_changes_since: central DB locked, trying local replica", exc)
             if self._local_replica:
                 try:

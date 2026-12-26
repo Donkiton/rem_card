@@ -10,6 +10,7 @@ from enum import Enum
 from typing import Any, Callable
 
 from rem_card.app.db_runtime_context import DbRuntimeContext, build_network_runtime_context
+from rem_card.app.emergency_compatibility import remote_schema_compatible
 from rem_card.app.emergency_metadata import (
     EmergencyMetadataError,
     EmergencySessionMetadata,
@@ -26,7 +27,9 @@ from rem_card.app.emergency_remote_identity import remote_identity_paths_match, 
 from rem_card.app.emergency_store import EmergencyLocalStore
 from rem_card.app.emergency_validation import (
     SnapshotValidationResult,
+    compatible_emergency_schema,
     compute_file_hash,
+    snapshot_matches_metadata,
     validate_medical_db_snapshot,
     validate_settings_db_snapshot,
 )
@@ -244,6 +247,8 @@ class EmergencyMergeDryRunService:
         settings = validate_settings_db_snapshot(context.settings_db_path)
         if not medical.ok:
             blockers.append(_blocker(EmergencyMergeBlocker.REMOTE_INVALID, f"remote medical invalid: {medical.reason}"))
+        elif not remote_schema_compatible(self.store.resolve_root(), session, medical):
+            blockers.append(_blocker(EmergencyMergeBlocker.REMOTE_INVALID, "remote/base schema mismatch"))
         if not settings.ok:
             blockers.append(_blocker(EmergencyMergeBlocker.REMOTE_INVALID, f"remote settings invalid: {settings.reason}"))
         policy_error = _client_policy_error(context.medical_client_policy_path)
@@ -452,7 +457,9 @@ class EmergencyMergeDryRunService:
             blockers.append(_blocker(EmergencyMergeBlocker.LOCAL_INVALID, "base_snapshot_hash mismatch"))
         if base.ok and int(base.last_change_id or 0) != int(session.base_last_change_id or 0):
             blockers.append(_blocker(EmergencyMergeBlocker.LOCAL_INVALID, "base_last_change_id mismatch"))
-        if local.ok and base.ok and int(local.schema_version or 0) != int(base.schema_version or 0):
+        if base.ok and not snapshot_matches_metadata(base, session.schema_version, session.base_snapshot_hash):
+            blockers.append(_blocker(EmergencyMergeBlocker.LOCAL_INVALID, "session/base schema mismatch"))
+        if local.ok and base.ok and not compatible_emergency_schema(base, local):
             blockers.append(_blocker(EmergencyMergeBlocker.LOCAL_INVALID, "local/base schema mismatch"))
         if local.ok and int(local.last_change_id or 0) < int(session.base_last_change_id or 0):
             blockers.append(_blocker(EmergencyMergeBlocker.LOCAL_INVALID, "local_last_change_id below base_last_change_id"))

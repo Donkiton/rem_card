@@ -977,7 +977,7 @@ def _check_analytics_runs_outside_ui_callbacks(temp_root: str) -> tuple[bool, st
 
 def _check_medical_audit_log_triggers(temp_root: str) -> tuple[bool, str]:
     from rem_card.data.dao.db_manager import DatabaseManager
-    from rem_card.app.unified_db_schema import SCHEMA_MIN_MIGRATION_VERSION
+    from rem_card.app.unified_db_schema import MEDICAL_MIGRATION_SQL, SCHEMA_MIN_MIGRATION_VERSION
 
     db_path = os.path.join(temp_root, "medical_audit_log.db")
     manager = DatabaseManager(db_path, db_path)
@@ -1014,12 +1014,7 @@ def _check_medical_audit_log_triggers(temp_root: str) -> tuple[bool, str]:
             order_id = int(cursor.lastrowid)
             cursor.execute("UPDATE orders SET status = 'held' WHERE id = ?", (order_id,))
 
-        row = manager.fetch_one_remcard(
-            """
-            SELECT MAX(version) AS version
-            FROM schema_migrations
-            """
-        )
+        row = manager.fetch_one_remcard(MEDICAL_MIGRATION_SQL)
         if not row or int(row["version"] or 0) < SCHEMA_MIN_MIGRATION_VERSION:
             return False, "medical audit migration did not advance schema_migrations"
 

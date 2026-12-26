@@ -12,6 +12,11 @@ block_cipher = None
 
 APP_ROOT = os.path.abspath(SPECPATH)
 PROJECT_ROOT = os.path.dirname(APP_ROOT)
+# Direct PyInstaller builds must obey the same runtime pin as build_release.
+with open(os.path.join(APP_ROOT, ".python-version"), encoding="ascii") as pin:
+    required_python = pin.read().strip()
+if sys.implementation.name != "cpython" or sys.version.split()[0] != required_python:
+    raise RuntimeError(f"Для сборки нужен CPython {required_python}.")
 DICTIONARIES_TARGET = os.path.join("rem_card", "data", "dictionaries")
 SETTINGS_TARGET = os.path.join("rem_card", "settings")
 SETTINGS_RELEASE_TARGET = os.path.join("rem_card", "settings_release")

@@ -2578,6 +2578,12 @@ class ReadCoordinator:
             observed[1],
         )
 
+    def _confirmed_cache_version(self, admission_id: Optional[int]) -> int:
+        getter = getattr(self.remcard_service, "get_confirmed_change_id", None)
+        if callable(getter):
+            return int(getter(admission_id=admission_id))
+        return int(self.remcard_service.get_latest_change_id(admission_id=admission_id) or 0)
+
     def _mark_cache_validated_by_monitor(self, cache_key) -> None:
         observed = self._get_observed_change_state()
         if observed is not None:
@@ -2751,9 +2757,7 @@ class ReadCoordinator:
                     observed_change_id,
                 )
                 return snapshot
-            current_version = int(
-                self.remcard_service.get_latest_change_id(admission_id=admission_id) or 0
-            )
+            current_version = self._confirmed_cache_version(admission_id)
         except Exception as exc:
             logger.warning(
                 "[ReadCoordinator] patient_vitals cache_version_check_failed key=%s error=%s",
@@ -2829,9 +2833,7 @@ class ReadCoordinator:
                     observed_change_id,
                 )
                 return snapshot
-            current_version = int(
-                self.remcard_service.get_latest_change_id(admission_id=admission_id) or 0
-            )
+            current_version = self._confirmed_cache_version(admission_id)
         except Exception as exc:
             logger.warning(
                 "[ReadCoordinator] patient_card cache_version_check_failed key=%s error=%s",
@@ -2909,13 +2911,7 @@ class ReadCoordinator:
                     observed_change_id,
                 )
                 return snapshot
-            current_version = int(
-                self.remcard_service.get_latest_change_id(
-                    admission_id=(admission_id if admission_id > 0 else None),
-                    include_global=True,
-                )
-                or 0
-            )
+            current_version = self._confirmed_cache_version(admission_id if admission_id > 0 else None)
         except Exception as exc:
             logger.warning(
                 "[ReadCoordinator] patient_scope cache_version_check_failed key=%s error=%s",

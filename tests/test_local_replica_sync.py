@@ -1892,9 +1892,14 @@ class LocalReplicaSyncTest(unittest.TestCase):
         with (
             patch.object(worker, "sync", return_value={"status": "unchanged"}),
             patch("rem_card.app.local_replica_sync.request_replica_crash_delivery") as deliver,
+            patch("rem_card.app.local_replica_sync.record_metric") as metric,
         ):
             self.assertTrue(self.replica.sync_once())
         deliver.assert_called_once_with(str(self.central_path))
+        events = {call.args[0]: call.kwargs for call in metric.call_args_list}
+        self.assertGreaterEqual(events["local_replica_sync_recovered"]["recovery_ms"], 0)
+        for key in ("prepare_ms", "worker_ms", "publish_ms"):
+            self.assertGreaterEqual(events["local_replica_sync_duration_ms"][key], 0)
         self.assertEqual(self.replica.health_snapshot()["consecutive_failures"], 0)
 
     def test_fast_refresh_requests_do_not_bypass_failure_backoff(self):

@@ -79,6 +79,7 @@
     "tests/test_detailed_statistics_section_units.py",
     "tests/test_emergency_authoritative_merge.py",
     "tests/test_emergency_review.py",
+    "tests/test_emergency_schema_upgrade.py",
     "tests/test_emergency_storage_retention.py",
     "tests/test_emergency_validation_scope.py",
     "tests/test_emergency_workflow.py",
