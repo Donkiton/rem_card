@@ -25,6 +25,7 @@ from rem_card.app.emergency_standby import (
 )
 from rem_card.app.emergency_store import EmergencyLocalStore, EmergencyStoreError
 from rem_card.app.emergency_validation import (
+    snapshot_matches_metadata,
     validate_medical_db_snapshot,
     validate_settings_db_snapshot,
 )
@@ -188,7 +189,7 @@ def _standby_metadata_matches_files(metadata: EmergencyStandbyMetadata, result) 
         return False, "medical standby hash mismatch"
     if int(metadata.medical_db_size or 0) != int(medical_validation.file_size or 0):
         return False, "medical standby size mismatch"
-    if int(metadata.schema_version or 0) != int(medical_validation.schema_version or 0):
+    if not snapshot_matches_metadata(medical_validation, int(metadata.schema_version or 0), metadata.medical_db_hash):
         return False, "medical standby schema mismatch"
     compatibility_error = emergency_metadata_compatibility_error(metadata)
     if compatibility_error:
@@ -235,6 +236,8 @@ def validate_active_session_for_startup(metadata: EmergencySessionMetadata) -> t
             return False, f"base snapshot validation failed: {base_validation.reason}"
         if base_validation.file_hash != metadata.base_snapshot_hash:
             return False, "base snapshot hash mismatch"
+        if not snapshot_matches_metadata(base_validation, metadata.schema_version, metadata.base_snapshot_hash):
+            return False, "base snapshot schema mismatch"
         from rem_card.app.emergency_workflow import validate_emergency_patient_source
 
         source_error = validate_emergency_patient_source(metadata.base_snapshot_path)

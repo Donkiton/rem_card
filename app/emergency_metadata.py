@@ -130,6 +130,8 @@ def _coerce_dataclass(cls: type[T], payload: dict[str, Any]) -> T:
         missing.append(field.name)
     if missing:
         raise EmergencyMetadataError(f"Metadata не содержит обязательные поля: {', '.join(missing)}")
+    if "schema_version" in filtered and type(filtered["schema_version"]) is not int:
+        raise EmergencyMetadataError("Некорректная версия схемы аварийной копии")
     try:
         return cls(**filtered)
     except EmergencyMetadataError:

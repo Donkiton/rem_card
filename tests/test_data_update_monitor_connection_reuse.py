@@ -6,11 +6,14 @@ import sqlite3
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 import pytest
 
 from rem_card.app import sqlite_connection_diagnostics as registry
 from rem_card.data.dao.db_manager import DatabaseManager
 from rem_card.services.data_update_monitor import DataUpdateMonitor
+from rem_card.services.read_coordinator import ReadCoordinator
+from rem_card.services.remcard_facade import RemCardService
 
 
 class _Connection:
@@ -304,8 +307,8 @@ def test_rotation_pause_waits_until_monitor_connection_is_closed():
 def test_monitor_replaces_reader_only_after_consecutive_native_busy_polls(tmp_path, monkeypatch, role):
     path = str(tmp_path / "central.db")
     writer = sqlite3.connect(path, isolation_level=None)
-    writer.execute("CREATE TABLE change_log(id INTEGER PRIMARY KEY)")
-    writer.execute("INSERT INTO change_log VALUES(1)")
+    writer.execute("CREATE TABLE change_log(id INTEGER PRIMARY KEY, entity_name TEXT, entity_id, admission_id)")
+    writer.execute("INSERT INTO change_log VALUES(1,'vitals',1,7)")
     manager = object.__new__(DatabaseManager)
     manager._thread_state = threading.local()
     manager.db_path = path
@@ -318,6 +321,7 @@ def test_monitor_replaces_reader_only_after_consecutive_native_busy_polls(tmp_pa
     service = _DataService(manager)
     service._runtime_role = role
     service.get_latest_change_id = manager.get_latest_change_id
+    service.fetch_changes_since = manager.fetch_changes_since
     monitor = DataUpdateMonitor(service)
     metrics = []
     monkeypatch.setattr("rem_card.services.data_update_monitor.record_metric",
@@ -330,22 +334,45 @@ def test_monitor_replaces_reader_only_after_consecutive_native_busy_polls(tmp_pa
     try:
         poll()
         original = monitor._persistent_read_conn
+        reader = object.__new__(ReadCoordinator)
+        facade = RemCardService.__new__(RemCardService)
+        facade.data_service = SimpleNamespace(db=manager, get_observed_change_state=monitor.get_change_state,
+                                              get_latest_change_id=manager.get_latest_change_id)
+        reader.remcard_service = facade
+        snapshot = {"version": 1}
+        reader.get_cached_card = reader.get_cached_vitals = reader.get_cached_patient_scope = lambda key: snapshot
+        key = ("patient", 7)
+        checks = [reader.get_current_cached_card, reader.get_current_cached_vitals, reader.get_current_cached_patient_scope]
+        reader._cache_version_validation = {"card": (0, 1)}
+        assert reader._cache_validation_covers_monitor("card") == (True, 1)
         writer.execute("BEGIN EXCLUSIVE")
         poll()
+        assert reader._cache_validation_covers_monitor("card") == (False, None)
         writer.rollback()
         poll()
+        assert reader._cache_validation_covers_monitor("card") == (True, 1)
+        assert all(check(key) is snapshot for check in checks)
+        writer.execute("INSERT INTO change_log VALUES(2,'vitals',2,7)")
         writer.execute("BEGIN EXCLUSIVE")
+        monitor.request_refresh()
         poll()
         assert monitor._persistent_read_conn is original
         poll()
+        assert monitor.get_change_state()["refresh_observed_seq"] == 0
+        assert reader._cache_validation_covers_monitor("card") == (False, None)
+        assert all(check(key) is None for check in checks)
         assert monitor._persistent_read_conn is None
         assert [n for n, _ in metrics if n.startswith("monitor_reader_")] == ["monitor_reader_discarded"]
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):
             original.execute("SELECT 1")
         writer.rollback()
-        writer.execute("INSERT INTO change_log VALUES(2)")
         poll()
         assert monitor._last_seen_id == 2
+        assert monitor.get_change_state()["refresh_observed_seq"] == 1
+        assert reader._cache_validation_covers_monitor("card") == (False, 2)
+        assert all(check(key) is None for check in checks)
+        snapshot["version"] = 2
+        assert all(check(key) is snapshot for check in checks)
         assert len([v for n, v in metrics if n == "monitor_reader_recovered_ms" and v >= 0]) == 1
         replacement = monitor._persistent_read_conn
         assert replacement is not None and replacement is not original
@@ -357,6 +384,7 @@ def test_monitor_replaces_reader_only_after_consecutive_native_busy_polls(tmp_pa
         poll()
         poll()
         assert monitor._persistent_read_conn is replacement
+        assert reader._cache_validation_covers_monitor("card") == (False, None)
         assert [n for n, _ in metrics if n.startswith("monitor_reader_")] == [
             "monitor_reader_discarded", "monitor_reader_recovered_ms"]
     finally:

@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Any, Callable, Iterator
 
 from rem_card.app.local_metrics import record_metric
-from rem_card.app.unified_db_schema import MEDICAL_MIGRATION_SQL
+from rem_card.app.unified_db_schema import MEDICAL_MIGRATION_SQL, emergency_storage_details
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.sqlite_shared import configure_connection, run_quick_check
 from rem_card.data.settings import settings_schema
@@ -498,17 +498,24 @@ def _validate_medical_db_snapshot_uncached(path: str) -> SnapshotValidationResul
         if missing:
             return _result_from_path(path, ok=False, reason=f"missing tables: {', '.join(missing)}")
         schema_version = 0
+        details = {}
+        # Inspect the revision, physical schema and change cursor in one read
+        # transaction. Release it before hashing the file or opening other handles.
+        conn.execute("BEGIN")
         if "schema_migrations" in tables:
             row = conn.execute(MEDICAL_MIGRATION_SQL).fetchone()
             schema_version = int(row[0] or 0) if row else 0
+            details = emergency_storage_details(conn, schema_version)
         row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM change_log").fetchone()
         last_change_id = int(row[0] or 0) if row else 0
+        conn.rollback()
         return _result_from_path(
             path,
             ok=True,
             reason="ok",
             schema_version=schema_version,
             last_change_id=last_change_id,
+            details=details,
         )
     except Exception as exc:
         return _result_from_path(path, ok=False, reason=str(exc))
@@ -526,6 +533,28 @@ def validate_medical_db_snapshot(path: str) -> SnapshotValidationResult:
         return _validate_snapshot_with_attempt_cache(
             "medical", path, _validate_medical_db_snapshot_uncached,
         )
+
+
+def emergency_storage_compatible(snapshot: SnapshotValidationResult) -> bool:
+    # Older layouts retain their exact-version checks, never the 30 -> 31 exception.
+    return snapshot.ok and (snapshot.schema_version < 30 or bool(snapshot.details.get("storage_compatible")))
+
+
+def snapshot_matches_metadata(snapshot: SnapshotValidationResult, recorded: int, expected_hash: str) -> bool:
+    if not emergency_storage_compatible(snapshot) or (expected_hash and snapshot.file_hash != expected_hash):
+        return False
+    if recorded == snapshot.schema_version:
+        return True
+    return bool(
+        expected_hash and recorded > 1000 and snapshot.details.get("storage_compatible")
+        and recorded == snapshot.details.get("legacy_max_version")
+    )
+
+
+def compatible_emergency_schema(base: SnapshotValidationResult, current: SnapshotValidationResult) -> bool:
+    if not emergency_storage_compatible(base) or not emergency_storage_compatible(current):
+        return False
+    return base.schema_version == current.schema_version or (base.schema_version, current.schema_version) == (30, 31)
 
 
 def _validate_settings_db_snapshot_uncached(path: str) -> SnapshotValidationResult:

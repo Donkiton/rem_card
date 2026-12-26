@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from rem_card.app.db_runtime_context import DbRuntimeContext, build_network_runtime_context
+from rem_card.app.emergency_compatibility import remote_schema_compatible
 from rem_card.app.emergency_metadata import (
     EmergencyMetadataError,
     EmergencySessionMetadata,
@@ -454,7 +455,7 @@ class EmergencyRestoreProbe:
     ) -> tuple[str, str] | None:
         base_schema = int(session.schema_version or 0)
         remote_schema = int(medical_validation.schema_version or 0)
-        if base_schema and remote_schema != base_schema:
+        if not remote_schema_compatible(self.store.resolve_root(), session, medical_validation):
             return "schema_incompatible", f"remote schema={remote_schema}, base schema={base_schema}"
         return None
 

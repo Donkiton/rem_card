@@ -4005,9 +4005,13 @@ class DatabaseManager:
     def get_data_version(self) -> int:
         return self.get_latest_change_id()
 
-    def get_latest_change_id(self, admission_id: Optional[int] = None, include_global: bool = True) -> int:
+    def get_latest_change_id(
+        self, admission_id: Optional[int] = None, include_global: bool = True, *, require_central: bool = False,
+    ) -> int:
         scoped_cursor = getattr(self._thread_state, "snapshot_read_cursor", None)
         if scoped_cursor is not None:
+            if require_central and self.current_snapshot_read_source() == "local_replica":
+                raise sqlite3.OperationalError("Replica snapshot cannot confirm the central change cursor")
             current = max(0, int(scoped_cursor or 0))
             record_metric(
                 "latest_change_id",
@@ -4060,6 +4064,8 @@ class DatabaseManager:
             if not self._is_retryable_read_error(exc):
                 raise
             self._observe_monitor_read(exc)
+            if require_central:
+                raise
             self._log_locked_read_throttled("get_latest_change_id: central DB locked, using cached cursor", exc)
             if self._local_replica:
                 try:

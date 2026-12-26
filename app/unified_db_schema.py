@@ -389,6 +389,20 @@ def _schema_contract_satisfied(
     return True
 
 
+def emergency_storage_details(conn: sqlite3.Connection, version: int) -> dict:
+    """Inspect an emergency snapshot without repairing or migrating it."""
+    revision = _meta_int_value(conn, SCHEMA_FASTPATH_META_KEY)
+    # Older clients saved MAX(version) across both migration namespaces.
+    legacy_max = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+    return {
+        "fastpath_revision": revision,
+        "legacy_max_version": legacy_max,
+        "storage_compatible": version in (30, 31) and revision in (30, 31) and _schema_contract_satisfied(
+            conn, deep_column_check=True, min_migration_version=30, medical_version=version,
+        ),
+    }
+
+
 def _is_fastpath_schema_ready(conn: sqlite3.Connection) -> bool:
     # Fast route for subsequent startups: marker + lightweight object contract.
     revision = _meta_int_value(conn, SCHEMA_FASTPATH_META_KEY) or 0

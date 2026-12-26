@@ -2933,6 +2933,15 @@ class RemCardService(QObject):
             return self.data_service.get_latest_change_id(admission_id=admission_id, include_global=include_global)
         return self.orders_dao.db.get_latest_change_id(admission_id=admission_id, include_global=include_global)
 
+    def get_confirmed_change_id(self, *, admission_id: Optional[int]) -> int:
+        """A cache hit requires a database read, without a fallback cursor."""
+        if not self.data_service and getattr(self, "read_mode", "") == "archive":
+            return self.get_latest_change_id(admission_id=admission_id)
+        if admission_id is None:
+            self._patients.maybe_release_due_outcome_beds_async()
+        db = self.data_service.db if self.data_service else self.orders_dao.db
+        return db.get_latest_change_id(admission_id=admission_id, require_central=True)
+
     def get_observed_change_state(self):
         if self.data_service and hasattr(self.data_service, "get_observed_change_state"):
             return self.data_service.get_observed_change_state()

@@ -84,6 +84,7 @@ class DataUpdateMonitor(QThread):
         if self._paused:
             self._paused_ack_evt.set()
         self._persistent_read_conn = None
+        self._poll_read_result = None
         self._busy_polls = 0
         self._recovery_started = None
 
@@ -147,6 +148,11 @@ class DataUpdateMonitor(QThread):
     def _set_last_seen_id(self, change_id: int, *, observed_refresh_seq: int) -> None:
         with self._state_lock:
             self._last_seen_id = int(change_id)
+            # A fallback cursor can drive notifications but cannot certify a
+            # cached card or acknowledge a refresh against the central DB.
+            if self._poll_read_result and self._poll_read_result["outcome"] in ("busy", "deferred"):
+                self._last_seen_observed_monotonic = 0.0
+                return
             self._last_seen_observed_monotonic = time.monotonic()
             self._last_observed_refresh_seq = max(
                 self._last_observed_refresh_seq,
@@ -188,7 +194,11 @@ class DataUpdateMonitor(QThread):
         observe = getattr(db, "monitor_read_result", None)
         with observe(conn) if callable(observe) else nullcontext() as result:
             with scope(conn, force_central=True, cancel_check=self._check_read_cancelled, defer_to_writer=True):
-                yield
+                self._poll_read_result = result
+                try:
+                    yield
+                finally:
+                    self._poll_read_result = None
         # Discard only our own handle after leaving its read scope. A cached
         # cursor is still useful, but it does not prove that SMB has recovered.
         outcome = result and result["outcome"]
