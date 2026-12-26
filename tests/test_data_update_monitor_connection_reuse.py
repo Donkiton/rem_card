@@ -298,3 +298,67 @@ def test_rotation_pause_waits_until_monitor_connection_is_closed():
     assert monitor.wait(2000)
 
     assert db.open_count == 2
+
+
+@pytest.mark.parametrize("role", ["doctor", "nurse"])
+def test_monitor_replaces_reader_only_after_consecutive_native_busy_polls(tmp_path, monkeypatch, role):
+    path = str(tmp_path / "central.db")
+    writer = sqlite3.connect(path, isolation_level=None)
+    writer.execute("CREATE TABLE change_log(id INTEGER PRIMARY KEY)")
+    writer.execute("INSERT INTO change_log VALUES(1)")
+    manager = object.__new__(DatabaseManager)
+    manager._thread_state = threading.local()
+    manager.db_path = path
+    manager._closed = False
+    manager._local_replica = None
+    manager._last_seen_change_cursor = 1
+    manager._last_locked_read_log_ts = 0
+    manager._open_readonly_central_connection = lambda: sqlite3.connect(path, timeout=0)
+    monkeypatch.setattr("rem_card.data.dao.db_manager.READ_LOCK_RETRY_DELAY_SEC", 0)
+    service = _DataService(manager)
+    service._runtime_role = role
+    service.get_latest_change_id = manager.get_latest_change_id
+    monitor = DataUpdateMonitor(service)
+    metrics = []
+    monkeypatch.setattr("rem_card.services.data_update_monitor.record_metric",
+                        lambda name, value, **fields: metrics.append((name, value)))
+
+    def poll():
+        with monitor._persistent_read_scope():
+            monitor._poll_once(force_emit=False, force_sources=[], run_maintenance=False)
+
+    try:
+        poll()
+        original = monitor._persistent_read_conn
+        writer.execute("BEGIN EXCLUSIVE")
+        poll()
+        writer.rollback()
+        poll()
+        writer.execute("BEGIN EXCLUSIVE")
+        poll()
+        assert monitor._persistent_read_conn is original
+        poll()
+        assert monitor._persistent_read_conn is None
+        assert [n for n, _ in metrics if n.startswith("monitor_reader_")] == ["monitor_reader_discarded"]
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            original.execute("SELECT 1")
+        writer.rollback()
+        writer.execute("INSERT INTO change_log VALUES(2)")
+        poll()
+        assert monitor._last_seen_id == 2
+        assert len([v for n, v in metrics if n == "monitor_reader_recovered_ms" and v >= 0]) == 1
+        replacement = monitor._persistent_read_conn
+        assert replacement is not None and replacement is not original
+
+        def local_writer(*_args):
+            raise sqlite3.OperationalError("database is locked: waiting for a local writer")
+
+        manager._fetch_one_central_with_retry = local_writer
+        poll()
+        poll()
+        assert monitor._persistent_read_conn is replacement
+        assert [n for n, _ in metrics if n.startswith("monitor_reader_")] == [
+            "monitor_reader_discarded", "monitor_reader_recovered_ms"]
+    finally:
+        writer.close()
+        monitor._close_persistent_read_connection()

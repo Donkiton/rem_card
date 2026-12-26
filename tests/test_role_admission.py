@@ -27,7 +27,7 @@ def database(tmp_path, monkeypatch):
         conn.execute("CREATE TABLE example(value TEXT)")
         conn.execute("INSERT INTO example VALUES ('synthetic')")
         conn.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY)")
-        conn.execute("INSERT INTO schema_migrations VALUES (1)")
+        conn.execute("INSERT INTO schema_migrations VALUES (1), (1012)")
         conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
     monkeypatch.setattr(guard, "resolve_baza_dir", lambda: str(tmp_path))
     monkeypatch.setattr(guard, "_load_or_create_client_policy", lambda *args: None)

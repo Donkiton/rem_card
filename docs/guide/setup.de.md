@@ -16,12 +16,12 @@
 
 ## Schnellstart aus dem Quellcode
 
-Das Projekt wird unter **Windows mit Python 3.11** entwickelt und getestet. Git und Python werden benötigt; eine `.env`-Datei ist nicht erforderlich.
+Das Projekt wird unter **Windows mit Python 3.12.10** entwickelt und getestet. Git und Python werden benötigt; eine `.env`-Datei ist nicht erforderlich.
 
 ```powershell
 git clone https://github.com/Donkiton/rem_card.git
 cd rem_card
-py -3.11 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt

@@ -201,3 +201,11 @@ def test_two_roles_receive_existing_trigger_writes_through_delta(tmp_path, monke
     finally:
         for replica in replicas:
             assert replica.stop()
+
+
+def test_windows_creation_time_survives_metadata_changes():
+    from types import SimpleNamespace
+    from rem_card.app.role_admission import windows_created_ns
+
+    assert windows_created_ns(SimpleNamespace(st_birthtime_ns=10, st_ctime_ns=20)) == 10
+    assert windows_created_ns(SimpleNamespace(st_ctime_ns=10)) == 10

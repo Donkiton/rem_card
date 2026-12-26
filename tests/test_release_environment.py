@@ -6,6 +6,12 @@ import pytest
 from scripts import release_environment as environment
 
 
+def test_build_rejects_old_python(monkeypatch):
+    monkeypatch.setattr(environment.platform, "python_version", lambda: "3.11.9")
+    with pytest.raises(RuntimeError, match="CPython 3.12.10"):
+        environment.require_build_python()
+
+
 def test_mismatched_installed_version_rejects_release(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("pandas==3.1.0\n", encoding="utf-8")
     monkeypatch.setattr(metadata, "version", lambda _name: "3.0.6")

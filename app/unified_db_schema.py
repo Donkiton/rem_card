@@ -5,8 +5,10 @@ from typing import Optional
 from rem_card.app.client_build_profile import database_upgrades_disabled, require_compatible_schema
 
 SCHEMA_FASTPATH_META_KEY = "unified_schema_fastpath_rev"
-SCHEMA_FASTPATH_REV = 30
-SCHEMA_MIN_MIGRATION_VERSION = 30
+SCHEMA_FASTPATH_REV = 31
+SCHEMA_MIN_MIGRATION_VERSION = 31
+# Operblock records its own migrations (1001+) in the same table.
+MEDICAL_MIGRATION_SQL = "SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000"
 # 5.1.15 deliberately advances the shared schema contract. A mistakenly
 # migration-disabled build must not silently accept an older schema or policy.
 SCHEMA_NO_UPGRADE_MIN_MIGRATION_VERSION = 29
@@ -319,14 +321,10 @@ def _set_meta_int_value(conn: sqlite3.Connection, key: str, value: int):
     )
 
 
-def _schema_migration_applied(conn: sqlite3.Connection, min_version: int) -> bool:
+def _medical_version(conn: sqlite3.Connection) -> int:
     if not _table_exists(conn, "schema_migrations"):
-        return False
-    row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
-    try:
-        return bool(row and row[0] is not None and int(row[0]) >= int(min_version))
-    except Exception:
-        return False
+        return 0
+    return int(conn.execute(MEDICAL_MIGRATION_SQL).fetchone()[0] or 0)
 
 
 def _all_sqlite_master_objects_exist(conn: sqlite3.Connection, obj_type: str, names: tuple[str, ...]) -> bool:
@@ -346,6 +344,7 @@ def _schema_contract_satisfied(
     deep_column_check: bool,
     *,
     min_migration_version: Optional[int] = None,
+    medical_version: Optional[int] = None,
 ) -> bool:
     if not _all_sqlite_master_objects_exist(conn, "table", _FASTPATH_REQUIRED_TABLES):
         return False
@@ -354,7 +353,9 @@ def _schema_contract_satisfied(
     min_version = SCHEMA_NO_UPGRADE_MIN_MIGRATION_VERSION if no_upgrades else SCHEMA_MIN_MIGRATION_VERSION
     if min_migration_version is not None:
         min_version = int(min_migration_version)
-    if not _schema_migration_applied(conn, min_version):
+    if medical_version is None:
+        medical_version = _medical_version(conn)
+    if medical_version < min_version:
         return False
 
     # Version 26 introduced explicit zero-intake facts.  Some databases had
@@ -390,11 +391,15 @@ def _schema_contract_satisfied(
 
 def _is_fastpath_schema_ready(conn: sqlite3.Connection) -> bool:
     # Fast route for subsequent startups: marker + lightweight object contract.
-    if _meta_int_value(conn, SCHEMA_FASTPATH_META_KEY) == SCHEMA_FASTPATH_REV:
-        return _schema_contract_satisfied(conn, deep_column_check=False)
+    revision = _meta_int_value(conn, SCHEMA_FASTPATH_META_KEY) or 0
+    medical_version = _medical_version(conn)
+    if revision > SCHEMA_FASTPATH_REV or medical_version > SCHEMA_MIN_MIGRATION_VERSION:
+        raise RuntimeError("schema incompatible: medical database is newer than this client")
+    if revision == SCHEMA_FASTPATH_REV:
+        return _schema_contract_satisfied(conn, deep_column_check=False, medical_version=medical_version)
 
     # Compatibility route: older DBs may already be fully migrated but without marker.
-    if _schema_contract_satisfied(conn, deep_column_check=True):
+    if _schema_contract_satisfied(conn, deep_column_check=True, medical_version=medical_version):
         if not database_upgrades_disabled():
             _set_meta_int_value(conn, SCHEMA_FASTPATH_META_KEY, SCHEMA_FASTPATH_REV)
         return True
@@ -815,7 +820,8 @@ def initialize_empty_unified_schema(conn: sqlite3.Connection) -> None:
     _apply_unified_schema(conn)
 
 
-def _install_audit_tracking(conn: sqlite3.Connection) -> None:
+def _finish_schema_migrations(conn: sqlite3.Connection) -> None:
+    _mark_schema_migration(conn, 29, "mandatory 5.1.15 contract; clinical storage unchanged")
     if not _all_sqlite_master_objects_exist(conn, "trigger", _AUDIT_CHANGE_TRIGGERS):
         for name, sql in AUDIT_HISTORY_TRIGGERS.items():
             _drop_trigger(conn, name)
@@ -823,6 +829,7 @@ def _install_audit_tracking(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('audit_history_generation', 'g' || hex(randomblob(16)))")
         conn.execute("INSERT OR REPLACE INTO meta(key,value) SELECT 'audit_history_max_id', COALESCE(MAX(id), 0) FROM medical_audit_log")
     _mark_schema_migration(conn, 30, "track medical audit rows for incremental replica refresh")
+    _mark_schema_migration(conn, 31, "mandatory 5.2.6 contract; clinical storage unchanged")
     _set_meta_int_value(conn, SCHEMA_FASTPATH_META_KEY, SCHEMA_FASTPATH_REV)
 
 
@@ -831,13 +838,12 @@ def _apply_unified_schema(conn: sqlite3.Connection, logger: Optional[logging.Log
     if _is_fastpath_schema_ready(conn):
         return
 
-    # Add only the audit triggers and metadata to a healthy 28/29 database.
+    # Add only the audit triggers and metadata to a healthy 28–30 database.
     # A changed schema fingerprint forces a new baseline, without backfilling history.
-    if SCHEMA_MIN_MIGRATION_VERSION == 30 and _schema_contract_satisfied(
+    if SCHEMA_MIN_MIGRATION_VERSION == 31 and _schema_contract_satisfied(
         conn, deep_column_check=True, min_migration_version=28,
     ):
-        _mark_schema_migration(conn, 29, "mandatory 5.1.15 contract; clinical storage unchanged")
-        _install_audit_tracking(conn)
+        _finish_schema_migrations(conn)
         return
 
     conn.execute(
@@ -2362,5 +2368,4 @@ def _apply_unified_schema(conn: sqlite3.Connection, logger: Optional[logging.Log
         28,
         "mandatory 5.1.11 contract and admission index for order audit cleanup",
     )
-    _mark_schema_migration(conn, 29, "mandatory 5.1.15 contract; clinical storage unchanged")
-    _install_audit_tracking(conn)
+    _finish_schema_migrations(conn)

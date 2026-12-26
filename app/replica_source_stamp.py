@@ -12,7 +12,7 @@ import os
 
 
 def capture_source_stamp(conn, path: str) -> dict | None:
-    from rem_card.app.role_admission import file_identity
+    from rem_card.app.role_admission import file_identity, windows_created_ns
     owned = not conn.in_transaction
     if owned:
         conn.execute("BEGIN")
@@ -29,7 +29,7 @@ def capture_source_stamp(conn, path: str) -> dict | None:
             header = handle.read(100)
             info = os.fstat(handle.fileno())
         if (int(info.st_dev) != identity["device"] or int(info.st_ino) != identity["inode"]
-                or (os.name == "nt" and info.st_ctime_ns != identity["created_ns"])):
+                or (os.name == "nt" and windows_created_ns(info) != identity["created_ns"])):
             return None
         if (len(header) != 100 or header[:16] != b"SQLite format 3\x00"
                 or header[18:20] != b"\x01\x01" or header[24:28] != header[92:96]):

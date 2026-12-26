@@ -16,6 +16,7 @@ from pathlib import Path
 from PySide6 import __version__ as pyside_version
 from PySide6.QtCore import QEvent, QObject, QThread, QTimer, qVersion
 
+from rem_card.app.incident_diagnostics import identity, process_sample
 from rem_card.app.compact_logging import CompactLogPolicy, compaction_enabled
 
 
@@ -69,6 +70,7 @@ class GuiGarbageCollector(QObject):
         self._last_deferred_warning = 0.0
         self._detail_policy = CompactLogPolicy()
         self._summary_started = time.monotonic()
+        self._summary_full_gc = None
         self._summary_generations = Counter()
         self._summary_deferrals = Counter()
         self._summary_elapsed_ms = 0.0
@@ -82,7 +84,7 @@ class GuiGarbageCollector(QObject):
         self._timer.timeout.connect(self._poll)
         application.aboutToQuit.connect(self.close)
         self._timer.start()
-        self._log("info", "installed", qt=qVersion(), pyside=pyside_version,
+        self._log("info", "installed", **identity(), qt=qVersion(), pyside=pyside_version,
                   automatic_gc=False, threshold=gc.get_threshold(),
                   poll_ms=POLL_INTERVAL_MS, full_interval_sec=FULL_COLLECTION_INTERVAL_SEC,
                   user_idle_sec=USER_IDLE_SEC)
@@ -300,8 +302,11 @@ class GuiGarbageCollector(QObject):
                           sequence=sequence, generation=generation, reason=reason,
                           collected=collected, uncollectable=len(gc.garbage),
                           elapsed_ms=elapsed_ms, count_before=count_before, count_after=gc.get_count(),
-                          windows=self._window_classes())
+                          windows=self._window_classes(), process=process_sample() if generation == 2 else None)
             else:
+                if generation == 2:
+                    self._summary_full_gc = dict(sequence=sequence, elapsed_ms=elapsed_ms, at=time.monotonic(),
+                                                 process=process_sample(), windows=self._window_classes())
                 self._summary_generations[generation] += 1
                 self._summary_elapsed_ms += elapsed_ms
                 self._summary_max_ms = max(self._summary_max_ms, elapsed_ms)
@@ -324,10 +329,13 @@ class GuiGarbageCollector(QObject):
             return
         if not force and now - self._summary_started < SUMMARY_INTERVAL_SEC:
             return
+        full_gc, self._summary_full_gc = self._summary_full_gc, None
+        if full_gc is not None:
+            full_gc["age_sec"] = round(max(0.0, now - full_gc.pop("at")), 3)
         self._log("info", "summary", window_sec=round(max(0.0, now - self._summary_started), 3),
                   generations=dict(self._summary_generations), deferrals=dict(self._summary_deferrals),
                   elapsed_ms=round(self._summary_elapsed_ms, 3), max_ms=self._summary_max_ms,
-                  collected=self._summary_collected)
+                  collected=self._summary_collected, last_full_gc=full_gc)
         self._summary_generations.clear()
         self._summary_deferrals.clear()
         self._summary_elapsed_ms = self._summary_max_ms = 0.0

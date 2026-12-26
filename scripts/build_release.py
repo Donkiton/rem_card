@@ -24,7 +24,7 @@ from app.full_update_manifest import (
 )
 from app.runtime_paths import DEFAULT_DEV_DATA_ROOT_NAME, get_dev_baza_dir
 from scripts.release_environment import validate_build_environment, verify_bundled_runtime_versions
-from bump_version import (
+from scripts.bump_version import (
     find_changelog_entry,
     parse_version,
     read_version,

@@ -1755,7 +1755,7 @@ def _seed_legacy_patients_table(conn):
 def _check_schema_migration_backup_fastpath_policy(temp_root: str) -> tuple[bool, str]:
     from rem_card.app.schema_migration_guard import ensure_unified_schema_with_migration_backup
     from rem_card.app.sqlite_shared import SQLiteWriteController, validate_sqlite_file
-    from rem_card.app.unified_db_schema import SCHEMA_MIN_MIGRATION_VERSION
+    from rem_card.app.unified_db_schema import MEDICAL_MIGRATION_SQL, SCHEMA_MIN_MIGRATION_VERSION
     from rem_card.app.version import APP_VERSION
 
     db_path = os.path.join(temp_root, "legacy_schema.db")
@@ -1792,7 +1792,7 @@ def _check_schema_migration_backup_fastpath_policy(temp_root: str) -> tuple[bool
         if "admission_uid" not in main_columns:
             return False, "migration did not add patients.admission_uid"
 
-        row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+        row = conn.execute(MEDICAL_MIGRATION_SQL).fetchone()
         if not row or int(row[0] or 0) < SCHEMA_MIN_MIGRATION_VERSION:
             return False, f"schema_migrations did not reach {SCHEMA_MIN_MIGRATION_VERSION}: {row}"
 

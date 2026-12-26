@@ -60,8 +60,8 @@ def test_schema_28_upgrade_adds_only_audit_tracking_and_metadata_after_verified_
     connection.set_trace_callback(None)
     assert result.migrated and result.policy_updated
     assert schema.is_unified_schema_ready(connection)
-    assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (30,)
-    assert connection.execute("SELECT value FROM meta WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,)).fetchone() == (30,)
+    assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (31,)
+    assert connection.execute("SELECT value FROM meta WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,)).fetchone() == (31,)
     assert _clinical_content(connection) == before
     upgraded = connection.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
     assert [row for row in upgraded if row[1] not in schema.AUDIT_HISTORY_TRIGGERS] == objects
@@ -91,7 +91,7 @@ def test_failed_metadata_upgrade_rolls_back_and_preserves_old_backup(database_28
 
     def fail_after_marker(conn, key, value):
         original(conn, key, value)
-        if key == schema.SCHEMA_FASTPATH_META_KEY and value == 30:
+        if key == schema.SCHEMA_FASTPATH_META_KEY and value == 31:
             raise sqlite3.OperationalError("synthetic metadata failure")
 
     monkeypatch.setattr(schema, "_set_meta_int_value", fail_after_marker)
@@ -128,3 +128,37 @@ def test_previous_clients_are_blocked_by_mandatory_515_policy(database_28, monke
     with pytest.raises(startup_db_guard.StartupPolicyError, match="устарела"):
         startup_db_guard._load_or_create_client_policy(str(policy.parent.parent), None)
     assert list(connection.iterdump()) == before
+
+
+def test_operblock_cannot_mask_missing_medical_migration(database_28):
+    connection, _, kwargs = database_28
+    schema.ensure_unified_schema(connection)
+    connection.execute("DELETE FROM schema_migrations WHERE version=31")
+    connection.execute("INSERT INTO schema_migrations(version,note) VALUES(1012,'operblock')")
+    connection.execute("UPDATE meta SET value=31 WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,))
+    connection.commit()
+    assert not schema.is_unified_schema_ready(connection)
+    before = _clinical_content(connection)
+    meta = connection.execute("SELECT * FROM meta ORDER BY key").fetchall()
+    result = schema_migration_guard.ensure_unified_schema_with_migration_backup(connection, **kwargs)
+    assert result.migrated and Path(result.backup_path).exists()
+    assert connection.execute("SELECT version FROM schema_migrations WHERE version>=30 ORDER BY version").fetchall() == [
+        (30,), (31,), (1012,)]
+    assert connection.execute("SELECT * FROM meta ORDER BY key").fetchall() == meta
+    assert _clinical_content(connection) == before
+    assert not schema_migration_guard.ensure_unified_schema_with_migration_backup(connection, **kwargs).migrated
+
+
+@pytest.mark.parametrize("future_marker", [True, False])
+def test_future_medical_schema_is_never_downgraded(database_28, future_marker):
+    connection, policy, kwargs = database_28
+    schema.ensure_unified_schema(connection)
+    if future_marker:
+        connection.execute("UPDATE meta SET value=32 WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,))
+    else:
+        connection.execute("INSERT INTO schema_migrations(version,note) VALUES(32,'future')")
+    connection.commit()
+    before = list(connection.iterdump()), policy.read_bytes()
+    with pytest.raises(RuntimeError, match="schema incompatible"):
+        schema_migration_guard.ensure_unified_schema_with_migration_backup(connection, **kwargs)
+    assert (list(connection.iterdump()), policy.read_bytes()) == before

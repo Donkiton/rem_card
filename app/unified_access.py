@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from rem_card.app.incident_diagnostics import access_error, measured, tick_ns, timed_call
+from rem_card.app.incident_diagnostics import access_error, access_phase, measured, tick_ns, timed_call
 
 
 FORMAT_VERSION = 1
@@ -325,14 +325,24 @@ class MaintenanceStore:
                 raise MaintenanceStateError("Configured database root is unavailable")
             self.control_dir.mkdir(parents=True, exist_ok=True)
         process_guard = _local_guard(self.state_guard_path)
+        started = tick_ns()
         with process_guard:
+            access_phase("process_guard_ms", started)
             lock = _ByteLock(self.state_guard_path, shared=False)
-            if not lock.acquire(blocking=True, create=create):
-                raise MaintenanceStateError("Maintenance state lock is unavailable")
+            started = tick_ns()
+            try:
+                if not lock.acquire(blocking=True, create=create):
+                    raise MaintenanceStateError("Maintenance state lock is unavailable")
+            finally:
+                access_phase("file_guard_acquire_ms", started)
             try:
                 yield
             finally:
-                lock.release()
+                started = tick_ns()
+                try:
+                    lock.release()
+                finally:
+                    access_phase("file_guard_release_ms", started)
 
     @measured("network_path_ms", "access_read")
     def read(self) -> dict[str, Any]:

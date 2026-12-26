@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any, Callable, Iterator
 
 from rem_card.app.local_metrics import record_metric
+from rem_card.app.unified_db_schema import MEDICAL_MIGRATION_SQL
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app.sqlite_shared import configure_connection, run_quick_check
 from rem_card.data.settings import settings_schema
@@ -245,7 +246,7 @@ def probe_medical_db_snapshot(path: str) -> SnapshotValidationResult:
         row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM change_log").fetchone()
         last_change_id = int(row[0] or 0) if row else 0
         try:
-            row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+            row = conn.execute(MEDICAL_MIGRATION_SQL).fetchone()
             schema_version = int(row[0] or 0) if row else 0
         except sqlite3.DatabaseError:
             schema_version = 0
@@ -333,7 +334,7 @@ def get_db_schema_version(path: str) -> int:
         conn = _open_readonly(path)
         if "schema_migrations" not in _table_names(conn):
             return 0
-        row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+        row = conn.execute(MEDICAL_MIGRATION_SQL).fetchone()
         return int(row[0] or 0) if row else 0
     finally:
         if conn is not None:
@@ -498,7 +499,7 @@ def _validate_medical_db_snapshot_uncached(path: str) -> SnapshotValidationResul
             return _result_from_path(path, ok=False, reason=f"missing tables: {', '.join(missing)}")
         schema_version = 0
         if "schema_migrations" in tables:
-            row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
+            row = conn.execute(MEDICAL_MIGRATION_SQL).fetchone()
             schema_version = int(row[0] or 0) if row else 0
         row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM change_log").fetchone()
         last_change_id = int(row[0] or 0) if row else 0

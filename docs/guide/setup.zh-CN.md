@@ -16,12 +16,12 @@
 
 ## 从源代码快速启动
 
-项目在 <strong>Windows 与 Python 3.11</strong> 环境下开发和验证。需要 Git 和 Python，无需 `.env` 文件。
+项目在 <strong>Windows 与 Python 3.12.10</strong> 环境下开发和验证。需要 Git 和 Python，无需 `.env` 文件。
 
 ```powershell
 git clone https://github.com/Donkiton/rem_card.git
 cd rem_card
-py -3.11 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
