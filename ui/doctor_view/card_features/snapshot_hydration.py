@@ -323,6 +323,7 @@ class DoctorSnapshotHydrationMixin:
             ensure_initial_status=pending["ensure_initial_status"],
             show_empty_message=pending["show_empty_message"],
             load_scope=pending.get("load_scope", "full"),
+            notify_monitor=pending.get("notify_monitor", True),
         )
 
     def _request_card_snapshot(
@@ -331,6 +332,7 @@ class DoctorSnapshotHydrationMixin:
         ensure_initial_status: bool = False,
         show_empty_message: bool = False,
         force_emit: bool = False,
+        notify_monitor: bool = True,
         load_scope: str = "full",
     ):
         if self._is_closing:
@@ -346,6 +348,7 @@ class DoctorSnapshotHydrationMixin:
                 "ensure_initial_status": ensure_initial_status,
                 "show_empty_message": bool(show_empty_message),
                 "load_scope": str(load_scope or "full"),
+                "notify_monitor": notify_monitor,
             }
             return
 
@@ -379,7 +382,7 @@ class DoctorSnapshotHydrationMixin:
         worker.start()
 
         data_service = self._get_data_service()
-        if data_service:
+        if notify_monitor and data_service:
             data_service.request_immediate_refresh(
                 force_emit=force_emit,
                 source="card_snapshot:doctor",

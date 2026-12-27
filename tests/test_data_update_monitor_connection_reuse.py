@@ -279,6 +279,25 @@ def test_monitor_opens_and_closes_connection_in_its_own_thread():
     assert conn.open_thread_id != threading.get_ident()
 
 
+def test_monitor_requires_new_observation_after_pause_even_if_old_poll_finishes_late():
+    from rem_card.services.observed_change import snapshot_is_current
+
+    monitor = DataUpdateMonitor(_DataService(_Db()), enabled=True)
+    service = SimpleNamespace(get_observed_change_state=monitor.get_change_state)
+    monitor._set_last_seen_id(42, observed_refresh_seq=0)
+    assert snapshot_is_current(service, 42)
+    monitor.set_enabled(False)
+    assert monitor.get_change_state()["change_id"] == 42
+    assert not snapshot_is_current(service, 42)
+    monitor.set_enabled(True)
+    monitor._set_last_seen_id(42, observed_refresh_seq=0)
+    assert not snapshot_is_current(service, 42)
+    monitor._set_last_seen_id(42, observed_refresh_seq=monitor.get_change_state()["refresh_request_seq"])
+    assert snapshot_is_current(service, 42)
+    monitor.stop()
+    assert not snapshot_is_current(service, 42)
+
+
 def test_rotation_pause_waits_until_monitor_connection_is_closed():
     db = _Db()
     service = _DataService(db)

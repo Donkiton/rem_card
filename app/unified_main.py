@@ -5,7 +5,7 @@ import argparse
 import multiprocessing
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 
 COMPILED_WORKER_SMOKE_TIMEOUT_SECONDS = 20.0
@@ -197,13 +197,20 @@ def main(argv=None):
     from rem_card.app.startup_diagnostics import start
     start()
     from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    # A quit notification can precede continued event processing. Keep the
+    # GUI-thread collector alive until exec() actually returns, also on errors.
+    with closing(install_gui_gc(app)):
+        return _run_gui(app, args)
+
+
+def _run_gui(app, args):
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtCore import QTimer
     from rem_card.app.runtime_paths import get_local_cache_dir, is_compiled
     from rem_card.app.closing_instance import ClosingInstance, ClosingObservation, show_closing_dialog
 
-    app = QApplication.instance() or QApplication(sys.argv)
-    install_gui_gc(app)
     app.setQuitOnLastWindowClosed(False)
     # Namespace is application-wide, independent of role, installation or selected DB.
     from rem_card.app.main import _prepare_single_instance_server, _connect_single_instance_requests

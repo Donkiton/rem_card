@@ -97,7 +97,10 @@ def test_worker_allocations_leave_calendar_cycle_for_real_gui_timer(platform):
             app.quit()
         QTimer.singleShot(20, finish)
         QTimer.singleShot(3000, timeout)
-        app.exec()
+        try:
+            app.exec()
+        finally:
+            controller.close()
         assert not expired and ref() is None
         assert destroyed == [gui_id] and finalized == [gui_id]
         assert collections and set(collections) == {gui_id}
@@ -110,6 +113,37 @@ def test_worker_allocations_leave_calendar_cycle_for_real_gui_timer(platform):
         assert not any('unexpected_worker' in line for line in records)
         gc.callbacks.remove(observe)
     """, platform)
+
+
+def test_early_quit_notification_does_not_disable_collection_in_a_live_event_loop():
+    run_probe("""
+        import gc, logging, weakref
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+        from rem_card.app.gui_gc import install_gui_gc
+
+        app = QApplication([])
+        controller = install_gui_gc(app, logger=logging.getLogger('probe'))
+        controller._timer.setInterval(10)
+        class Payload:
+            pass
+        refs = []
+        def continued():
+            app.aboutToQuit.emit()
+            obj = Payload()
+            obj.link = obj
+            refs.append(weakref.ref(obj))
+            controller._last_full -= 61
+            QTimer.singleShot(250, app.quit)
+        QTimer.singleShot(0, continued)
+        try:
+            app.exec()
+            assert len(refs) == 1 and refs[0]() is None
+            assert not gc.isenabled()
+        finally:
+            controller.close()
+        assert not controller._timer.isActive() and controller._callback not in gc.callbacks
+    """)
 
 
 def test_worker_request_rejected_and_explicit_worker_gc_diagnosed_without_qt_access():

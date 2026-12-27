@@ -192,6 +192,38 @@ def health(stamp, *, force=False):
                 **identity(), **report)
 
 
+_SCHEDULED_BACKUP_DEFERRALS = {
+    "startup_grace", "maintenance_cooldown", "write_queue_not_idle", "shared_backoff",
+    "clinical_writer_waiting", "reservation_busy", "snapshot_lease_busy", "central_database_lock_busy",
+    "stopping", "closed",
+}
+
+
+def _scheduled_backup_deferral(payload):
+    if payload["metric"] not in {"daily_central_backup_result", "daily_backup_diagnostic"}:
+        return False
+    if (payload.get("stop_errors") or payload.get("cleanup_error_class") or payload.get("cleanup_failure_stage")
+            or payload.get("failure_error_class") not in (None, "", "DailyBackupDeferred")):
+        return False
+    if payload.get("failure_stage") and payload.get("failure_error_class") != "DailyBackupDeferred":
+        return False
+    if payload.get("event") == "worker_failure":
+        return payload.get("failure_error_class") == "DailyBackupDeferred"
+    # A worker may yield normally but fail during final cleanup. Preserve both outcomes.
+    deferred = False
+    for prefix in ("", "attempt_", "final_"):
+        status = payload.get(prefix + "status")
+        if not status:
+            continue
+        reason = str(payload.get(prefix + "reason") or "")
+        if status != "deferred" or not (
+            reason in _SCHEDULED_BACKUP_DEFERRALS or reason.startswith("foreground_activity:")
+        ):
+            return False
+        deferred = True
+    return deferred
+
+
 def enrich(payload):
     name = payload["metric"]
     if (name not in _DURATIONS and name not in _INCIDENTS and not name.endswith(("_failed", "_timeout"))
@@ -202,10 +234,12 @@ def enrich(payload):
     elapsed = round(elapsed, 2) if isinstance(elapsed, (int, float)) else 0
     state = next((token(payload[k]) for k in ("outcome", "result", "status", "event", "phase")
                   if isinstance(payload.get(k), str)), "ok")
-    failed = bool(payload.get("error_class") or payload.get("outcome_unknown") or state in _ERRORS
-                  or name.endswith(("_failed", "_timeout")) or payload.get("failure_stage")
+    failed = bool(payload.get("error_class") or payload.get("outcome_unknown")
+                  or name.endswith(("_failed", "_timeout"))
                   or payload.get("state") == "budget_exhausted" or payload.get("fsync_errno")
-                  or payload.get("attempt_status") in ("failure", "deferred"))
+                  or ((state in _ERRORS or payload.get("failure_stage")
+                       or payload.get("attempt_status") in ("failure", "deferred"))
+                      and not _scheduled_backup_deferral(payload)))
     threshold = 250 if name in {"card_view_ms", "event_loop_pause_ms"} else 500
     if name.startswith(("local_replica_", "replica_")):
         threshold = 1000

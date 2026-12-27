@@ -45,6 +45,29 @@ def logs(tmp_path, monkeypatch):
     local_metrics.shutdown_metrics()
 
 
+def test_scheduled_backup_deferrals_are_not_errors_but_failures_are_preserved(logs):
+    for reason in ("startup_grace", "maintenance_cooldown", "write_queue_not_idle",
+                   "foreground_activity:orders", "shared_backoff", "clinical_writer_waiting"):
+        local_metrics.record_metric("daily_central_backup_result", 1, status="deferred", reason=reason)
+    local_metrics.record_metric("daily_backup_diagnostic", 1, event="worker_failure",
+                                failure_stage="copy", failure_error_class="DailyBackupDeferred")
+    assert incidents._COUNTS["errors"] == 0
+    local_metrics.record_metric("daily_backup_diagnostic", 1, event="worker_failure",
+                                failure_stage="copy", failure_error_class="DailyBackupCopyBudgetExceeded")
+    local_metrics.record_metric("daily_backup_diagnostic", 1, event="worker_failure",
+                                failure_stage="copy", failure_error_class="DailyBackupDeferred",
+                                cleanup_error_class="OSError")
+    local_metrics.record_metric("daily_central_backup_result", 1, status="deferred",
+                                reason="startup_grace", failure_stage="prune")
+    local_metrics.record_metric("daily_central_backup_result", 1, status="deferred",
+                                reason="worker_cleanup_pending", attempt_status="failure")
+    local_metrics.record_metric("daily_central_backup_result", 1, status="deferred",
+                                reason="startup_grace", error_class="OSError")
+    local_metrics.record_metric("daily_central_backup_result", 1, status="failure", reason="worker_timeout")
+    assert incidents._COUNTS["errors"] == 6
+    assert any(r.get("reason") == "startup_grace" and not r.get("error_class") for r in logs())
+
+
 def test_overflow_rotation_and_critical_fallback_are_readable(logs, monkeypatch):
     monkeypatch.setenv("REMCARD_LOCAL_METRICS_SYNC", "0")
     monkeypatch.setenv("REMCARD_LOG_MAX_FILE_BYTES", "400")

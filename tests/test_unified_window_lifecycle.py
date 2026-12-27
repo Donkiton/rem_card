@@ -1429,6 +1429,96 @@ def test_busy_journal_rechecks_interrupted_command_without_new_login(shell, tmp_
         button("Повторить запись").window().reject()
 
 
+@pytest.mark.parametrize("role", ["nurse", "doctor", "doctor_archive"])
+@pytest.mark.parametrize("busy", [False, True])
+def test_forced_card_refresh_notifies_live_monitor_once(shell, monkeypatch, role, busy):
+    from unittest.mock import Mock
+    from rem_card.ui.doctor_view import doctor_main_widget
+    from rem_card.ui.doctor_view.card_features import navigation, snapshot_hydration
+    from rem_card.ui.nurse_view import nurse_main_widget
+
+    nurse = role == "nurse"
+    module = nurse_main_widget if nurse else snapshot_hydration
+    cls = module.NurseMainWidget if nurse else module.DoctorSnapshotHydrationMixin
+    worker = Mock()
+    monkeypatch.setattr(module, "AsyncCallThread", lambda *args: worker)
+    monkeypatch.setattr(module, "show_app_loading", lambda *args, **kwargs: None)
+    monkeypatch.setattr(doctor_main_widget, "_app_is_closing", lambda: False)
+    data = Mock()
+    card = SimpleNamespace(
+        _get_data_service=lambda: None if role == "doctor_archive" else data,
+        _is_closing=False, _current_date=None, admission_id=21,
+        _snapshot_worker=object() if busy else None, _snapshot_request_id=0, _patient_open_generation=1,
+        _should_ensure_initial_status_for_date=lambda date: False, _current_snapshot_context_key=lambda **kw: (),
+        _build_card_snapshot_job=Mock(), _apply_card_snapshot=Mock(), _on_card_snapshot_failed=Mock(),
+        _on_card_snapshot_finished=Mock(), _update_balance_calculations=Mock(), _ensure_orders_widget=lambda: None,
+        layout_manager=SimpleNamespace(current_admission_id=21, selection_stack=SimpleNamespace(currentIndex=lambda: 0)),
+    )
+    card._request_card_snapshot = cls._request_card_snapshot.__get__(card)
+    if nurse:
+        card.force_refresh_everywhere = cls.force_refresh_everywhere.__get__(card)
+        cls.auto_refresh(card, force=True)
+    else:
+        card.force_refresh_everywhere = navigation.DoctorNavigationMixin.force_refresh_everywhere.__get__(card)
+        main = SimpleNamespace(_is_closing=False, remcard_widget=card, _get_data_service=lambda: data)
+        doctor_main_widget.DoctorMainWidget.auto_refresh(main, force=True)
+    if busy:
+        worker.start.assert_not_called()
+        card._snapshot_worker = None
+        cls._request_pending_card_snapshot(card)
+    worker.start.assert_called_once()
+    data.request_immediate_refresh.assert_called_once()
+    assert data.request_immediate_refresh.call_args.kwargs["force_emit"]
+
+
+def test_recovered_nurse_conflict_requests_one_full_monitor_refresh(shell):
+    from PySide6.QtWidgets import QLabel, QPushButton
+    from rem_card.services.remcard_facade import RemCardService
+    from rem_card.services.sync_coordinator import SyncCoordinator
+    from rem_card.ui.nurse_view.nurse_main_widget import NurseMainWidget
+    from rem_card.ui.shared.custom_message_box import CustomMessageBox
+
+    notifications, discarded, cleared, beds = [], [], [], []
+    data = SimpleNamespace(
+        recover_clinical_writes=lambda on_success, on_error: on_success([{
+            "state": "conflict", "operation_id": "test", "label": "Назначения и отметки",
+            "admission_id": 21, "patient_label": "История №TEST", "accepted_at": time.time(),
+        }]),
+        request_immediate_refresh=lambda **kw: notifications.append(kw),
+        discard_recovered_clinical_write=lambda op: discarded.append(op) or True,
+    )
+    facade = SimpleNamespace(
+        data_service=data, orders_dao=SimpleNamespace(db=SimpleNamespace(
+            prefer_fresh_clinical_reads=lambda: cleared.append("fresh"))),
+        _vitals=SimpleNamespace(invalidate_cache=lambda: cleared.append("vitals")),
+        read_coordinator=SimpleNamespace(**{
+            f"invalidate_{section}_for_admission": lambda aid, reason, key=section: cleared.append((key, aid))
+            for section in ("patient_vitals", "patient_card", "orders")}),
+    )
+    facade.prepare_clinical_conflict_refresh = RemCardService.prepare_clinical_conflict_refresh.__get__(facade)
+    nurse = SimpleNamespace(_get_data_service=lambda: data, _update_balance_calculations=lambda: None,
+                            layout_manager=SimpleNamespace(beds_selection_widget=SimpleNamespace(
+                                refresh=lambda: beds.append(True))))
+    nurse.auto_refresh = NurseMainWidget.auto_refresh.__get__(nurse)
+    nurse.force_refresh_everywhere = NurseMainWidget.force_refresh_everywhere.__get__(nurse)
+    shell.container = SimpleNamespace(data_service=data, runtime_mode="network", remcard_service=facade)
+    shell.role, shell.session_id = "nurse", "session"
+    shell.role_window = SimpleNamespace(nurse_main=nurse)
+    shell._recover_interrupted_writes()
+    QApplication.instance().processEvents()
+    dialog = next(w for w in QApplication.topLevelWidgets() if isinstance(w, CustomMessageBox) and w.isVisible())
+    text = " ".join(label.text() for label in dialog.findChildren(QLabel))
+    dialog.findChild(QPushButton, "DialogOkBtn").click()
+    _wait_for(lambda: bool(discarded))
+    assert discarded == ["test"] and beds == [True]
+    assert cleared == ["fresh", "vitals", ("patient_vitals", 21), ("patient_card", 21), ("orders", 21)]
+    assert len(notifications) == 1
+    notice = notifications[0]
+    payload = SyncCoordinator.classify({"forced": notice["force_emit"], "force_sources": [notice["source"]]})
+    assert payload["sync_actions"]["full_refresh_required"]
+    assert "предыдущего сеанса" in text and "История №TEST" in text and "повторно" in text
+
+
 def test_recovered_clinical_conflict_refreshes_central_data_without_retrying(shell):
     from PySide6.QtWidgets import QPushButton
     from rem_card.ui.shared.custom_message_box import CustomMessageBox
@@ -1445,7 +1535,8 @@ def test_recovered_clinical_conflict_refreshes_central_data_without_retrying(she
     )
     shell.container = SimpleNamespace(
         data_service=service, runtime_mode="network",
-        remcard_service=SimpleNamespace(prepare_clinical_conflict_refresh=lambda patient: calls.append(("central", patient))),
+        remcard_service=SimpleNamespace(prepare_clinical_conflict_refresh=lambda patient, *, notify_monitor:
+                                        calls.append(("central", patient, notify_monitor))),
     )
     shell.role, shell.session_id = "nurse", "session"
     shell.role_window = SimpleNamespace(nurse_main=SimpleNamespace(auto_refresh=lambda *, force: calls.append(("refresh", force))))
@@ -1457,7 +1548,7 @@ def test_recovered_clinical_conflict_refreshes_central_data_without_retrying(she
     assert [button.text() for button in actions] == ["Обновить"]
     actions[0].click()
     _wait_for(lambda: len(calls) == 3)
-    assert calls == [("central", 21), ("refresh", True), ("discard", "operation")]
+    assert calls == [("central", 21, False), ("refresh", True), ("discard", "operation")]
 
 
 def test_recovered_clinical_results_do_not_open_in_a_replaced_or_closed_session(shell, monkeypatch):

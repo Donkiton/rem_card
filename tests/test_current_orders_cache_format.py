@@ -54,6 +54,44 @@ def _visible_order(order_id):
     }
 
 
+def test_clinical_widgets_require_recent_confirmed_monitor_state():
+    from rem_card.ui.rem_card_sectors.sector_events import SectorEvents
+    from rem_card.ui.shared.components.diet_intake_widget import DietIntakeWidget
+
+    calls = []
+    state = dict(change_id=42, observed_monotonic=time.monotonic(),
+                 refresh_request_seq=3, refresh_observed_seq=3, state_epoch=1)
+    service = SimpleNamespace(get_observed_change_state=lambda: state,
+                              get_latest_change_id=lambda **kw: calls.append(kw) or 0)
+    snapshot = {"version": 42, "is_archive": False}
+    widgets = []
+    for cls in (CurrentNurseOrdersWidget, DietIntakeWidget, SectorEvents):
+        widget = SimpleNamespace(service=service, status_service=SimpleNamespace(data_service=service),
+                                 admission_id=1, _snapshot_cache={1: snapshot},
+                                 _cache_key=lambda: 1, _context_is_archive=lambda: False)
+        for name in ("_observed_change_id", "_current_change_id", "_is_cached_snapshot_current"):
+            if hasattr(cls, name):
+                setattr(widget, name, getattr(cls, name).__get__(widget))
+        widgets.append(widget)
+
+    def check(expected):
+        orders, diet, events = widgets
+        assert (orders._is_cached_snapshot_current(), diet._is_cached_snapshot_current(),
+                events._is_cached_snapshot_current(snapshot)) == (expected,) * 3
+
+    check(True)
+    valid = state.copy()
+    for change in (dict(observed_monotonic=0), dict(observed_monotonic=time.monotonic()-3600),
+                   dict(refresh_request_seq=4), dict(change_id=43), dict(change_id=41), dict(change_id=None)):
+        state = {**valid, **change}
+        check(False)
+    state = {}
+    check(False)
+    assert not calls  # No synchronous DB probe on the Qt thread.
+    state = valid
+    check(True)
+
+
 def test_current_orders_cache_rejects_snapshot_without_format_version():
     assert not CurrentNurseOrdersWidget._is_cache_snapshot_compatible(
         {"version": 10, "data": [{"id": 1}]}

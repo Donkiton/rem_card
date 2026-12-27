@@ -742,6 +742,10 @@ class ClinicalWriteCoordinator:
         except ClinicalIntentUnreadable:
             return {}
         context, entity_id = clinical_action_context(method, args, kwargs)
+        if method in _SET_MARK_METHODS:
+            context["label"] = "Установка отметки по назначению"
+        elif method in _CANCEL_MARK_METHODS:
+            context["label"] = "Снятие отметки по назначению"
         if method == "commit_local_order_followup":
             context["parent_operation_id"] = kwargs.get("parent_operation_id")
         if probe is None or row["generation"] != self.generation:

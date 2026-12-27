@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from rem_card.app.paths import get_icon_dir
 from rem_card.app.logger import logger
 from rem_card.services import persistent_snapshot_cache
+from rem_card.services.observed_change import snapshot_is_current
 from rem_card.services.diet_service import schedule_items
 from rem_card.ui.shared.async_call import AsyncCallThread
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
@@ -351,39 +352,6 @@ class DietIntakeWidget(QWidget):
             shift_start -= timedelta(days=1)
         return shift_start
 
-    def _current_change_id(self) -> int:
-        if not self.service or not self.admission_id:
-            return 0
-        observed_change_id = self._observed_change_id()
-        if observed_change_id is not None:
-            return observed_change_id
-        if hasattr(self.service, "get_latest_change_id"):
-            try:
-                return int(self.service.get_latest_change_id(admission_id=self.admission_id, include_global=True) or 0)
-            except TypeError:
-                try:
-                    return int(self.service.get_latest_change_id(admission_id=self.admission_id) or 0)
-                except Exception as exc:
-                    logger.warning("DietIntakeWidget change_id lookup failed: %s", exc)
-            except Exception as exc:
-                logger.warning("DietIntakeWidget change_id lookup failed: %s", exc)
-        return 0
-
-    def _observed_change_id(self) -> int | None:
-        getter = getattr(self.service, "get_observed_change_state", None)
-        if not callable(getter):
-            data_service = getattr(self.service, "data_service", None)
-            getter = getattr(data_service, "get_observed_change_state", None)
-        if not callable(getter):
-            return None
-        try:
-            state = getter() or {}
-            if not state:
-                return None
-            return int(state.get("change_id") or 0)
-        except Exception:
-            return None
-
     def _apply_cached_snapshot_if_available(self) -> bool:
         key = self._cache_key()
         if key is None:
@@ -413,18 +381,14 @@ class DietIntakeWidget(QWidget):
         snapshot = self._snapshot_cache.get(key)
         if snapshot is None:
             return False
-        try:
-            return self._current_change_id() <= int(snapshot.get("version") or 0)
-        except Exception as exc:
-            logger.warning("DietIntakeWidget cache version check failed: %s", exc)
-            return False
+        return snapshot_is_current(self.service, snapshot.get("version"))
 
-    def _store_snapshot_cache(self, *, version: int | None = None):
+    def _store_snapshot_cache(self, *, version: int):
         key = self._cache_key()
         if key is None:
             return
         self._snapshot_cache[key] = {
-            "version": self._current_change_id() if version is None else int(version),
+            "version": int(version),
             "templates": list(self._templates or []),
             "plan": self._plan,
             "events": list(self._events or []),

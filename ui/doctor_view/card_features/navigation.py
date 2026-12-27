@@ -232,7 +232,7 @@ class DoctorNavigationMixin:
                 self._request_card_snapshot(
                     ensure_initial_status=self._should_ensure_initial_status_for_date(self._current_date),
                     show_empty_message=False,
-                    force_emit=True,
+                    notify_monitor=False,
                 )
 
                 if hasattr(self.layout_manager, "orders_widget") and self.layout_manager.orders_widget:
@@ -261,6 +261,7 @@ class DoctorNavigationMixin:
                     jw.refresh_bed_statuses()
         except Exception as exc:
             logger.warning("Force refresh: journal refresh failed: %s", exc)
+        return data_service
 
     def on_calculations_clicked(self):
         from rem_card.ui.shared.components.calculation_launcher import (

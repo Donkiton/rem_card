@@ -94,6 +94,17 @@ def client(tmp_path):
     return db, start, action
 
 
+@pytest.mark.parametrize("method, label", [
+    ("set_nurse_order_mark", "Установка отметки по назначению"),
+    ("cancel_nurse_order_mark", "Снятие отметки по назначению"),
+])
+def test_recovery_distinguishes_setting_and_cancelling_a_mark_without_database(method, label):
+    owner = SimpleNamespace(_decode_row=lambda row: ("facade", method, (123,), {}))
+    result = ClinicalWriteCoordinator._report_context(owner, {})
+    assert result["label"] == label
+    assert result["detail"] == "Запись №123"
+
+
 @pytest.mark.parametrize("as_kwargs", [True, False])
 def test_night_balance_notice_uses_the_same_calendar_day_as_the_write(as_kwargs):
     from rem_card.services.clinical_write import clinical_action_context

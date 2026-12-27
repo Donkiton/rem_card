@@ -969,9 +969,10 @@ class UnifiedWindow(QMainWindow):
                 return
             service = getattr(container, "remcard_service", None)
             prepare = getattr(service, "prepare_clinical_conflict_refresh", None)
-            if prepare is not None:
-                prepare(admission_id)
             workplace = self.role_window.doctor_main if self.role == "doctor" else self.role_window.nurse_main
+            if prepare is not None:
+                # The workplace sends the full-refresh notification after invalidation.
+                prepare(admission_id, notify_monitor=workplace is None)
             if workplace is not None:
                 workplace.auto_refresh(force=True)
 

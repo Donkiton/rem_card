@@ -90,6 +90,9 @@ class DataUpdateMonitor(QThread):
 
     def set_enabled(self, enabled: bool) -> None:
         with self._state_lock:
+            if self._paused and enabled:
+                # A poll started before the pause cannot certify the resumed session.
+                self._refresh_request_seq += 1
             self._paused = not bool(enabled)
             self._paused_ack_evt.clear()
             if self._paused:
@@ -137,9 +140,11 @@ class DataUpdateMonitor(QThread):
         with self._state_lock:
             if self._last_seen_id is None:
                 return None
+            # Keep the last cursor for outage recovery, but invalidate its freshness.
+            inactive = self._paused or self._stop_evt.is_set()
             return {
                 "change_id": int(self._last_seen_id),
-                "observed_monotonic": float(self._last_seen_observed_monotonic),
+                "observed_monotonic": 0.0 if inactive else float(self._last_seen_observed_monotonic),
                 "refresh_request_seq": int(self._refresh_request_seq),
                 "refresh_observed_seq": int(self._last_observed_refresh_seq),
                 "state_epoch": int(self._state_epoch),

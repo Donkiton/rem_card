@@ -15,6 +15,7 @@ from rem_card.data.dto.remcard_dto import PatientStatus
 from rem_card.services.concurrency import DataConflictError, EXPECTED_ABSENT
 from rem_card.services.patient_status_service import transfer_error_message
 from rem_card.services.shift_service import ShiftService
+from rem_card.services.observed_change import snapshot_is_current
 from rem_card.ui.rem_card_sectors.s_print.movement import movement_comment_text
 from rem_card.ui.rem_card_sectors.outcome_dialogs import (
     DEATH_OUTCOME_RECOVERY,
@@ -349,21 +350,6 @@ class SectorEvents(BaseSectorWidget):
         version = int(snapshot.get("version") or snapshot.get("change_id") or 0)
         return admission_id != self.admission_id or version >= self._committed_snapshot_version
 
-    def _observed_change_id(self):
-        getter = getattr(self.status_service, "get_observed_change_state", None)
-        if not callable(getter):
-            data_service = getattr(self.status_service, "data_service", None)
-            getter = getattr(data_service, "get_observed_change_state", None)
-        if not callable(getter):
-            return None
-        try:
-            state = getter() or {}
-            if not state:
-                return None
-            return int(state.get("change_id") or 0)
-        except Exception:
-            return None
-
     def _get_cached_snapshot(self):
         key = self._cache_key()
         if key is None:
@@ -379,11 +365,7 @@ class SectorEvents(BaseSectorWidget):
     def _is_cached_snapshot_current(self, snapshot):
         if bool(snapshot.get("is_archive")) != self._context_is_archive():
             return False
-        cached_version = snapshot.get("version") if snapshot else None
-        if cached_version is None:
-            return False
-        current_version = self._observed_change_id()
-        return current_version is not None and int(current_version) <= int(cached_version)
+        return snapshot_is_current(self.status_service, snapshot.get("version"))
 
     def _store_snapshot(self, snapshot):
         key = self._cache_key()

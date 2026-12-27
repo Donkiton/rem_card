@@ -796,16 +796,25 @@ def test_discard_parent_rechecks_followup_before_offering_retry(app):
     ]
 
 
-def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed_revision(app, monkeypatch):
+def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed_revision(app, monkeypatch, tmp_path):
     from rem_card.app.unified_db_schema import ensure_unified_schema
     from rem_card.data.dao.procedures_dao import ProceduresDAO
     from rem_card.data.dto.procedures_dto import ProcedureDTO
     from rem_card.ui.procedures.procedures_panel import ProceduresPanel
 
-    with closing(sqlite3.connect(":memory:", check_same_thread=False)) as conn:
+    # The conflict triggers another asynchronous refresh. Its reader must not
+    # share the connection that the UI thread closes when this test exits.
+    path = tmp_path / "procedures.db"
+
+    def fetch_all(query, params):
+        with closing(sqlite3.connect(path)) as reader:
+            reader.row_factory = sqlite3.Row
+            return reader.execute(query, params).fetchall()
+
+    with closing(sqlite3.connect(path)) as conn:
         conn.row_factory = sqlite3.Row
         ensure_unified_schema(conn)
-        adapter = SimpleNamespace(fetch_all_remcard=lambda query, params: conn.execute(query, params).fetchall())
+        adapter = SimpleNamespace(fetch_all_remcard=fetch_all)
         dao = ProceduresDAO(adapter)
         with conn:
             conn.execute("INSERT INTO patients (id, full_name) VALUES (1, 'Synthetic')")
@@ -853,6 +862,11 @@ def test_cancelling_procedure_conflicts_when_confirmation_outlives_the_displayed
         QTimer.singleShot(0, peer_update_during_confirmation)
         panel._cancel_procedure(procedure_id)
 
+        deadline = time.monotonic() + 2.0
+        while panel._refresh_worker is not None and time.monotonic() < deadline:
+            QTest.qWait(5)
+        assert panel._refresh_worker is None and panel._pending_refresh is None
+        assert panel.list_widget.displayed_revision(procedure_id) == 1
         row = conn.execute("SELECT notes, revision FROM procedures WHERE id = ?", (procedure_id,)).fetchone()
         assert refreshed_revisions == [1]
         assert row is not None and tuple(row) == ("Свежая версия", 1)

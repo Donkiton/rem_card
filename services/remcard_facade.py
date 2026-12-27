@@ -2985,7 +2985,7 @@ class RemCardService(QObject):
         )
 
     # --- Write Orchestration ---
-    def prepare_clinical_conflict_refresh(self, admission_id: int | None = None) -> None:
+    def prepare_clinical_conflict_refresh(self, admission_id: int | None = None, *, notify_monitor=True) -> None:
         self.orders_dao.db.prefer_fresh_clinical_reads()
         self._vitals.invalidate_cache()
         coordinator = self.read_coordinator
@@ -2993,7 +2993,7 @@ class RemCardService(QObject):
             coordinator.invalidate_patient_vitals_for_admission(admission_id, reason="clinical_conflict")
             coordinator.invalidate_patient_card_for_admission(admission_id, reason="clinical_conflict")
             coordinator.invalidate_orders_for_admission(admission_id, reason="clinical_conflict")
-        if self.data_service:
+        if notify_monitor and self.data_service:
             self.data_service.request_immediate_refresh(force_emit=True, source="clinical_conflict")
 
     def run_write(self, description: str, operation: Callable):

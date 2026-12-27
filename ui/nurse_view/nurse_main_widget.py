@@ -585,6 +585,7 @@ class NurseMainWidget(QWidget):
         self._request_card_snapshot(
             ensure_initial_status=pending["ensure_initial_status"],
             load_scope=pending.get("load_scope", "full"),
+            notify_monitor=pending.get("notify_monitor", True),
         )
 
     def _request_card_snapshot(
@@ -592,6 +593,7 @@ class NurseMainWidget(QWidget):
         *,
         ensure_initial_status: bool = False,
         force_emit: bool = False,
+        notify_monitor: bool = True,
         load_scope: str = "full",
     ):
         if self._is_closing:
@@ -607,6 +609,7 @@ class NurseMainWidget(QWidget):
             self._snapshot_pending = {
                 "ensure_initial_status": ensure_initial_status,
                 "load_scope": str(load_scope or "full"),
+                "notify_monitor": notify_monitor,
             }
             return
 
@@ -640,7 +643,7 @@ class NurseMainWidget(QWidget):
         worker.start()
 
         data_service = self._get_data_service()
-        if data_service:
+        if notify_monitor and data_service:
             data_service.request_immediate_refresh(
                 force_emit=force_emit,
                 source="card_snapshot:nurse",
@@ -2793,18 +2796,12 @@ class NurseMainWidget(QWidget):
         if hasattr(self, 'vitals_input'):
             self.vitals_input.refresh_time_only()
         self._update_balance_calculations()
-        data_service = self._get_data_service()
         if force:
             self.force_refresh_everywhere()
+            return
+        data_service = self._get_data_service()
         if data_service:
-            data_service.request_immediate_refresh(
-                force_emit=force,
-                source=(
-                    "manual_refresh:nurse_auto"
-                    if force
-                    else "nurse_auto_refresh"
-                ),
-            )
+            data_service.request_immediate_refresh(force_emit=False, source="nurse_auto_refresh")
 
     def force_refresh_everywhere(self):
         """Принудительное обновление всех доступных представлений (кнопка 'Обновить')."""
@@ -2828,7 +2825,7 @@ class NurseMainWidget(QWidget):
             try:
                 self._request_card_snapshot(
                     ensure_initial_status=self._should_ensure_initial_status_for_date(self._current_date),
-                    force_emit=True,
+                    notify_monitor=False,
                 )
                 orders_widget = self._ensure_orders_widget()
                 if orders_widget is not None:
