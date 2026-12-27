@@ -303,7 +303,7 @@ def measured(metric, step, *, role=None):
 def timed_call(metric, step, function, args=(), kwargs=None, role=None):
     started = tick_ns()
     error = result = None
-    access = {} if metric == "network_path_ms" else None
+    access = {} if metric in {"network_path_ms", "session_release_ms"} else None
     reset = _ACCESS.set(access) if access is not None else None
     try:
         result = function(*args, **(kwargs or {}))
@@ -321,7 +321,7 @@ def timed_call(metric, step, function, args=(), kwargs=None, role=None):
             elapsed = round((tick_ns()-started)/1e6, 3)
             failed = error is not None or (metric == "network_path_ms" and
                      ((result is False and step == "root_directory") or isinstance(result, dict) and result.get("state") == "unknown"))
-            if failed or elapsed >= (250 if metric == "card_view_ms" else 500):
+            if failed or metric == "session_release_ms" or elapsed >= (250 if metric == "card_view_ms" else 500):
                 from rem_card.app.local_metrics import record_metric
                 record_metric(metric, elapsed, step=step, role=role or os.getenv("REMCARD_UI_ROLE", "unknown"),
                               outcome="error" if failed else "ok", error_class=type(error).__name__ if error else "",
@@ -341,6 +341,9 @@ def access_error(step, error):
 
 def access_phase(step, started):
     """Attach guard timing to the outer access event after the lock is released."""
-    access = _ACCESS.get()
-    if access is not None:
-        access.setdefault("phases", {})[step] = round((tick_ns() - started) / 1e6, 3)
+    try:
+        access = _ACCESS.get()
+        if access is not None:
+            access.setdefault("phases", {})[step] = round((tick_ns() - started) / 1e6, 3)
+    except Exception:
+        pass  # Timing must never interrupt the descriptor close or gate release.

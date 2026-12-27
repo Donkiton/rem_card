@@ -3,7 +3,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton
 from PySide6.QtGui import QIcon
 from PySide6.QtCore import QSize, QTimer, Signal
 from rem_card.app.logger import logger
-from rem_card.ui.shared.async_call import AsyncCallThread
+from rem_card.ui.shared.async_call import AsyncCallThread, connect_worker_finished
 from rem_card.ui.shared.display_settings_storage import (
     DisplaySettingsStorage,
     SECTOR8_BUTTON_SIDE_LEFT,
@@ -244,7 +244,7 @@ class Sector8Panel(QWidget):
         self._reports_count_worker = worker
         worker.succeeded.connect(self._apply_user_reports_count)
         worker.failed.connect(self._on_user_reports_count_failed)
-        worker.finished.connect(lambda: self._on_user_reports_count_finished(worker))
+        connect_worker_finished(worker, self._on_user_reports_count_finished)
         worker.start()
 
     @staticmethod

@@ -182,12 +182,16 @@ class _ByteLock:
             raise
         finally:
             self._overlapped = None
+            access_phase("unlock_ms", started)
+            close_started = tick_ns()
             try:
                 os.close(fd)
             except OSError as exc:
                 exc.release_step = "close"
                 exc.release_ms = round((tick_ns() - started) / 1e6, 3)
                 raise
+            finally:
+                access_phase("descriptor_close_ms", close_started)
 
 
 @contextmanager
@@ -693,12 +697,14 @@ class SessionLease:
                 raise
             return True
 
-    @measured("session_release_ms", "lease_release")
     def release(self) -> None:
         gate = self._gate
         self._gate = None
-        if gate is None:
-            return
+        if gate is not None:
+            timed_call("session_release_ms", "lease_release", self._release_gate, (gate,), role=self.role)
+
+    def _release_gate(self, gate: _ByteLock) -> None:
+        started = tick_ns()
         try:
             try:
                 with self.metadata_path.open("r", encoding="utf-8") as handle:
@@ -713,6 +719,7 @@ class SessionLease:
                 # Marker loss/corruption has no bearing on the OS-lock proof.
                 pass
         finally:
+            access_phase("session_marker_ms", started)
             gate.release()
 
     def __enter__(self) -> "SessionLease":

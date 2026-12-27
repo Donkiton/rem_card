@@ -925,6 +925,13 @@ class LocalReplicaWorkerClient:
         self._cleanup_completed_pid: int | None = None
         self.local_writer_pending: Callable[[], bool] | None = None
 
+    def _pending_cleanup_stage(self):
+        if self._fenced:
+            return "worker_stop"
+        if self._cleanup_required_pid is not None or self._cleanup_process is not None:
+            return "lock_cleanup"
+        return "temp_cleanup"
+
     def _ensure_started(self) -> None:
         with self._state_lock:
             if self._closing.is_set():
@@ -934,11 +941,12 @@ class LocalReplicaWorkerClient:
             if self._fenced:
                 if not self._terminate_locked():
                     raise LocalReplicaWorkerError(
-                        "Предыдущий процесс локальной реплики не завершён; новый запуск запрещён"
+                        "Предыдущий процесс локальной реплики не завершён; новый запуск запрещён",
+                        stage=self._pending_cleanup_stage(),
                     )
             if not self._reap_cleanup_locked():
                 raise LocalReplicaWorkerError(
-                    "Очистка предыдущего процесса локальной реплики не завершена"
+                    "Очистка предыдущего процесса локальной реплики не завершена", stage="lock_cleanup",
                 )
             if (
                 self._process is not None
@@ -948,7 +956,8 @@ class LocalReplicaWorkerClient:
                 return
             if not self._terminate_locked():
                 raise LocalReplicaWorkerError(
-                    "Предыдущий процесс локальной реплики не удалось завершить"
+                    "Предыдущий процесс локальной реплики не удалось завершить",
+                    stage=self._pending_cleanup_stage(),
                 )
             context = multiprocessing.get_context("spawn")
             parent_pipe, child_pipe = context.Pipe(duplex=True)
@@ -1155,6 +1164,15 @@ class LocalReplicaWorkerClient:
                     self._cleanup_completed_pid = self._cleanup_required_pid
             except (EOFError, OSError):
                 pass
+        # A previous close may have spent its budget just after terminating
+        # cleanup. Only a bounded close can wait for Windows to signal exit.
+        if not stop_if_alive and deadline is not None and self._is_alive(cleanup):
+            remaining = self._remaining(deadline, 0.2)
+            if remaining > 0:
+                try:
+                    cleanup.join(timeout=remaining)
+                except (OSError, ValueError):
+                    return False
         if self._is_alive(cleanup) and stop_if_alive:
             try:
                 cleanup.terminate()
@@ -1225,6 +1243,7 @@ class LocalReplicaWorkerClient:
             raise LocalReplicaWorkerTimeout(effective_timeout, stage="mutex_wait")
         try:
             last_stage = "worker_start"
+            stage_started = time.monotonic()
             sync_id = uuid.uuid4().hex
             mark_stage(last_stage)
             try:
@@ -1292,8 +1311,7 @@ class LocalReplicaWorkerClient:
                             and self.local_writer_pending()):
                         writer_since = writer_since or time.monotonic()
                         if time.monotonic() - writer_since >= 0.5:
-                            self._record_interruption(sync_id, last_stage, effective_timeout, "writer_busy")
-                            self._terminate()
+                            self._interrupt(sync_id, last_stage, stage_started, effective_timeout, "writer_busy")
                             raise LocalReplicaWriterBusy()
                     else:
                         writer_since = None
@@ -1309,6 +1327,8 @@ class LocalReplicaWorkerClient:
                     response = pipe.recv()
                     progress = str(response.get("progress") or "")
                     if progress:
+                        if last_stage != progress:
+                            stage_started = time.monotonic()
                         last_stage = progress
                         mark_stage(f"replica_{progress}")
                         if progress_callback is not None:
@@ -1330,8 +1350,7 @@ class LocalReplicaWorkerClient:
                         continue
                     break
             except LocalReplicaWorkerTimeout:
-                self._record_interruption(sync_id, last_stage, effective_timeout, "timeout")
-                if self._terminate():
+                if self._interrupt(sync_id, last_stage, stage_started, effective_timeout, "timeout"):
                     _remove_with_sidecars(temp_db_path)
                 raise
             except (EOFError, OSError) as exc:
@@ -1339,8 +1358,7 @@ class LocalReplicaWorkerClient:
                     exitcode = getattr(self._process, "exitcode", None)
                 except (OSError, ValueError):
                     exitcode = None
-                self._record_interruption(sync_id, last_stage, effective_timeout, type(exc).__name__, exitcode)
-                if self._terminate():
+                if self._interrupt(sync_id, last_stage, stage_started, effective_timeout, type(exc).__name__, exitcode):
                     _remove_with_sidecars(temp_db_path)
                 raise LocalReplicaWorkerError(
                     f"Процесс локальной реплики завершился без результата: {exc}",
@@ -1356,22 +1374,36 @@ class LocalReplicaWorkerClient:
         finally:
             self._mutex.release()
 
-    def _record_interruption(self, sync_id, stage, budget, outcome, exitcode=None):
+    def _interrupt(self, sync_id, stage, stage_started, budget, outcome, exitcode=None):
+        # Record the wait before a potentially slow termination, then its actual outcome.
+        started = time.monotonic()
         try:
             from rem_card.app.local_metrics import record_metric
             record_metric("replica_worker_interrupted", 1, sync_id=sync_id, stage=stage, outcome=outcome,
                           worker_pid=getattr(self._process, "pid", None), worker_exitcode=exitcode,
-                          budget_ms=round(budget * 1000))
+                          budget_ms=round(budget * 1000), stage_wait_ms=round((started - stage_started) * 1000, 3))
         except Exception:
             pass
+        stopped = self._terminate()
+        try:
+            from rem_card.app.local_metrics import record_metric
+            record_metric("replica_worker_cleanup_ms", round((time.monotonic() - started) * 1000, 3),
+                          sync_id=sync_id, completed=stopped, fenced=self._fenced,
+                          lock_cleanup_pending=self._cleanup_required_pid is not None,
+                          temp_pending=bool(self._active_temp_path))
+        except Exception:
+            pass
+        return stopped
 
     def close(self, *, timeout_sec: float = 0.5) -> bool:
         self._closing.set()
-        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        started = time.monotonic()
+        deadline = started + max(0.0, float(timeout_sec))
         acquired = self._mutex.acquire(
             timeout=max(0.0, deadline - time.monotonic())
         )
         if not acquired:
+            self._record_close_pending(started, "mutex_wait")
             return False
         try:
             if (
@@ -1388,6 +1420,20 @@ class LocalReplicaWorkerClient:
                     )
                 except Exception:
                     pass
-            return self._terminate(deadline=deadline)
+            stopped = self._terminate(deadline=deadline)
+            if not stopped:
+                pending = self._pending_cleanup_stage()
         finally:
             self._mutex.release()
+        if not stopped:
+            self._record_close_pending(started, pending)
+        return stopped
+
+    @staticmethod
+    def _record_close_pending(started: float, stage: str) -> None:
+        try:
+            from rem_card.app.local_metrics import record_metric
+            record_metric("replica_worker_close_pending_ms", round((time.monotonic() - started) * 1000, 3),
+                          stage=stage)
+        except Exception:
+            pass

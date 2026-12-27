@@ -2,14 +2,69 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from hashlib import blake2b
+import os
 from time import perf_counter
 
 from rem_card.app.write_operation_diagnostics import safe_write_metric, write_diagnostic_fields, write_operation_family
 
 
+# Link views of one administration only within this process. Never persist the key.
+_MARK_KEY = os.urandom(16)
+
+
 def requested(action, started):
     with suppress(Exception):
         action.diagnostic_requested_at = started
+
+
+def mark_snapshot(widget, source, generation, cursor, *, requested_at=None):
+    """Keep display time separate from the age of the originating request."""
+    with suppress(Exception):
+        widget._mark_snapshot = (source, generation, cursor, perf_counter(), requested_at)
+
+
+def mark_requested(action, widget, source, displayed_version):
+    """Freeze view provenance at click time, outside the journalled payload."""
+    with suppress(Exception):
+        fields = {"mark_source": source, "displayed_version": displayed_version}
+        snapshot = getattr(widget, "_mark_snapshot", None)
+        if snapshot:
+            origin, generation, cursor, applied, started = snapshot
+            fields.update(snapshot_source=origin, snapshot_generation=generation,
+                          snapshot_change_id=cursor, display_age_ms=round((perf_counter() - applied) * 1000, 3))
+            if type(started) in (float, int) and 0 < started <= applied:
+                fields["request_age_ms"] = round((perf_counter() - started) * 1000, 3)
+        action.mark_diagnostics = fields
+
+
+def mark_outcome_fields(action, error=None, result=None):
+    """Whitelist scalar fields. Neither the command nor the receipt is logged."""
+    if action is None or not hasattr(action, "mark_diagnostics"):
+        return {}
+    fields = {}
+    with suppress(Exception):
+        context = action.mark_diagnostics
+        if action.args and type(action.args[0]) is int:
+            fields["mark_ref"] = blake2b(str(action.args[0]).encode("ascii"), key=_MARK_KEY, digest_size=12).hexdigest()
+        for key in ("mark_source", "snapshot_source"):
+            if context.get(key) in {"doctor_table", "nurse_table", "panel", "w1a", "cache", "snapshot"}:
+                fields[key] = context[key]
+        for key in ("displayed_version", "snapshot_generation", "snapshot_change_id", "display_age_ms", "request_age_ms"):
+            if type(context.get(key)) in (int, float):
+                fields[key] = context[key]
+        if type(version := action.kwargs.get("expected_version")) is int:
+            fields["expected_version"] = version
+        if error is not None:
+            reason = getattr(error, "reason", None)
+            if reason in {"displayed_version_changed", "version_update_mismatch", "version_cancel_mismatch"}:
+                fields["conflict_reason"] = reason
+            if type(actual := getattr(error, "current_version", None)) is int:
+                fields["actual_version"] = actual
+        elif isinstance(result, dict) and isinstance(result.get("after"), dict):
+            if type(actual := result["after"].get("version")) is int:
+                fields["committed_version"] = actual
+    return fields
 
 
 class ClinicalTiming:

@@ -13,10 +13,11 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget, QWidget, QPushButton, QMessageBox, QDialog
 
 from rem_card.app import startup_diagnostics
+from rem_card.app.exit_watchdog import record_exit_stage
 from rem_card.app.network_log_scheduler import NetworkLogScheduler
 from rem_card.app.version import APP_DISPLAY_TITLE, APP_VERSION
 from rem_card.app.unified_runtime import CentralUnavailable, CompatibilityError, check_client_compatibility, lifecycle_event, SessionShutdown
-from rem_card.ui.shared.async_call import AsyncCallThread
+from rem_card.ui.shared.async_call import AsyncCallThread, connect_worker_finished
 from rem_card.ui.shared.unified_entry_pages import WelcomePage, StartupPage
 
 
@@ -133,7 +134,7 @@ class UnifiedWindow(QMainWindow):
         self._workers.add(worker)
         worker.succeeded.connect(done)
         worker.failed.connect(failed or self._error)
-        worker.finished.connect(lambda w=worker: self._workers.discard(w))
+        connect_worker_finished(worker, self._workers.discard)
         worker.start()
 
     @property
@@ -1210,6 +1211,8 @@ class UnifiedWindow(QMainWindow):
             return
         self._drain_in_flight = True
         shutdown, application_exit = self._shutdown, self._pending_exit
+        if application_exit:
+            record_exit_stage("resource_shutdown", role=self.role, session_id=self.session_id)
         self._async(lambda: shutdown.run(application_exit=application_exit), self._drained, self._drain_failed)
 
     def _drain_failed(self, exc):
@@ -1933,6 +1936,8 @@ class UnifiedWindow(QMainWindow):
             self.showNormal()
 
     def _set_exit_stage(self, stage, message):
+        if self._exit_started is not None:
+            record_exit_stage(stage, role=self.role, session_id=self.session_id)
         if self._exit_guard is not None:
             self._exit_guard.set_stage(stage)
 
@@ -1946,6 +1951,7 @@ class UnifiedWindow(QMainWindow):
         if self._exit_started is not None:
             return
         self._exit_started = time.monotonic()
+        record_exit_stage("exit_started", role=self.role, session_id=self.session_id)
         if self._exit_guard is not None:
             self._exit_guard.arm("shutdown")
         self._status_timer.stop()
@@ -1960,6 +1966,7 @@ class UnifiedWindow(QMainWindow):
         self._set_exit_stage("shutdown", "Закрытие RemCard…")
 
     def _cancel_exit_deadline(self):
+        record_exit_stage("deadline_disarmed")
         if self._exit_guard is not None:
             self._exit_guard.disarm()
         self._exit_started = None
@@ -1969,6 +1976,8 @@ class UnifiedWindow(QMainWindow):
     def request_application_exit(self, confirmed=False):
         if self._exit_started is not None and not confirmed:
             return
+        if not confirmed:
+            record_exit_stage("requested", role=self.role, session_id=self.session_id)
         if self._leaving:
             self._begin_application_exit()
             return
@@ -1976,6 +1985,7 @@ class UnifiedWindow(QMainWindow):
             from rem_card.ui.shared.custom_message_box import CustomMessageBox
             if CustomMessageBox.question(self, "Выход из программы",
                                          "Вы действительно хотите выйти из программы?") != QMessageBox.Yes:
+                record_exit_stage("cancelled")
                 self._pending_exit = False
                 return
         if self.container is not None:
@@ -2014,6 +2024,7 @@ class UnifiedWindow(QMainWindow):
             self._closing = True
             self._status_timer.stop()
             self._exit_update_checked = True
+            record_exit_stage("update_check")
             from rem_card.app.main import _find_startup_update_candidate
             self._async(_find_startup_update_candidate, self._exit_update_found, self._exit_update_failed)
             return
@@ -2067,6 +2078,8 @@ class UnifiedWindow(QMainWindow):
             QMessageBox.warning(self, "RemCard", "Не удалось запустить перезапуск или обновление. Программа остаётся открытой.")
             return
         self._hide_update_launch_dialog()
+        record_exit_stage("quit_requested", restart=self._restart, update_requested=self._update_requested,
+                          update_suppressed=self._suppress_exit_update, central_unavailable=self._central_unavailable)
         event.accept()
         QApplication.quit()
 

@@ -248,3 +248,18 @@ def test_runtime_counters_and_guard_phases_are_available(logs, tmp_path):
     assert sample["python_threads"] > 0 and sample["allocated_blocks"] > 0
     if os.name == "nt":
         assert min(sample[k] for k in ("working_set_bytes", "private_bytes", "process_handles")) > 0
+
+
+def test_fast_lease_release_separates_marker_unlock_and_close(logs, tmp_path):
+    from rem_card.app.unified_access import SessionLease
+
+    lease = SessionLease(tmp_path, "doctor")
+    assert lease.acquire()
+    lease.release()
+    lease.release()
+    event, = [r for r in logs() if r["metric"] == "session_release_ms"]
+    assert event["role"] == "doctor"
+    assert event["outcome"] == "ok"
+    for phase in ("session_marker_ms", "unlock_ms", "descriptor_close_ms"):
+        assert 0 <= event[phase] <= event["value"]
+    assert str(tmp_path) not in repr(event)

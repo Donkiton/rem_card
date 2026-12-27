@@ -8,6 +8,7 @@ from functools import partial
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QPushButton
+from rem_card.app.write_operation_diagnostics import safe_write_metric, write_diagnostic_fields
 from rem_card.ui.shared.clinical_write_dialog import discard_clinical_write
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
@@ -31,7 +32,13 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
     def advance():
         QTimer.singleShot(0, parent, show_next)
 
-    def removed(operation_id):
+    def conflict_event(operation_id, phase):
+        safe_write_metric("clinical_conflict_recovery", 1, phase=phase,
+                          **write_diagnostic_fields({"operation_id": operation_id}))
+
+    def removed(operation_id, conflict):
+        if conflict:
+            conflict_event(operation_id, "removed")
         if any(row.get("parent_operation_id") == operation_id for row in remaining):
             recheck_remaining()
         else:
@@ -103,11 +110,12 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
             resolving_conflict = state == "conflict" and choice == CustomMessageBox.Ok
             cancelling = state in {"failed", "dependency_abandoned"} and choice == CustomMessageBox.Cancel
             if resolving_conflict:
+                conflict_event(operation_id, "refresh_requested")
                 refresh(admission_id)
             if operation_id and (resolving_conflict or cancelling):
                 discard_clinical_write(
                     parent, partial(service.discard_recovered_clinical_write, operation_id),
-                    message=subtitle, is_current=is_current, on_removed=partial(removed, operation_id),
+                    message=subtitle, is_current=is_current, on_removed=partial(removed, operation_id, resolving_conflict),
                     on_deferred=advance,
                 )
                 return
@@ -128,5 +136,7 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
 
         dialog.finished.connect(finished)
         dialog.open()
+        if state == "conflict":
+            conflict_event(operation_id, "shown")
 
     show_next()

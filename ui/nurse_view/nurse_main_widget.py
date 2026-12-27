@@ -10,7 +10,7 @@ from rem_card.app.logger import logger, log_execution_time
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.paths import get_role_lock_path
 from rem_card.app.role_session_lock import RoleSessionLock
-from rem_card.ui.shared.async_call import AsyncCallThread
+from rem_card.ui.shared.async_call import AsyncCallThread, connect_worker_finished
 from rem_card.ui.shared.async_patient_navigation import (
     add_patient_busy,
     cancel_card_date_lookup,
@@ -1901,7 +1901,7 @@ class NurseMainWidget(QWidget):
         self._balance_engine_worker = worker
         worker.succeeded.connect(lambda prepared, req=request: self._on_balance_engine_reload_prepared(req, prepared))
         worker.failed.connect(lambda exc, req=request: self._on_balance_engine_reload_failed(req, exc))
-        worker.finished.connect(lambda req=request, current=worker: self._on_balance_engine_reload_finished(req, current))
+        connect_worker_finished(worker, self._on_balance_engine_reload_finished, request)
         worker.start()
 
     def _on_balance_engine_reload_prepared(self, request, prepared):

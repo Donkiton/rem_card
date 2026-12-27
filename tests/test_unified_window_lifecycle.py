@@ -1304,6 +1304,39 @@ def _wait_for(predicate):
     assert predicate()
 
 
+@pytest.mark.parametrize("role", ["doctor", "nurse"])
+def test_shell_releases_completed_workers_and_their_arguments(shell, role):
+    import gc
+    import weakref
+
+    shell.role = role
+    results = []
+    refs = []
+
+    class Payload:
+        pass
+
+    def launch(fail):
+        payload = Payload()
+        refs.append(weakref.ref(payload))
+
+        def load():
+            if fail:
+                raise RuntimeError("synthetic")
+            return type(payload).__name__
+
+        shell._async(load, results.append, lambda exc: results.append(type(exc).__name__))
+
+    for fail in (True, False):
+        launch(fail)
+    refs.extend(weakref.ref(worker) for worker in shell._workers)
+    _wait_for(lambda: not shell._workers and len(results) == 2)
+    QApplication.processEvents()
+    gc.collect()
+    assert sorted(results) == ["Payload", "RuntimeError"]
+    assert all(ref() is None for ref in refs)
+
+
 def test_network_unlock_error_finishes_exit_instead_of_trapping_close(shell, monkeypatch):
     import threading
     from PySide6.QtCore import QThread
@@ -1471,7 +1504,11 @@ def test_forced_card_refresh_notifies_live_monitor_once(shell, monkeypatch, role
     assert data.request_immediate_refresh.call_args.kwargs["force_emit"]
 
 
-def test_recovered_nurse_conflict_requests_one_full_monitor_refresh(shell):
+def test_recovered_nurse_conflict_requests_one_full_monitor_refresh(shell, monkeypatch):
+    from rem_card.ui.shared import clinical_recovery_dialogs
+    events = []
+    monkeypatch.setattr(clinical_recovery_dialogs, "safe_write_metric",
+                        lambda name, value, **fields: events.append(fields))
     from PySide6.QtWidgets import QLabel, QPushButton
     from rem_card.services.remcard_facade import RemCardService
     from rem_card.services.sync_coordinator import SyncCoordinator
@@ -1509,7 +1546,10 @@ def test_recovered_nurse_conflict_requests_one_full_monitor_refresh(shell):
     dialog = next(w for w in QApplication.topLevelWidgets() if isinstance(w, CustomMessageBox) and w.isVisible())
     text = " ".join(label.text() for label in dialog.findChildren(QLabel))
     dialog.findChild(QPushButton, "DialogOkBtn").click()
-    _wait_for(lambda: bool(discarded))
+    _wait_for(lambda: len(events) == 3)
+    assert [event["phase"] for event in events] == ["shown", "refresh_requested", "removed"]
+    assert len({event["operation_id"] for event in events}) == 1
+    assert "test" not in repr(events) and "История" not in repr(events)
     assert discarded == ["test"] and beds == [True]
     assert cleared == ["fresh", "vitals", ("patient_vitals", 21), ("patient_card", 21), ("orders", 21)]
     assert len(notifications) == 1

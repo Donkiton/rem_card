@@ -229,3 +229,68 @@ def test_grace_timer_signal_reloads_after_expiry(panel):
     assert not panel.widget._pending_marks
     assert panel.refreshes[-1] == {"force": True}
     assert not panel.widget._pending_mark_timer.isActive()
+
+
+def test_w1a_delayed_resize_reply_cannot_replace_newer_mark_version(monkeypatch):
+    from rem_card.ui.shared import window_transition
+
+    app = QApplication.instance() or QApplication([])
+    writes = []
+    service = SimpleNamespace(enqueue_write=lambda **kw: writes.append(kw))
+    widget = SectorW1a(service, role="nurse", auto_initial_refresh=False, preparing=True)
+    delayed = []
+
+    def defer_once(_widget, _key, callback):
+        if delayed:
+            return False
+        delayed.append(callback)
+        return True
+
+    monkeypatch.setattr(window_transition, "defer_transition_update", defer_once)
+    try:
+        widget._apply_snapshot({"rows": [_row(7)], "change_id": 10, "content_hash": "old"})
+        widget._apply_snapshot({"rows": [_row(9)], "change_id": 12, "content_hash": "new"})
+        delayed[0]()
+        widget.handle_status_change(17, NURSE_MARK_EXECUTED)
+        assert writes[0]["operation"].kwargs["expected_version"] == 9
+        assert widget._last_change_id == 12
+    finally:
+        widget.shutdown()
+        widget.deleteLater()
+        app.processEvents()
+
+
+def test_mark_diagnostic_context_is_frozen_without_patient_data(panel):
+    from rem_card.app.clinical_timing import mark_outcome_fields
+    from rem_card.services.concurrency import OrderMarkConflictError
+
+    panel.widget.handle_status_change(17, NURSE_MARK_EXECUTED)
+    command = panel.writes[0]["operation"]
+    panel.deliver([_row(9)])
+    error = OrderMarkConflictError("Private", reason="displayed_version_changed", current_version=9)
+    fields = mark_outcome_fields(command, error=error)
+    assert fields["mark_source"] == ("panel" if isinstance(panel.widget, CurrentNurseOrdersWidget) else "w1a")
+    assert fields["displayed_version"] == fields["expected_version"] == 7
+    assert fields["actual_version"] == 9 and fields["conflict_reason"] == "displayed_version_changed"
+    assert fields["snapshot_change_id"] == 10 and fields["display_age_ms"] >= 0
+    assert "Private" not in repr(fields) and "Test" not in repr(fields)
+    assert "mark_source" not in command.payload() and "mark_ref" not in command.payload()
+    assert len(fields["mark_ref"]) == 24
+    assert mark_outcome_fields(command)["mark_ref"] == fields["mark_ref"]
+    assert mark_outcome_fields(command, result={"after": {"version": 8}})["committed_version"] == 8
+
+
+def test_w1a_previous_service_response_is_ignored_even_without_qt_sender():
+    app = QApplication.instance() or QApplication([])
+    widget = SectorW1a(SimpleNamespace(), role="nurse", auto_initial_refresh=False, preparing=True)
+    try:
+        previous = widget._snapshot_sequence
+        widget._apply_snapshot({"rows": [_row()], "request_sequence": previous})
+        assert 17 in widget.cards
+        widget.set_service(SimpleNamespace())
+        widget._apply_snapshot({"rows": [_row()], "request_sequence": previous})
+        assert not widget.cards and not widget._all_data
+    finally:
+        widget.shutdown()
+        widget.deleteLater()
+        app.processEvents()

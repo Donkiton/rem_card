@@ -19,11 +19,11 @@ from rem_card.app.foreground_activity import should_defer_for_foreground_resume
 from rem_card.app.logger import logger
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.network_write_worker import NetworkWriteWorkerTimeout
-from rem_card.app.clinical_timing import ClinicalTiming
+from rem_card.app.clinical_timing import ClinicalTiming, mark_outcome_fields
 from rem_card.app.sqlite_shared import LocalWriteQueue, OPBLOCK_INTERACTIVE_WRITE_LOCK_TIMEOUT_MS
 from rem_card.app.write_operation_diagnostics import (
     current_write_diagnostic_context, write_diagnostic_fields, write_diagnostic_scope,
-    note_accepted_outcome, write_error_fields, write_operation_family,
+    note_accepted_outcome, safe_write_metric, write_error_fields, write_operation_family,
 )
 from rem_card.app.runtime_outage import (
     RuntimeNetworkOutageWriteBlockedError,
@@ -282,7 +282,7 @@ class DataService(QObject):
         DataService._record_write_outcome_metric(self, operation_id, "pending")
         return operation_id
 
-    def _record_write_outcome_metric(self, operation_id: str, state: str) -> None:
+    def _record_write_outcome_metric(self, operation_id: str, state: str, *, mark_fields=None) -> None:
         try:
             with self._write_outcome_condition:
                 outcome = dict(self._write_outcome_registry.get(operation_id) or {})
@@ -295,6 +295,7 @@ class DataService(QObject):
             fields["operation_id"] = operation_id  # Preserve the accepted-outcome event's identity.
             fields["accepted_write_id"] = operation_id
             fields.update(outcome.get("diagnostic_error") or {})
+            fields.update(mark_fields or {})
             started = outcome.get("diagnostic_started")
             record_metric(
                 "accepted_write_outcome",
@@ -308,7 +309,7 @@ class DataService(QObject):
         except Exception:
             pass
 
-    def _set_write_outcome(self, operation_id: str, state: str, exc: Exception | None = None) -> None:
+    def _set_write_outcome(self, operation_id: str, state: str, exc: Exception | None = None, *, mark_fields=None) -> None:
         if state not in {"committed", "failed", "unknown"}:
             raise ValueError(f"Unsupported terminal write state: {state}")
         DataService._ensure_write_registry(self)
@@ -332,7 +333,7 @@ class DataService(QObject):
             self._write_outcome_condition.notify_all()
         if changed:
             note_accepted_outcome(operation_id, state)
-            DataService._record_write_outcome_metric(self, operation_id, state)
+            DataService._record_write_outcome_metric(self, operation_id, state, mark_fields=mark_fields)
 
     @staticmethod
     def _terminal_write_state(exc: Exception) -> str:
@@ -1559,7 +1560,10 @@ class DataService(QObject):
                         return execute()
 
                 def handle_success(result):
-                    DataService._set_write_outcome(self, accepted_write_id, "committed")
+                    DataService._set_write_outcome(
+                        self, accepted_write_id, "committed",
+                        mark_fields=mark_outcome_fields(clinical_action, result=result),
+                    )
                     if timing:
                         timing.finish("committed")
                     settle("committed", result)
@@ -1615,6 +1619,7 @@ class DataService(QObject):
                         accepted_write_id,
                         state,
                         exc,
+                        mark_fields=mark_outcome_fields(clinical_action, error=exc),
                     )
                     if timing:
                         timing.finish(state)
@@ -1785,16 +1790,30 @@ class DataService(QObject):
         logger.info("DataService shutdown: stopping monitor and write queue")
         self.set_shutting_down()
         timeout = max(0.0, float(timeout or 0.0))
+        started = time.monotonic()
         submissions_finished = self._wait_for_write_submissions(timeout)
+        submitted = time.monotonic()
         schedulers_stopped = self._stop_emergency_schedulers(timeout=timeout)
+        scheduled = time.monotonic()
         monitor_stopped = True
         if self._monitor and self._monitor.isRunning():
             self._monitor.stop()
             monitor_stopped = bool(self._monitor.wait(max(0, int(timeout * 1000))))
             if not monitor_stopped:
                 logger.warning("DataUpdateMonitor did not stop before DataService shutdown timeout")
+        monitored = time.monotonic()
         # A submission can still be persisting its intent before it reaches the queue.
         drained = submissions_finished and DataService._shutdown_write_queues(self, timeout)
+        finished = time.monotonic()
+        safe_write_metric(
+            "session_shutdown_ms", round((finished - started) * 1000, 3),
+            role=getattr(self, "_runtime_role", ""), session_id=getattr(self, "_runtime_session_id", ""),
+            submissions_ms=round((submitted - started) * 1000, 3), submissions_finished=submissions_finished,
+            schedulers_ms=round((scheduled - submitted) * 1000, 3), schedulers_stopped=schedulers_stopped,
+            monitor_ms=round((monitored - scheduled) * 1000, 3), monitor_stopped=monitor_stopped,
+            queue_ms=round((finished - monitored) * 1000, 3) if submissions_finished else None,
+            queue_drained=drained,
+        )
         unsettled = self.unsettled_writes()
         # A lost commit acknowledgement is historical uncertainty, not a live
         # worker. Preserve it for diagnostics while allowing process exit.
