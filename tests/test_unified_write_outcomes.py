@@ -477,13 +477,14 @@ class UnifiedWriteOutcomeTest(unittest.TestCase):
 
         patient_service = PatientService(_PatientDao(), data_service=service)
         self.assertEqual(patient_service.maybe_release_due_outcome_beds(force=True), 0)
+        # The queue publishes the outcome before the background check exits its finally block.
         self.assertTrue(
             _wait_until(
                 lambda: bool(service.write_outcomes())
                 and service.write_outcomes()[0]["state"] == "unknown"
+                and not patient_service._outcome_release_worker_active
             )
         )
-        self.assertFalse(patient_service._outcome_release_worker_active)
         self.assertEqual(
             service.write_outcomes()[0]["description"],
             "auto_release_outcome_beds",

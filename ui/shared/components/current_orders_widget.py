@@ -13,6 +13,7 @@ from rem_card.app.clinical_timing import requested
 from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED
 from rem_card.services import persistent_snapshot_cache
+from rem_card.services.observed_change import confirmed_monitor_state, snapshot_is_current
 from rem_card.ui.shared.async_call import AsyncCallThread
 
 PENDING_MARK_TTL_SEC = 8.0
@@ -122,21 +123,6 @@ class CurrentNurseOrdersWidget(QWidget):
             shift_start -= timedelta(days=1)
         return shift_start
 
-    def _observed_change_id(self) -> int | None:
-        getter = getattr(self.service, "get_observed_change_state", None)
-        if not callable(getter):
-            data_service = getattr(self.service, "data_service", None)
-            getter = getattr(data_service, "get_observed_change_state", None)
-        if not callable(getter):
-            return None
-        try:
-            state = getter() or {}
-            if not state:
-                return None
-            return int(state.get("change_id") or 0)
-        except Exception:
-            return None
-
     def _apply_cached_snapshot_if_available(self) -> bool:
         key = self._cache_key()
         if key is None:
@@ -176,29 +162,15 @@ class CurrentNurseOrdersWidget(QWidget):
         snapshot = self._snapshot_cache.get(key)
         if snapshot is None:
             return False
-        # The monitor-owned cursor is an in-memory value.  Falling back to
-        # get_latest_change_id here would turn a cache check on the Qt thread
-        # into a network read.
-        observed_change_id = self._observed_change_id()
-        if observed_change_id is None:
-            return False
-        try:
-            return observed_change_id <= int(snapshot.get("version") or 0)
-        except Exception as exc:
-            logger.warning("CurrentNurseOrdersWidget cache version check failed: %s", exc)
-            return False
+        return snapshot_is_current(self.service, snapshot.get("version"))
 
-    def _store_snapshot_cache(self, data_list, *, version: int | None = None):
+    def _store_snapshot_cache(self, data_list, *, version: int):
         key = self._cache_key()
         if key is None:
             return
         self._snapshot_cache[key] = {
             "cache_format_version": CURRENT_ORDERS_CACHE_FORMAT_VERSION,
-            "version": (
-                int(self._observed_change_id() or 0)
-                if version is None
-                else max(0, int(version))
-            ),
+            "version": max(0, int(version)),
             "data": [dict(item) for item in (data_list or [])],
         }
         if getattr(self, "_persistent_cache_allowed", True):
@@ -318,16 +290,9 @@ class CurrentNurseOrdersWidget(QWidget):
 
     @staticmethod
     def _read_change_id(service, admission_id: int) -> int:
-        getter = getattr(service, "get_observed_change_state", None)
-        if not callable(getter):
-            getter = getattr(getattr(service, "data_service", None), "get_observed_change_state", None)
-        if callable(getter):
-            try:
-                state = getter() or {}
-                if state:
-                    return int(state.get("change_id") or 0)
-            except Exception:
-                pass
+        state = confirmed_monitor_state(service)
+        if state is not None:
+            return state[1]
         getter = getattr(service, "get_latest_change_id", None)
         if not callable(getter):
             return 0

@@ -73,7 +73,10 @@ def test_main_initializes_diagnostics_before_window_only_for_primary_instance(tm
 
     gc_steps = []
     monkeypatch.setattr(gui_gc, "disable_automatic_gui_gc", lambda: gc_steps.append("disabled"))
-    monkeypatch.setattr(gui_gc, "install_gui_gc", lambda app: gc_steps.append("installed"))
+    def install(app):
+        gc_steps.append("installed")
+        return SimpleNamespace(close=lambda: gc_steps.append("closed"))
+    monkeypatch.setattr(gui_gc, "install_gui_gc", install)
     monkeypatch.setattr(closing_instance, "ClosingInstance", lambda *_: SimpleNamespace())
 
     monkeypatch.setenv("REMCARD_CRASH_OUTBOX_DIR", str(tmp_path))
@@ -99,7 +102,7 @@ def test_main_initializes_diagnostics_before_window_only_for_primary_instance(tm
 
     monkeypatch.setattr(unified_window, "UnifiedWindow", window)
     unified_main.main([])
-    assert gc_steps == ["disabled", "installed"]
+    assert gc_steps == ["disabled", "installed", "closed"]
     assert created == ([True] if acquired else [])
     assert app.exec.call_count == int(acquired)
     assert not crash_reports.current_crash_session_id()
@@ -116,7 +119,7 @@ def test_second_launch_observes_shutdown_without_activating_existing_window(monk
     app = Mock()
     monkeypatch.setattr(QtWidgets.QApplication, "instance", lambda: app)
     monkeypatch.setattr(gui_gc, "disable_automatic_gui_gc", lambda: None)
-    monkeypatch.setattr(gui_gc, "install_gui_gc", lambda _: None)
+    monkeypatch.setattr(gui_gc, "install_gui_gc", lambda _: Mock())
     monkeypatch.setattr(closing_instance.ClosingObservation, "open", lambda *_: pending)
     monkeypatch.setattr(closing_instance, "show_closing_dialog", shown.append)
     monkeypatch.setattr(main, "_prepare_single_instance_server",
@@ -139,7 +142,7 @@ def test_second_launch_recovers_when_shutdown_marker_is_published_later(monkeypa
     app = Mock()
     monkeypatch.setattr(QApplication, "instance", lambda: app)
     monkeypatch.setattr(gui_gc, "disable_automatic_gui_gc", lambda: None)
-    monkeypatch.setattr(gui_gc, "install_gui_gc", lambda _: None)
+    monkeypatch.setattr(gui_gc, "install_gui_gc", lambda _: Mock())
     monkeypatch.setattr(closing_instance.ClosingObservation, "open", lambda *_: next(seen))
     monkeypatch.setattr(closing_instance, "show_closing_dialog", shown.append)
     monkeypatch.setattr(main, "_prepare_single_instance_server", lambda *_: (None, False, main.SINGLE_INSTANCE_CLOSING))

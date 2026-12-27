@@ -14,7 +14,9 @@ from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
 _MESSAGES = {
     "failed": "Запись не прошла. Проверьте данные в карте или отмените это действие.",
-    "conflict": "Данные изменились. Обновите карту или вкладку и проверьте результат.",
+    "conflict": "Данные изменились. Сохранить это действие не удалось.\n"
+                "Нажмите «Обновить» и проверьте запись в указанной карте. "
+                "Программа не отправит действие повторно.",
     "unknown": "Пока не удалось подтвердить, прошла ли запись. RemCard повторит сверку при следующем входе.",
     "wrong_database": "Эта запись относится к другой базе. Проверьте выбранную базу и карту пациента.",
     "unreadable": "Не удалось прочитать ожидающие записи. Проверьте последние внесённые данные в карте.",
@@ -62,7 +64,7 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
         operation_id = record.get("operation_id")
         admission_id = record.get("admission_id")
         subtitle = str(record.get("label") or "Запись в карте пациента")
-        patient = record.get("patient_label") or (f"Карта №{admission_id}" if admission_id else None)
+        patient = record.get("patient_label") or (f"Внутренний номер госпитализации — {admission_id}" if admission_id else None)
         details = [str(value) for value in (patient, record.get("detail")) if value]
         if record.get("accepted_at"):
             try:
@@ -71,7 +73,7 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
                     accepted = datetime.fromtimestamp(saved_at)
                 else:
                     accepted = datetime.fromisoformat(str(saved_at)).astimezone()
-                details.append(f"Действие принято {accepted:%d.%m.%Y в %H:%M:%S}")
+                details.append(f"Время ввода — {accepted:%d.%m.%Y в %H:%M:%S}")
             except (OSError, OverflowError, ValueError):
                 pass
         if details:
@@ -84,9 +86,12 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
         elif state in {"failed", "dependency_abandoned"} and operation_id:
             buttons.append(("Отменить действие", CustomMessageBox.Cancel))
         message = _MESSAGES.get(state, _MESSAGES["unknown"])
+        if state == "conflict" and not patient:
+            message = ("Данные изменились. Сохранить это действие не удалось.\n"
+                       "Карту определить не удалось. «Обновить» запросит свежие данные без повторной отправки.")
         if state == "failed" and record.get("retryable"):
             message = "Запись не прошла. Можно повторить запись или отменить это действие."
-        dialog = CustomMessageBox("Запись после закрытия RemCard", f"{subtitle}\n\n{message}",
+        dialog = CustomMessageBox("Запись из предыдущего сеанса", f"{subtitle}\n\n{message}",
                                   "warning", parent=parent, action_buttons=buttons)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         for button in dialog.findChildren(QPushButton, "DialogOkBtn"):

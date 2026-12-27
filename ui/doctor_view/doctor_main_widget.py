@@ -124,7 +124,10 @@ class DoctorMainWidget(QWidget):
             return
         data_service = self._get_data_service()
         if force and hasattr(self.remcard_widget, "force_refresh_everywhere"):
-            self.remcard_widget.force_refresh_everywhere()
+            # The archive card has no live monitor. Keep the workplace's monitor up to date.
+            notified = self.remcard_widget.force_refresh_everywhere()
+            if notified is data_service:
+                return
         elif getattr(self.remcard_widget, "admission_id", None) is None:
             self._refresh_beds_if_available()
             self._refresh_w1a()

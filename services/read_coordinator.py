@@ -23,6 +23,7 @@ from rem_card.app.logger import logger
 from rem_card.app.local_metrics import record_metric
 from rem_card.data.dao.sync_cursor import EPOCH_SYNC_TS, is_cursor_newer, make_sync_cursor
 from rem_card.services import persistent_snapshot_cache
+from rem_card.services.observed_change import confirmed_monitor_state
 from rem_card.services.remcard_facade import OrdersSnapshotCancelled, orders_snapshot_caller
 
 
@@ -38,10 +39,6 @@ READ_ORDERS_TELEMETRY_LOG_EVERY = max(10, int(os.environ.get("REMCARD_ORDERS_TEL
 READ_ORDERS_TELEMETRY_LOG_INTERVAL_SEC = max(
     60.0,
     float(os.environ.get("REMCARD_ORDERS_TELEMETRY_LOG_INTERVAL_SEC", "300")),
-)
-READ_MONITOR_STATE_MAX_AGE_SEC = max(
-    2.0,
-    float(os.environ.get("REMCARD_READ_MONITOR_STATE_MAX_AGE_SEC", "5")),
 )
 READ_ORDERS_STALL_THRESHOLD_SEC = max(
     0.05,
@@ -2542,28 +2539,7 @@ class ReadCoordinator:
             return self._build_orders_telemetry_snapshot_locked()
 
     def _get_observed_change_state(self) -> Optional[Tuple[int, int]]:
-        getter = getattr(self.remcard_service, "get_observed_change_state", None)
-        if not callable(getter):
-            return None
-        try:
-            state = getter()
-            if not state:
-                return None
-            change_id = int(state.get("change_id") or 0)
-            state_epoch = int(state.get("state_epoch") or 0)
-            refresh_request_seq = int(state.get("refresh_request_seq") or 0)
-            refresh_observed_seq = int(state.get("refresh_observed_seq") or 0)
-            observed_monotonic = float(state.get("observed_monotonic") or 0.0)
-        except Exception as exc:
-            logger.debug("[ReadCoordinator] observed_change_state_unavailable error=%s", exc)
-            return None
-        if observed_monotonic <= 0:
-            return None
-        if (time.monotonic() - observed_monotonic) > READ_MONITOR_STATE_MAX_AGE_SEC:
-            return None
-        if refresh_request_seq != refresh_observed_seq:
-            return None
-        return state_epoch, change_id
+        return confirmed_monitor_state(self.remcard_service)
 
     def _cache_validation_covers_monitor(self, cache_key) -> Tuple[bool, Optional[int]]:
         observed = self._get_observed_change_state()

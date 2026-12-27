@@ -1734,7 +1734,7 @@ def _check_visible_section_cache_keys_use_shift_context(temp_root: str) -> tuple
     orders_widget.admission_id = 7
     orders_widget.shift_date = same_shift_times[0]
     orders_widget._snapshot_cache = OrderedDict()
-    orders_widget._store_snapshot_cache([{"id": 1, "planned_time": "2026-05-03T09:00:00"}])
+    orders_widget._store_snapshot_cache([{"id": 1, "planned_time": "2026-05-03T09:00:00"}], version=5)
     if not persistent_snapshot_cache.flush(timeout_sec=5.0):
         return False, "current orders persistent cache writer did not flush"
     orders_persisted = persistent_snapshot_cache.load_snapshot("current_orders", orders_widget._cache_key())
@@ -1751,7 +1751,7 @@ def _check_visible_section_cache_keys_use_shift_context(temp_root: str) -> tuple
     diet._plan = None
     diet._events = []
     diet.shift_date = same_shift_times[0]
-    diet._store_snapshot_cache()
+    diet._store_snapshot_cache(version=5)
     if not persistent_snapshot_cache.flush(timeout_sec=5.0):
         return False, "diet persistent cache writer did not flush"
     diet_persisted = persistent_snapshot_cache.load_snapshot("diet", diet._cache_key())
@@ -1803,6 +1803,7 @@ def _check_balance_loading_state_uses_placeholders(temp_root: str) -> tuple[bool
 
 
 def _check_lazy_section_snapshot_caches(temp_root: str) -> tuple[bool, str]:
+    import time
     from .common import _wait_for_ivl_snapshot
     from .orders import _wait_for_movement_snapshot
     _ = temp_root
@@ -1827,7 +1828,9 @@ def _check_lazy_section_snapshot_caches(temp_root: str) -> tuple[bool, str]:
             return int(self.version.get(int(admission_id or 0), 1))
 
         def get_observed_change_state(self):
-            return {"change_id": max(self.version.values(), default=1)}
+            return {"change_id": max(self.version.values(), default=1), "state_epoch": 1,
+                    "observed_monotonic": time.monotonic(), "refresh_request_seq": 1,
+                    "refresh_observed_seq": 1}
 
         def get_movement_snapshot(self, admission_id, shift_start, shift_end):
             events = self.get_events_in_range(admission_id, shift_start, shift_end)

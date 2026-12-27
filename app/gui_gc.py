@@ -82,7 +82,6 @@ class GuiGarbageCollector(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_INTERVAL_MS)
         self._timer.timeout.connect(self._poll)
-        application.aboutToQuit.connect(self.close)
         self._timer.start()
         self._log("info", "installed", **identity(), qt=qVersion(), pyside=pyside_version,
                   automatic_gc=False, threshold=gc.get_threshold(),
@@ -360,7 +359,7 @@ class GuiGarbageCollector(QObject):
 
 def install_gui_gc(application, *, logger=None) -> GuiGarbageCollector:
     existing = getattr(application, "_remcard_gui_gc", None)
-    if existing is not None:
+    if existing is not None and not existing._closed:
         return existing
     if logger is None:
         from rem_card.app.logger import logger
