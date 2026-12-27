@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import traceback
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -269,39 +270,74 @@ def _scenario_migration_non_rao_department(network_manager, local_manager, _netw
     _require(active_rao and int(active_rao[0] or 0) == 0, "non-RAO migration must not occupy recovery bed")
 
 
-def _scenario_active_blocks_migration(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
+def _case_row(manager, case_id: int):
+    return _query_one(manager.db_path, "SELECT * FROM operation_cases WHERE id=?", (case_id,))
+
+
+def _export_one(network_manager, local_manager, offline_root: Path, case_id: int) -> str:
+    from rem_card.app.operblock_offline_migration import (
+        run_pending_operblock_offline_migration, verify_local_case_receipt,
+    )
+
+    (case_uuid,) = _query_one(local_manager.db_path, "SELECT offline_case_uuid FROM operation_cases WHERE id=?", (case_id,))
+    result = run_pending_operblock_offline_migration(network_manager, root=str(offline_root))
+    _require(
+        case_uuid and result.ok and result.migrated_cases == 1 and result.migrated_case_uuids == [case_uuid],
+        "only the expected closed case must be delivered", result=result,
+    )
+    with closing(sqlite3.connect(local_manager.db_path)) as local:
+        local.row_factory = sqlite3.Row
+        _require(verify_local_case_receipt(local, network_manager, case_id), "receipt and both copies must match")
+    return case_uuid
+
+
+def _scenario_active_allows_closed_export(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
     from rem_card.app.operblock_offline_migration import run_pending_operblock_offline_migration
 
-    _create_active_case(local_manager, suffix="3")
+    active_id = _create_active_case(local_manager, table_code="planned", suffix="3")
+    before = _case_row(local_manager, active_id)
     result = run_pending_operblock_offline_migration(network_manager, root=str(offline_root))
-    _require(result.ok and result.blocked and not result.attempted, "active local case must block migration", result=result)
+    _require(result.ok and not result.attempted and not result.blocked, "active case alone must not trigger export")
+    closed_id = _create_closed_case(local_manager, table_code="emergency", suffix="31")
+    _export_one(network_manager, local_manager, offline_root, closed_id)
+    _require(before and _case_row(local_manager, active_id) == before, "active local case must remain unchanged")
+    _require(_query_one(network_manager.db_path, "SELECT COUNT(*) FROM operation_cases") == (1,),
+             "active local case must not be sent")
 
 
-def _scenario_table_conflict(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
-    from rem_card.app.operblock_offline_migration import run_pending_operblock_offline_migration
+def _scenario_same_table_different_cases(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
+    active_id = _create_active_case(network_manager, table_code="emergency", suffix="4")
+    before = _case_row(network_manager, active_id)
+    closed_id = _create_closed_case(local_manager, table_code="emergency", suffix="5")
+    _export_one(network_manager, local_manager, offline_root, closed_id)
+    _require(before and _case_row(network_manager, active_id) == before, "active central case must remain unchanged")
+    counts = _query_one(network_manager.db_path, """
+        SELECT COUNT(*), COUNT(DISTINCT offline_case_uuid), SUM(status='closed'), SUM(status='active')
+        FROM operation_cases WHERE table_code='emergency'
+    """)
+    _require(counts == (2, 2, 1, 1), "different cases on one table must coexist", counts=counts)
 
-    _create_active_case(network_manager, table_code="emergency", suffix="4")
-    _create_closed_case(local_manager, table_code="emergency", suffix="5")
-    result = run_pending_operblock_offline_migration(network_manager, root=str(offline_root))
-    _require(not result.ok and result.blocked, "different active network case must block migration", result=result)
 
-
-def _scenario_protocol_conflict(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
-    from rem_card.app.operblock_offline_migration import run_pending_operblock_offline_migration
-
-    _create_closed_case(network_manager, table_code="planned", suffix="6")
-    _create_closed_case(local_manager, table_code="planned", suffix="7")
-    result = run_pending_operblock_offline_migration(network_manager, root=str(offline_root))
-    _require(result.ok and result.migrated_cases == 1, "protocol conflict migration must succeed", result=result)
-    with sqlite3.connect(network_manager.db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT anesthesia_protocol_number, original_protocol_number
-            FROM operation_cases
-            WHERE original_protocol_number IS NOT NULL
-            """
-        ).fetchall()
-    _require(rows and rows[0][0] != rows[0][1], "protocol conflict must assign new number and preserve original", rows=rows)
+def _scenario_duplicate_protocol_numbers(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
+    remote_id = _create_closed_case(network_manager, table_code="planned", suffix="6")
+    local_id = _create_closed_case(local_manager, table_code="planned", suffix="7")
+    before = _case_row(network_manager, remote_id)
+    protocol = _query_one(network_manager.db_path, """
+        SELECT anesthesia_protocol_date, anesthesia_protocol_number FROM operation_cases WHERE id=?
+    """, (remote_id,))
+    _require(protocol and all(protocol), "a printed protocol must exist before export")
+    # Make the collision deterministic even when the two events straddle midnight.
+    local_manager.execute_remcard(
+        "UPDATE operation_cases SET anesthesia_protocol_date=?, anesthesia_protocol_number=? WHERE id=?",
+        (*protocol, local_id), source="acceptance_duplicate_protocol",
+    )
+    _export_one(network_manager, local_manager, offline_root, local_id)
+    counts = _query_one(network_manager.db_path, """
+        SELECT COUNT(*), COUNT(DISTINCT offline_case_uuid) FROM operation_cases
+        WHERE status='closed' AND table_code='planned' AND anesthesia_protocol_date=? AND anesthesia_protocol_number=?
+    """, protocol)
+    _require(counts == (2, 2), "both UUIDs must retain the same printed protocol number", counts=counts)
+    _require(_case_row(network_manager, remote_id) == before, "existing protocol must remain unchanged")
 
 
 def _scenario_cancelled_excluded(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
@@ -338,7 +374,8 @@ def _scenario_runtime_drop_same_case(network_manager, local_manager, _network_ro
     )
     _require(mirrored == 1, "runtime drop mirror must copy active online case", mirrored=mirrored)
     row = _query_one(local_manager.db_path, "SELECT id, offline_case_uuid FROM operation_cases WHERE status = 'active'")
-    _require(row and row[0], "local DB must contain mirrored active case", row=row)
+    _require(row and row[0] and row[1], "local DB must contain mirrored active case with UUID", row=row)
+    original = _case_row(network_manager, remote_case_id)
 
     service = OperBlockService(local_manager)
     local_case_id = int(row[0])
@@ -349,18 +386,24 @@ def _scenario_runtime_drop_same_case(network_manager, local_manager, _network_ro
     service.end_anesthesia_with_transfer(local_case_id, "Хирургия", event_time=base + timedelta(minutes=4))
     service.release_operation_table(local_case_id)
 
-    result = run_pending_operblock_offline_migration(network_manager, root=str(offline_root))
-    _require(result.ok and result.migrated_cases == 1, "same-case remote active table must allow migration", result=result)
-    remote = _query_one(
-        network_manager.db_path,
-        "SELECT COUNT(*), MAX(status), MAX(id) FROM operation_cases WHERE offline_case_uuid = ?",
-        (str(row[1]),),
-    )
-    _require(
-        remote and int(remote[0] or 0) == 1 and remote[1] == "closed" and int(remote[2] or 0) == remote_case_id,
-        "migration must update same remote case without duplicates",
-        remote=remote,
-    )
+    # Legacy mirror: the central case with the same UUID is still active.
+    # Both the initial export and its retry must leave it for reconciliation.
+    for _ in range(2):
+        result = run_pending_operblock_offline_migration(network_manager, root=str(offline_root))
+        _require(result.attempted and not result.ok and result.migrated_cases == 0
+                 and "незавершённый случай" in result.reason,
+                 "expected a conflict with the active central case", result=result)
+        local = _query_one(local_manager.db_path, """
+            SELECT status, migration_status, offline_case_uuid FROM operation_cases WHERE id=?
+        """, (local_case_id,))
+        _require(local == ("closed", "pending", row[1]), "local case must remain pending", local=local)
+        _require(original and _case_row(network_manager, remote_case_id) == original,
+                 "export must not overwrite an active central case")
+        counts = _query_one(network_manager.db_path, """
+            SELECT COUNT(*), (SELECT COUNT(*) FROM opblock_offline_case_map WHERE offline_case_uuid=?)
+            FROM operation_cases WHERE offline_case_uuid=?
+        """, (row[1], row[1]))
+        _require(counts == (1, 0), "conflict must not produce duplicates or receipts", counts=counts)
 
 
 def _read_shadow_journal(root: Path) -> list[dict[str, Any]]:
@@ -457,33 +500,50 @@ def _scenario_unconfirmed_write_not_marked_saved(network_manager, _local_manager
 
 
 def _scenario_retention(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
-    from rem_card.app.operblock_offline_migration import run_pending_operblock_offline_migration
-    from rem_card.app.operblock_offline_store import (
-        cleanup_verified_operblock_offline_session,
-        get_operblock_offline_metadata_path,
-        read_operblock_offline_metadata,
-        write_operblock_offline_metadata,
-    )
+    from rem_card.app.operblock_local_storage import prune_verified_local_cases
+    from rem_card.app.operblock_offline_store import get_operblock_offline_metadata_path
 
-    _create_closed_case(local_manager, suffix="10")
-    result = run_pending_operblock_offline_migration(network_manager, root=str(offline_root))
-    _require(result.ok and result.migrated_cases == 1, "retention setup migration must succeed", result=result)
-    metadata = read_operblock_offline_metadata(str(offline_root))
-    _require(metadata and metadata.migration_status == "verified", "session must be marked verified", metadata=metadata)
-    metadata.retain_until = (datetime.now().astimezone() + timedelta(days=1)).isoformat(timespec="seconds")
-    write_operblock_offline_metadata(metadata, str(offline_root))
-    _require(
-        not cleanup_verified_operblock_offline_session(network_manager, root=str(offline_root)),
-        "verified session younger than retention must be preserved",
+    case_id = _create_closed_case(local_manager, suffix="10")
+    case_uuid = _export_one(network_manager, local_manager, offline_root, case_id)
+    active_id = _create_active_case(local_manager, table_code="planned", suffix="11")
+    active = _case_row(local_manager, active_id)
+    now = datetime.now().astimezone()
+    for days, expected in ((89, 0), (91, 1)):
+        local_manager.execute_remcard(
+            "UPDATE operation_cases SET migrated_at=? WHERE id=?",
+            ((now - timedelta(days=days)).isoformat(), case_id), source="acceptance_delivery_age",
+        )
+        removed = prune_verified_local_cases(network_manager, str(offline_root))
+        _require(removed == expected, "retention must follow the delivery date", days=days, removed=removed)
+        _require(Path(local_manager.db_path).is_file(), "local database must remain")
+        _require(Path(get_operblock_offline_metadata_path(str(offline_root))).is_file(), "metadata must remain")
+        _require((_case_row(local_manager, case_id) is None) == bool(expected), "wrong local case removed")
+        _require(active and _case_row(local_manager, active_id) == active, "active case must remain unchanged")
+    archived = _query_one(network_manager.db_path,
+                          "SELECT status FROM operation_cases WHERE offline_case_uuid=?", (case_uuid,))
+    _require(archived == ("closed",), "cleanup must preserve the central archive")
+
+
+def _scenario_retention_archive_changed(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
+    from rem_card.app.operblock_local_storage import prune_verified_local_cases
+
+    case_id = _create_closed_case(local_manager, suffix="13")
+    case_uuid = _export_one(network_manager, local_manager, offline_root, case_id)
+    old = (datetime.now().astimezone() - timedelta(days=91)).isoformat()
+    local_manager.execute_remcard(
+        "UPDATE operation_cases SET migrated_at=? WHERE id=?", (old, case_id), source="acceptance_delivery_age",
     )
-    local_manager.close(timeout_sec=1.0)
-    metadata.retain_until = (datetime.now().astimezone() - timedelta(days=1)).isoformat(timespec="seconds")
-    write_operblock_offline_metadata(metadata, str(offline_root))
-    _require(
-        cleanup_verified_operblock_offline_session(network_manager, root=str(offline_root)),
-        "verified session older than retention must be removed after network verification",
+    before = _case_row(local_manager, case_id)
+    network_manager.execute_remcard(
+        "UPDATE operation_cases SET planned_operation_name=? WHERE offline_case_uuid=?",
+        ("Исправлено в архиве", case_uuid), source="acceptance_archive_change",
     )
-    _require(not os.path.exists(get_operblock_offline_metadata_path(str(offline_root))), "metadata must be removed")
+    _require(prune_verified_local_cases(network_manager, str(offline_root)) == 0,
+             "an old receipt is insufficient when the archive has changed")
+    _require(before and _case_row(local_manager, case_id) == before, "local copy must remain available for review")
+    archived = _query_one(network_manager.db_path,
+                          "SELECT planned_operation_name FROM operation_cases WHERE offline_case_uuid=?", (case_uuid,))
+    _require(archived == ("Исправлено в архиве",), "cleanup must not revert archive changes")
 
 
 def _scenario_retention_preserves_unverified(network_manager, local_manager, _network_root: Path, offline_root: Path) -> None:
@@ -494,7 +554,8 @@ def _scenario_retention_preserves_unverified(network_manager, local_manager, _ne
         write_operblock_offline_metadata,
     )
 
-    _create_closed_case(local_manager, suffix="12")
+    pending_id = _create_closed_case(local_manager, suffix="12")
+    pending = _case_row(local_manager, pending_id)
     metadata = read_operblock_offline_metadata(str(offline_root))
     _require(metadata is not None, "offline metadata must exist")
     metadata.migration_status = "verified"
@@ -505,6 +566,7 @@ def _scenario_retention_preserves_unverified(network_manager, local_manager, _ne
         "old session with pending/unverified case must not be deleted",
     )
     _require(os.path.exists(get_operblock_offline_metadata_path(str(offline_root))), "pending metadata must remain")
+    _require(pending and _case_row(local_manager, pending_id) == pending, "unverified case must remain unchanged")
 
 
 def main() -> int:
@@ -517,14 +579,15 @@ def main() -> int:
             lambda root: _scenario_initial_offline(root),
             lambda root: _run_with_managers(root, "migration", _scenario_migration),
             lambda root: _run_with_managers(root, "migration_non_rao_department", _scenario_migration_non_rao_department),
-            lambda root: _run_with_managers(root, "active_blocks_migration", _scenario_active_blocks_migration),
-            lambda root: _run_with_managers(root, "table_conflict", _scenario_table_conflict),
-            lambda root: _run_with_managers(root, "protocol_conflict", _scenario_protocol_conflict),
+            lambda root: _run_with_managers(root, "active_allows_closed_export", _scenario_active_allows_closed_export),
+            lambda root: _run_with_managers(root, "same_table_different_cases", _scenario_same_table_different_cases),
+            lambda root: _run_with_managers(root, "duplicate_protocol_numbers", _scenario_duplicate_protocol_numbers),
             lambda root: _run_with_managers(root, "cancelled_excluded", _scenario_cancelled_excluded),
             lambda root: _run_with_managers(root, "runtime_drop_same_case", _scenario_runtime_drop_same_case),
             lambda root: _run_with_managers(root, "precommit_journal_runtime_drop", _scenario_precommit_journal_runtime_drop),
             lambda root: _run_with_managers(root, "unconfirmed_write_not_marked_saved", _scenario_unconfirmed_write_not_marked_saved),
             lambda root: _run_with_managers(root, "retention", _scenario_retention),
+            lambda root: _run_with_managers(root, "retention_archive_changed", _scenario_retention_archive_changed),
             lambda root: _run_with_managers(root, "retention_preserves_unverified", _scenario_retention_preserves_unverified),
         ]
         for scenario in scenarios:

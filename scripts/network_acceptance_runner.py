@@ -3,7 +3,7 @@
 Isolated network-folder acceptance runner for the shared SQLite workflow.
 
 The runner creates a temporary arbitrarily named data-root tree, seeds one active
-admission, runs multi-client write/read checks, then validates the resulting DB.
+admission, runs multi-client write/read checks, then backs up and restores the resulting DB.
 It never points tests at the user's configured production database.
 """
 
@@ -20,6 +20,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -175,7 +176,48 @@ def _validate_benchmark(expected_clicks: int) -> Callable[[int, dict[str, Any] |
     return _inner
 
 
-def _validate_restore_drill(exit_code: int, payload: dict[str, Any] | None) -> tuple[bool, str]:
+def _check_backup_contents(db_path: Path, backup_path: Path) -> dict[str, Any]:
+    from rem_card.app.sqlite_shared import backup_meta_path
+    from scripts.replica_delta_benchmark import _file_sha256, _validate_equivalent
+
+    meta = json.loads(Path(backup_meta_path(str(backup_path))).read_text(encoding="utf-8"))
+    if meta.get("quick_check") != "ok" or meta.get("integrity_check") != "ok":
+        raise ValueError("backup validation failed")
+    digest = _file_sha256(backup_path)
+    if digest != meta.get("sha256"):
+        raise ValueError("backup SHA-256 differs from metadata")
+    # SQLite backup may change header counters. Compare schema and rows here,
+    # then compare bytes between this closed backup and the restored file.
+    comparison = _validate_equivalent(db_path, backup_path)
+    if not comparison["candidate"]["rows"]:
+        raise ValueError("empty backup")
+    return {"backup_path": str(backup_path), "sha256": digest, "comparison": comparison}
+
+
+def _create_backup_step(baza_dir: Path, db_path: Path) -> StepResult:
+    started = time.perf_counter()
+    try:
+        from rem_card.app import backup_and_cleanup
+
+        valid_dir = (baza_dir / "backups" / "valid").resolve()
+        if (Path(backup_and_cleanup.REMCARD_DB_PATH).resolve() != db_path.resolve()
+                or Path(backup_and_cleanup.BACKUPS_VALID_DIR).resolve() != valid_dir):
+            raise ValueError("backup paths differ from the isolated test paths")
+        backup_path = Path(backup_and_cleanup.create_manual_primary_db_backup()).resolve()
+        if backup_path.parent != valid_dir:
+            raise ValueError("unexpected backup destination")
+        payload = _check_backup_contents(db_path, backup_path)
+    except Exception as exc:
+        return StepResult("create_backup", False, time.perf_counter() - started, str(exc))
+    return StepResult(
+        "create_backup", True, time.perf_counter() - started, "backup matches the post-stress database",
+        payload=payload,
+    )
+
+
+def _validate_restore_drill(
+    exit_code: int, payload: dict[str, Any] | None, *, backup_path: Path, sha256: str,
+) -> tuple[bool, str]:
     if exit_code != 0:
         return False, f"exit_code={exit_code}"
     if not payload:
@@ -184,9 +226,29 @@ def _validate_restore_drill(exit_code: int, payload: dict[str, Any] | None) -> t
         return False, str(payload.get("error") or "restore drill failed")
     if payload.get("validation_status") != "ok":
         return False, f"validation_status={payload.get('validation_status')}"
-    if not payload.get("restored_db_hash"):
-        return False, "restored_db_hash is empty"
-    return True, "restore drill ok"
+    if payload.get("backup_source_path") != str(backup_path):
+        return False, "restore used a different backup"
+    if not sha256 or payload.get("restored_db_hash") != sha256:
+        return False, "restored SHA-256 differs from the created backup"
+    return True, "restored database matches the created backup"
+
+
+def _restore_step(baza_dir: Path, env: dict[str, str], backup: dict[str, Any]) -> StepResult:
+    path = Path(backup["backup_path"])
+    return _run_subprocess(
+        "restore_drill",
+        [
+            sys.executable, str(SCRIPT_DIR / "restore_drill.py"),
+            "--backup-dir", str(path.parent),
+            "--source", str(path),
+            "--report-dir", str(baza_dir / "backup_health" / "reports"),
+            "--restore-root", str(baza_dir / "backup_health" / "restore_drills"),
+            "--cleanup-restored",
+        ],
+        env=env,
+        timeout_sec=90.0,
+        validate=partial(_validate_restore_drill, backup_path=path, sha256=backup["sha256"]),
+    )
 
 
 def _validate_sqlite_file(db_path: Path) -> tuple[bool, str]:
@@ -360,28 +422,10 @@ def main() -> int:
             steps.append(_db_validation_step("post_benchmark_db_validation", db_path))
 
         if admission_id and db_path and all(step.ok for step in steps):
-            restore_command = [
-                sys.executable,
-                str(SCRIPT_DIR / "restore_drill.py"),
-                "--backup-dir",
-                str(baza_dir / "backups" / "valid"),
-                "--report-dir",
-                str(baza_dir / "backup_health" / "reports"),
-                "--restore-root",
-                str(baza_dir / "backup_health" / "restore_drills"),
-                "--max-files",
-                "20",
-                "--cleanup-restored",
-            ]
-            steps.append(
-                _run_subprocess(
-                    "restore_drill",
-                    restore_command,
-                    env=env,
-                    timeout_sec=90.0,
-                    validate=_validate_restore_drill,
-                )
-            )
+            backup = _create_backup_step(baza_dir, db_path)
+            steps.append(backup)
+            if backup.ok:
+                steps.append(_restore_step(baza_dir, env, backup.payload))
     finally:
         keep_temp = bool(args.keep_temp)
         if not keep_temp:

@@ -1,5 +1,6 @@
 {
   "core": [
+    "tests/test_acceptance_runners.py",
     "tests/test_public_release_docs.py",
     "tests/test_public_release_github.py",
     "tests/test_public_release_bot.py",

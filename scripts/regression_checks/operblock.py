@@ -2663,14 +2663,15 @@ def _check_operblock_offline_acceptance_runner_rc_scenarios(temp_root: str) -> t
         "initial_network_missing",
         "migration",
         "migration_non_rao_department",
-        "active_blocks_migration",
-        "table_conflict",
-        "protocol_conflict",
+        "active_allows_closed_export",
+        "same_table_different_cases",
+        "duplicate_protocol_numbers",
         "cancelled_excluded",
         "runtime_drop_same_case",
         "precommit_journal_runtime_drop",
         "unconfirmed_write_not_marked_saved",
         "retention",
+        "retention_archive_changed",
         "retention_preserves_unverified",
     )
     missing = [name for name in required if name not in source]
