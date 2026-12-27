@@ -1,5 +1,6 @@
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -76,7 +77,6 @@ def test_minimized_doctor_checks_midnight_on_access_and_stops_on_outage(shell, m
 @pytest.mark.parametrize("already_queued", [False, True])
 def test_nurse_outage_reports_rejected_intake_and_continues_exit(shell, tmp_path, monkeypatch, already_queued):
     import sqlite3
-    from concurrent.futures import ThreadPoolExecutor
     from contextlib import closing
     from datetime import datetime
     from PySide6.QtTest import QTest
@@ -1716,7 +1716,6 @@ def test_control_directory_probe_is_off_gui_and_existing_watch_is_reused(shell, 
     monkeypatch.setattr(shell, "_async", lambda *args: calls.append(args))
     shell._access_received(state("open", 0))
     assert not probes
-    from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(1) as pool:
         for _ in range(2):
             shell.refresh_access()

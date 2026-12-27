@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""
+r"""
 Benchmark for doctor orders sheet click latency.
 
 Measures:

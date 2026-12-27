@@ -1,12 +1,14 @@
 # Проверки RemCard
 
 GitHub Actions и локальный запуск используют `scripts/run_ci_checks.py`.
-Python 3.12.10 и зависимости из `requirements.txt` должны совпадать с CI.
-Для отдельного локального окружения:
+CPython 3.15.3 x64 (GIL) и зависимости из `requirements.txt` должны совпадать с CI.
+На каждом ПК создайте отдельное окружение в чистом каталоге проекта.
+Копировать `.venv` между компьютерами не нужно.
 
 ```powershell
-python -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
 .\.venv\Scripts\python.exe scripts/run_ci_checks.py core
 .\.venv\Scripts\python.exe scripts/run_ci_checks.py ui
 .\.venv\Scripts\python.exe scripts/run_ci_checks.py quality

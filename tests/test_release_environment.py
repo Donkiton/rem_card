@@ -7,8 +7,16 @@ from scripts import release_environment as environment
 
 
 def test_build_rejects_old_python(monkeypatch):
-    monkeypatch.setattr(environment.platform, "python_version", lambda: "3.11.9")
-    with pytest.raises(RuntimeError, match="CPython 3.12.10"):
+    monkeypatch.setattr(environment.platform, "python_version", lambda: "3.12.10")
+    with pytest.raises(RuntimeError, match=r"CPython 3\.15\.3"):
+        environment.require_build_python()
+
+
+@pytest.mark.parametrize("target, free_threaded", [("win32", 0), ("win-arm64", 0), ("win-amd64", 1)])
+def test_build_rejects_wrong_architecture_or_free_threaded_python(monkeypatch, target, free_threaded):
+    monkeypatch.setattr(environment.sysconfig, "get_platform", lambda: target)
+    monkeypatch.setattr(environment.sysconfig, "get_config_var", lambda name: free_threaded)
+    with pytest.raises(RuntimeError, match="Windows x64 со стандартным GIL"):
         environment.require_build_python()
 
 
@@ -55,14 +63,14 @@ def test_bundled_versions_are_inspected_without_executing_modules(tmp_path, monk
 
     sources = {
         "pandas._version_meson": '__version__="3.0.6"\nraise RuntimeError("must not execute")',
-        "numpy.version": 'version="2.4.6"',
+        "numpy.version": 'version="2.5.5"',
         "PySide6": '__version__="6.12.0"',
     }
     archive = SimpleNamespace(extract=lambda name: compile(sources[name], name, "exec"))
     monkeypatch.setattr(readers, "CArchiveReader", lambda _path: SimpleNamespace(
         open_embedded_archive=lambda name: archive,
     ))
-    expected = {"pandas": "3.1.0", "numpy": "2.4.6", "pyside6": "6.12.0"}
+    expected = {"pandas": "3.1.0", "numpy": "2.5.5", "pyside6": "6.12.0"}
     with pytest.raises(RuntimeError, match="упакован pandas 3.0.6"):
         environment.verify_bundled_runtime_versions(tmp_path / "RemCard.exe", expected)
     expected["pandas"] = "3.0.6"

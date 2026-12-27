@@ -7,6 +7,7 @@ from importlib import metadata
 from pathlib import Path
 import platform
 import sys
+import sysconfig
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -18,6 +19,9 @@ def require_build_python() -> None:
     required = pin.read_text(encoding="ascii").strip()
     if platform.python_implementation() != "CPython" or platform.python_version() != required:
         raise RuntimeError(f"Для сборки нужен CPython {required}. Запущен {platform.python_version()}.")
+    target = sysconfig.get_platform()
+    if (target.startswith("win") and target != "win-amd64") or sysconfig.get_config_var("Py_GIL_DISABLED"):
+        raise RuntimeError(f"Для сборки нужен CPython {required} для Windows x64 со стандартным GIL.")
 
 
 def validate_build_environment(root: Path) -> dict:

@@ -16,12 +16,12 @@
 
 ## ソースからのクイックスタート
 
-開発と検証は、<strong>WindowsとPython 3.12.10</strong>で行っています。GitとPythonが必要です。`.env`ファイルは不要です。
+開発と検証は、<strong>WindowsとCPython 3.15.3 x64 (GIL)</strong>で行っています。GitとPythonが必要です。`.env`ファイルは不要です。
 
 ```powershell
 git clone https://github.com/Donkiton/rem_card.git
 cd rem_card
-py -3.12 -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
