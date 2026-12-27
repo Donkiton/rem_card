@@ -1296,10 +1296,11 @@ class _ExitGuard:
 
 
 def _wait_for(predicate):
-    from PySide6.QtTest import QTest
     deadline = time.monotonic() + 3
     while not predicate() and time.monotonic() < deadline:
-        QTest.qWait(10)
+        QApplication.processEvents()
+        # Отдаём GIL фоновому потоку, пока идёт сверка с ограничением по времени.
+        time.sleep(0.01)
     assert predicate()
 
 
