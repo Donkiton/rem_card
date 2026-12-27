@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -79,6 +80,9 @@ def test_legacy_default_folder_name_is_confined_to_dev_default_constant():
     tracked = subprocess.check_output(
         ["git", "ls-files"],
         cwd=PROJECT_DIR,
+        # On Windows patch.dict can drop empty Git config values from the
+        # native environment while os.environ still has the complete pairs.
+        env=dict(os.environ),
         text=True,
         encoding="utf-8",
     ).splitlines()

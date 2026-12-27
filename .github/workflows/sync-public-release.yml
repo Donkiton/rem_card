@@ -38,7 +38,7 @@ jobs:
       - name: Настроить Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: '3.11'
+          python-version-file: ".python-version"
       - name: Настроить Node.js для автономного генератора сайта
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:

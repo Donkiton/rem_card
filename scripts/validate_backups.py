@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""
+r"""
 Regular backup validation script for RemCard/Journal SQLite backups.
 
 Usage examples:

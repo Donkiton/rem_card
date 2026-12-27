@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -253,7 +254,6 @@ def test_daily_only_handles_log_tree_and_once_per_date(root):
 
 
 def test_two_clients_share_one_reservation_with_manual_and_cli(root, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     started, release = Event(), Event()

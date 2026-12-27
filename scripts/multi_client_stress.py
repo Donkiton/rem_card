@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""
+r"""
 Multi-client stress test for shared SQLite workflow.
 
 Scenario:

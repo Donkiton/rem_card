@@ -19,9 +19,9 @@ updates:
           - "minor"
           - "patch"
     ignore:
-      # Keep NumPy on the tested 2.4 series during the Python 3.12 transition.
+      # Keep NumPy on the tested 2.5 series during the Python 3.15 transition.
       - dependency-name: "numpy"
         versions:
-          - ">=2.5.0"
+          - ">=2.6.0"
     commit-message:
       prefix: "Обновить зависимость "
