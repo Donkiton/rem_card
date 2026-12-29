@@ -115,13 +115,13 @@ Netzwerktestumgebungen, Wiederherstellungsübungen sowie Notfall- und Offline-Mo
 ## Zur aktuellen Version
 
 <!-- remcard:release:start -->
-Übersicht zu **RemCard 5.1.20**, aktualisiert am **2026-11-13**. RemCard wurde vom Anästhesisten und Intensivmediziner Vadim Bityutsky entwickelt. Die gemeinsame Anwendung `RemCard.exe` bietet die Auswahl zwischen vier Rollen; das separate Programm `RemCardUpdater.exe` installiert vollständige Updates. Die Quellcodeversion steht in [`VERSION`](../../VERSION), die Zusammensetzung einer konkreten Ausgabe in deren Manifest.
+Übersicht zu **RemCard 5.3.2**, aktualisiert am **2026-12-29**. RemCard wurde vom Anästhesisten und Intensivmediziner Vadim Bityutsky entwickelt. Die gemeinsame Anwendung `RemCard.exe` bietet die Auswahl zwischen vier Rollen; das separate Programm `RemCardUpdater.exe` installiert vollständige Updates. Die Quellcodeversion steht in [`VERSION`](../../VERSION), die Zusammensetzung einer konkreten Ausgabe in deren Manifest.
 
 **Die Sprachumschaltung betrifft die Projektdokumentation.** Die Anwendungsoberfläche, die Screenshots und der überwiegende Teil der verlinkten ausführlichen Dokumentation sind weiterhin auf Russisch.
 
-[Windows-Installer 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe) · [Vollständiges ZIP-Paket 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip) · [SHA-256-Prüfsummen](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt)
+[Windows-Installer 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe) · [Vollständiges ZIP-Paket 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip) · [SHA-256-Prüfsummen](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt)
 
-Vollständige Änderungen und Update-Anforderungen: [Version 5.1.20](https://github.com/Donkiton/rem_card/releases/tag/v5.1.20).
+Vollständige Änderungen und Update-Anforderungen: [Version 5.3.2](https://github.com/Donkiton/rem_card/releases/tag/v5.3.2).
 <!-- remcard:release:end -->
 
 > [!WARNING]

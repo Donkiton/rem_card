@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Donkiton/rem_card/releases/tag/v5.1.20">v5.1.20</a> · Windows · CPython 3.15.3 x64 (GIL) · PySide6 · SQLite<br>
+  <a href="https://github.com/Donkiton/rem_card/releases/tag/v5.3.2">v5.3.2</a> · Windows · CPython 3.15.3 x64 (GIL) · PySide6 · SQLite<br>
   <a href="https://github.com/Donkiton/rem_card/releases">Релизы</a> ·
   <a href="#что-почитать">Документация</a> ·
   <a href="https://donkiton.github.io/rem_site/">Сайт</a> ·
@@ -73,14 +73,14 @@
 ## Начать работу
 
 <!-- remcard:release:start -->
-[Установщик Windows 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe) · [Полный ZIP 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip) · [SHA-256 файлов](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt)
+[Установщик Windows 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe) · [Полный ZIP 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip) · [SHA-256 файлов](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt)
 
-- Ограничено ожидание добавления и изменения пациента единым бюджетом 15 секунд без повторного выполнения записи с неизвестным результатом
-- Соединения после неудачного отката выводятся из использования, курсоры чтения закрываются явно
-- Добавлена ограниченная локальная диагностика состояния соединений и возможных владельцев блокировок без SQL и медицинских данных
-- Обновление без миграции схемы 29 и повышения минимальной версии клиента 5.1.15
+- Ежедневная копия создаётся после простоя и уступает клинической записи. Медленное копирование продолжается, пока есть прогресс
+- Настройки витальных показателей и данные наблюдения при трансфузии загружаются в фоне
+- Исправлено накопление дескрипторов монитора при обновлении групповой политики Windows
+- Отказы при проверке введённых данных отделены в журнале от технических ошибок
 
-Полные изменения и требования обновления: [релиз 5.1.20](https://github.com/Donkiton/rem_card/releases/tag/v5.1.20).
+Полные изменения и требования обновления: [релиз 5.3.2](https://github.com/Donkiton/rem_card/releases/tag/v5.3.2).
 <!-- remcard:release:end -->
 
 После установки запустите **`RemCard.exe`**. При использовании ZIP распакуйте всю папку поставки вместе с `_internal`.

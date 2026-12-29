@@ -117,11 +117,11 @@ Network test rigs, restore drills, emergency mode and offline mode read or modif
 The application interface, screenshots and linked technical documentation are primarily in Russian.
 
 <!-- remcard:release:start -->
-Overview of **RemCard 5.1.20**, updated **2026-11-13**. A single `RemCard.exe` opens a choice of four roles; the separate `RemCardUpdater.exe` installs full updates. The source version is recorded in [`VERSION`](../../VERSION), and each build's contents are recorded in its manifest.
+Overview of **RemCard 5.3.2**, updated **2026-12-29**. A single `RemCard.exe` opens a choice of four roles; the separate `RemCardUpdater.exe` installs full updates. The source version is recorded in [`VERSION`](../../VERSION), and each build's contents are recorded in its manifest.
 
-[Windows installer 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe) · [Full ZIP 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip) · [File SHA-256 checksums](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt)
+[Windows installer 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe) · [Full ZIP 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip) · [File SHA-256 checksums](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt)
 
-Read the full changes and upgrade requirements on the [release page 5.1.20](https://github.com/Donkiton/rem_card/releases/tag/v5.1.20).
+Read the full changes and upgrade requirements on the [release page 5.3.2](https://github.com/Donkiton/rem_card/releases/tag/v5.3.2).
 <!-- remcard:release:end -->
 
 > [!WARNING]

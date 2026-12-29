@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Donkiton/rem_card/releases/tag/v5.1.20">v5.1.20</a> · Windows · CPython 3.15.3 x64 (GIL) · PySide6 · SQLite<br>
+  <a href="https://github.com/Donkiton/rem_card/releases/tag/v5.3.2">v5.3.2</a> · Windows · CPython 3.15.3 x64 (GIL) · PySide6 · SQLite<br>
   <a href="https://github.com/Donkiton/rem_card/releases">リリース</a> ·
   <a href="#詳しく読む">ドキュメント</a> ·
   <a href="https://donkiton.github.io/rem_site/ja/">Webサイト</a> ·
@@ -73,9 +73,9 @@
 ## はじめに
 
 <!-- remcard:release:start -->
-[Windowsインストーラー 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe) · [完全版ZIP 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip) · [SHA-256チェックサム](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt)
+[Windowsインストーラー 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe) · [完全版ZIP 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip) · [SHA-256チェックサム](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt)
 
-変更点と更新要件の全文は[リリース 5.1.20](https://github.com/Donkiton/rem_card/releases/tag/v5.1.20)を確認してください。
+変更点と更新要件の全文は[リリース 5.3.2](https://github.com/Donkiton/rem_card/releases/tag/v5.3.2)を確認してください。
 <!-- remcard:release:end -->
 
 インストール後、**`RemCard.exe`** を起動してください。ZIPを使用する場合は、`_internal` を含む配布フォルダー一式を展開してください。

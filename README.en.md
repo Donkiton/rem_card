@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Donkiton/rem_card/releases/tag/v5.1.20">v5.1.20</a> · Windows · CPython 3.15.3 x64 (GIL) · PySide6 · SQLite<br>
+  <a href="https://github.com/Donkiton/rem_card/releases/tag/v5.3.2">v5.3.2</a> · Windows · CPython 3.15.3 x64 (GIL) · PySide6 · SQLite<br>
   <a href="https://github.com/Donkiton/rem_card/releases">Releases</a> ·
   <a href="#read-more">Documentation</a> ·
   <a href="https://donkiton.github.io/rem_site/en/">Website</a> ·
@@ -73,9 +73,9 @@ Orders, completion marks and fluid balance across the 08:00–08:00 shift.
 ## Get started
 
 <!-- remcard:release:start -->
-[Windows installer 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe) · [Full ZIP 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip) · [File SHA-256 checksums](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt)
+[Windows installer 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe) · [Full ZIP 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip) · [File SHA-256 checksums](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt)
 
-Read the full changes and upgrade requirements on the [release page 5.1.20](https://github.com/Donkiton/rem_card/releases/tag/v5.1.20).
+Read the full changes and upgrade requirements on the [release page 5.3.2](https://github.com/Donkiton/rem_card/releases/tag/v5.3.2).
 <!-- remcard:release:end -->
 
 After installation, launch **`RemCard.exe`**. If using the ZIP, extract the complete distribution folder, including `_internal`.

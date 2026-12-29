@@ -1,19 +1,19 @@
 {
-  "archive_url": "https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip",
+  "archive_url": "https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip",
   "changes": {
     "ru": [
-      "Ограничено ожидание добавления и изменения пациента единым бюджетом 15 секунд без повторного выполнения записи с неизвестным результатом",
-      "Соединения после неудачного отката выводятся из использования, курсоры чтения закрываются явно",
-      "Добавлена ограниченная локальная диагностика состояния соединений и возможных владельцев блокировок без SQL и медицинских данных",
-      "Обновление без миграции схемы 29 и повышения минимальной версии клиента 5.1.15"
+      "Ежедневная копия создаётся после простоя и уступает клинической записи. Медленное копирование продолжается, пока есть прогресс",
+      "Настройки витальных показателей и данные наблюдения при трансфузии загружаются в фоне",
+      "Исправлено накопление дескрипторов монитора при обновлении групповой политики Windows",
+      "Отказы при проверке введённых данных отделены в журнале от технических ошибок"
     ]
   },
-  "checksums_url": "https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt",
-  "installer_url": "https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe",
-  "published_at": "2026-11-13T08:48:07Z",
-  "release_url": "https://github.com/Donkiton/rem_card/releases/tag/v5.1.20",
+  "checksums_url": "https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt",
+  "installer_url": "https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe",
+  "published_at": "2026-12-29T23:15:35Z",
+  "release_url": "https://github.com/Donkiton/rem_card/releases/tag/v5.3.2",
   "schema_version": 1,
-  "source_commit": "ea50c02bbdb05f5c64c280817a7e406718629773",
-  "tag_name": "v5.1.20",
-  "version": "5.1.20"
+  "source_commit": "4346892bf613a6d3bfca2e1242b866085e913ecf",
+  "tag_name": "v5.3.2",
+  "version": "5.3.2"
 }
