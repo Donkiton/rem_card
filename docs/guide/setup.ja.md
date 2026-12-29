@@ -115,13 +115,13 @@ git diff --check
 ## 現行リリースについて
 
 <!-- remcard:release:start -->
-<strong>RemCard 5.1.20</strong>の概要。最終更新：<strong>2026-11-13</strong>。統合された`RemCard.exe`から4つの役割を選択でき、別プログラムの`RemCardUpdater.exe`が完全更新パッケージをインストールします。ソースのバージョン番号は[`VERSION`](../../VERSION)、各ビルドの構成はそのマニフェストに記載されています。
+<strong>RemCard 5.3.2</strong>の概要。最終更新：<strong>2026-12-29</strong>。統合された`RemCard.exe`から4つの役割を選択でき、別プログラムの`RemCardUpdater.exe`が完全更新パッケージをインストールします。ソースのバージョン番号は[`VERSION`](../../VERSION)、各ビルドの構成はそのマニフェストに記載されています。
 
 開発者は麻酔科・集中治療医のVadim Bityutskyです。現在のユーザーインターフェースとリンク先の詳細ドキュメントは主にロシア語です。READMEの翻訳は、アプリの画面やスクリーンショットが翻訳されていることを意味しません。
 
-[Windowsインストーラー 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe) · [完全版ZIP 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip) · [SHA-256チェックサム](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt)
+[Windowsインストーラー 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe) · [完全版ZIP 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip) · [SHA-256チェックサム](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt)
 
-変更点と更新要件の全文は[リリース 5.1.20](https://github.com/Donkiton/rem_card/releases/tag/v5.1.20)を確認してください。
+変更点と更新要件の全文は[リリース 5.3.2](https://github.com/Donkiton/rem_card/releases/tag/v5.3.2)を確認してください。
 <!-- remcard:release:end -->
 
 > [!WARNING]

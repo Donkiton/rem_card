@@ -115,13 +115,13 @@ git diff --check
 ## 当前版本说明
 
 <!-- remcard:release:start -->
-本页介绍 <strong>RemCard 5.1.20</strong>，更新于 <strong>2026-11-13</strong>。统一的 `RemCard.exe` 提供四种角色入口；独立的 `RemCardUpdater.exe` 用于安装完整更新。源码版本号见 [`VERSION`](../../VERSION)，具体构建的组成见其清单。
+本页介绍 <strong>RemCard 5.3.2</strong>，更新于 <strong>2026-12-29</strong>。统一的 `RemCard.exe` 提供四种角色入口；独立的 `RemCardUpdater.exe` 用于安装完整更新。源码版本号见 [`VERSION`](../../VERSION)，具体构建的组成见其清单。
 
 RemCard 由麻醉与重症医学医师 Vadim Bityutsky 开发。应用界面和链接中的详细文档目前主要为俄语。本文档的语言切换仅改变说明文字，不会翻译应用界面或截图。
 
-[Windows 安装程序 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard-Setup-5.1.20.exe) · [完整 ZIP 安装包 5.1.20](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/RemCard_5.1.20_full.zip) · [文件 SHA-256 校验值](https://github.com/Donkiton/rem_card/releases/download/v5.1.20/SHA256SUMS.txt)
+[Windows 安装程序 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard-Setup-5.3.2.exe) · [完整 ZIP 安装包 5.3.2](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/RemCard_5.3.2_full.zip) · [文件 SHA-256 校验值](https://github.com/Donkiton/rem_card/releases/download/v5.3.2/SHA256SUMS.txt)
 
-完整变更和更新要求见[版本 5.1.20 发布页](https://github.com/Donkiton/rem_card/releases/tag/v5.1.20)。
+完整变更和更新要求见[版本 5.3.2 发布页](https://github.com/Donkiton/rem_card/releases/tag/v5.3.2)。
 <!-- remcard:release:end -->
 
 > [!WARNING]
