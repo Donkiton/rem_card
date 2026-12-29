@@ -1,8 +1,21 @@
 import threading
 import time
+import weakref
 from typing import Any, Callable, ClassVar
 
 from PySide6.QtCore import QObject, Signal
+
+
+def connect_worker_finished(worker, callback, *args):
+    """Pass the original worker without keeping its Qt signal alive via its own slot."""
+    reference = weakref.ref(worker)
+
+    def finished():
+        current = reference()
+        if current is not None:
+            callback(*args, current)
+
+    worker.finished.connect(finished)
 
 
 class AsyncCallThread(QObject):
@@ -11,6 +24,7 @@ class AsyncCallThread(QObject):
     finished = Signal()
     _keepalive_lock: ClassVar[threading.Lock] = threading.Lock()
     _keepalive_threads: ClassVar[set] = set()
+    _instances: ClassVar[weakref.WeakSet] = weakref.WeakSet()
 
     def __init__(self, fn: Callable[..., Any], /, *args, parent=None,
                  result_disposer: Callable[[Any], None] | None = None, **kwargs):
@@ -27,6 +41,7 @@ class AsyncCallThread(QObject):
         self._thread: threading.Thread | None = None
         self._running = False
         self._cancel_requested = threading.Event()
+        self._instances.add(self)
 
     def start(self, priority=None):
         del priority

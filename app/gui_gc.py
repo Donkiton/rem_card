@@ -129,6 +129,17 @@ class GuiGarbageCollector(QObject):
             self._log("error", "unexpected_worker_collection",
                       generation=info.get("generation"), automatic_gc=gc.isenabled(), stack=stack)
 
+    @staticmethod
+    def _post_gc_sample():
+        sample = process_sample()
+        try:
+            from rem_card.ui.shared.async_call import AsyncCallThread
+            sample.update(async_workers_alive=len(AsyncCallThread._instances),
+                          async_workers_pending=len(AsyncCallThread._keepalive_threads))
+        except Exception:
+            pass
+        return sample
+
     def _window_classes(self):
         try:
             classes = Counter(type(widget).__name__ for widget in self._application.topLevelWidgets())
@@ -301,11 +312,11 @@ class GuiGarbageCollector(QObject):
                           sequence=sequence, generation=generation, reason=reason,
                           collected=collected, uncollectable=len(gc.garbage),
                           elapsed_ms=elapsed_ms, count_before=count_before, count_after=gc.get_count(),
-                          windows=self._window_classes(), process=process_sample() if generation == 2 else None)
+                          windows=self._window_classes(), process=self._post_gc_sample() if generation == 2 else None)
             else:
                 if generation == 2:
                     self._summary_full_gc = dict(sequence=sequence, elapsed_ms=elapsed_ms, at=time.monotonic(),
-                                                 process=process_sample(), windows=self._window_classes())
+                                                 process=self._post_gc_sample(), windows=self._window_classes())
                 self._summary_generations[generation] += 1
                 self._summary_elapsed_ms += elapsed_ms
                 self._summary_max_ms = max(self._summary_max_ms, elapsed_ms)

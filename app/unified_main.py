@@ -251,7 +251,7 @@ def _run_gui(app, args):
             from rem_card.app.unified_preflight import attach_startup_request, build_startup_request
 
             window = UnifiedWindow()
-            from rem_card.app.exit_watchdog import ExitWatchdog
+            from rem_card.app.exit_watchdog import ExitWatchdog, record_exit_stage, record_quit_signal
             from rem_card.app.runtime_paths import get_runtime_logs_dir
             window._exit_guard = ExitWatchdog(diagnostic_dir=get_runtime_logs_dir(), instance=closing_instance)
             startup_request = build_startup_request(
@@ -263,7 +263,12 @@ def _run_gui(app, args):
             _connect_single_instance_requests(server, window, Qt, QTimer, logger)
             window.show()
             QTimer.singleShot(0, window.initialize)
-            session["exit_code"] = app.exec()
+            app.aboutToQuit.connect(record_quit_signal)
+            try:
+                session["exit_code"] = app.exec()
+                record_exit_stage("exec_returned", exit_code=session["exit_code"])
+            finally:
+                app.aboutToQuit.disconnect(record_quit_signal)
     finally:
         if listening:
             server.close()

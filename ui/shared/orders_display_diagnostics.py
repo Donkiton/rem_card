@@ -3,6 +3,7 @@ import time
 
 from PySide6.QtCore import QEvent, QObject, QTimer
 
+from rem_card.app.clinical_timing import mark_snapshot
 from rem_card.app.local_metrics import record_metric
 from rem_card.ui.shared.loading_overlay import hide_app_loading, show_app_loading
 
@@ -111,6 +112,9 @@ def finish_if_orders_already_visible(widget):
 
 
 def observe_visible_orders_snapshot(widget, snapshot, *, role, change_cursor, applied=True):
+    if applied:
+        mark_snapshot(widget, "snapshot", getattr(widget, "_active_request_generation", None), change_cursor,
+                      requested_at=getattr(widget, "_active_request_started_monotonic", None))
     if not getattr(widget, "isVisible", lambda: False)():
         return
     trace_id = snapshot.get("load_trace_id")

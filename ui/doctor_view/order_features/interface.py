@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QVBoxLayout
 from PySide6.QtWidgets import QWidget
 from datetime import datetime
 from datetime import timedelta
+from rem_card.app.clinical_timing import mark_requested
 from rem_card.app.local_metrics import record_metric
 from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import OrderDTO
@@ -467,6 +468,7 @@ class OrdersInterfaceMixin:
             next_mark = NURSE_MARK_EXECUTED
             operation = clinical_write(service, set_method, admin_id, next_mark, expected_version=expected_version, marked_at=datetime.now())
 
+        mark_requested(operation, self, "doctor_table", expected_version)
         click_seq = self._next_orders_click_seq()
         logger.info(
             "[OrdersClick] click_accept role=doctor_mark seq=%s admission_id=%s row=%s col=%s admin_id=%s old_mark=%s next_mark=%s",

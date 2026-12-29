@@ -9,7 +9,7 @@ from .order_mark_state import OrderMarkState
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from rem_card.app.logger import logger
-from rem_card.app.clinical_timing import requested
+from rem_card.app.clinical_timing import mark_requested, mark_snapshot, requested
 from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED
 from rem_card.services import persistent_snapshot_cache
@@ -140,6 +140,7 @@ class CurrentNurseOrdersWidget(QWidget):
             persistent_snapshot_cache.delete_snapshot("current_orders", key)
             return False
         self._snapshot_cache.move_to_end(key)
+        mark_snapshot(self, "cache", None, snapshot.get("version"))
         self._all_data = self._mark_state.reconcile(snapshot.get("data") or [])
         self._schedule_pending_mark_timeout()
         self._render_from_cache()
@@ -251,6 +252,7 @@ class CurrentNurseOrdersWidget(QWidget):
         self._refresh_generation += 1
         self._refresh_request = {
             "generation": self._refresh_generation,
+            "requested_at": time.monotonic(),
             "service": self.service,
             "admission_id": int(self.admission_id),
             "shift_date": self._normalize_shift_date(self.shift_date),
@@ -344,6 +346,8 @@ class CurrentNurseOrdersWidget(QWidget):
             return
         all_data = self._mark_state.reconcile(result.get("data") or [])
         self._store_snapshot_cache(all_data, version=int(result.get("version") or 0))
+        mark_snapshot(self, "snapshot", request.get("generation"), result.get("version"),
+                      requested_at=request.get("requested_at"))
         self._all_data = all_data
         self._schedule_pending_mark_timeout()
         self._render_from_cache()
@@ -695,6 +699,7 @@ class CurrentNurseOrdersWidget(QWidget):
             description = f"lab_order_complete_panel:{lab_order_id}"
         else:
             operation = clinical_write(service, "set_nurse_order_mark", admin_id, mark, expected_version=version, marked_at=datetime.now())
+            mark_requested(operation, self, "panel", version)
             description = f"nurse_order_panel_mark:{admin_id}"
 
         requested(operation, mark_started)

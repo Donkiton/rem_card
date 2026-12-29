@@ -1252,3 +1252,47 @@ def test_balance_queue_retries_real_rollback_without_double_add(tmp_path, monkey
             assert central.execute("SELECT operation_id FROM runtime_write_receipts").fetchall() == [(command.operation_id,)]
             assert central.execute("SELECT count(*) FROM medical_audit_log WHERE table_name='fluids'").fetchone() == (2,)
             assert central.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("role,source", [("doctor", "doctor_table"), ("nurse", "nurse_table")])
+def test_stale_mark_records_displayed_and_central_version_without_replay(client, tmp_path, monkeypatch, role, source):
+    from rem_card.app.clinical_timing import mark_requested, mark_snapshot
+    from rem_card.services import data_service
+
+    db, start, _ = client
+    writer = start(role=role)
+    _seed_mark_fixture(db, writer)
+    db.runtime_context = SimpleNamespace(mode="network")
+    data = DataService(db, monitor_enabled=False)
+    events = []
+    monkeypatch.setattr(data_service, "record_metric", lambda name, value, **kw: events.append((name, kw)))
+    path = tmp_path / "queued.db"
+    try:
+        data.configure_clinical_writes(writer.facade, role, journal_path=path)
+        view = SimpleNamespace()
+        mark_snapshot(view, "snapshot", 3, 10)
+        command = clinical_write(writer.facade, f"set_{role}_order_mark", 15, "nurse_executed",
+                                 expected_version=0, marked_at=datetime.now())
+        mark_requested(command, view, source, 0)
+        # Another connection commits between display and the queued command.
+        with closing(sqlite3.connect(db.db_path)) as central, central:
+            central.execute("UPDATE administrations SET version=1, comment='private' WHERE id=15")
+        done = threading.Event()
+        assert data.enqueue_write("order_mark:15", command, on_settled=lambda *_: done.set())
+        assert done.wait(5)
+        event, = [e for name, e in events if name == "accepted_write_outcome" and e["result"] == "failed"]
+        assert event["clinical_operation_id"] == command.operation_id
+        assert event["mark_source"] == source and event["snapshot_generation"] == 3
+        assert event["displayed_version"] == event["expected_version"] == 0
+        assert event["actual_version"] == 1 and event["conflict_reason"] == "displayed_version_changed"
+        assert "private" not in repr(event) and "nurse_executed" not in repr(event)
+        record, = data._clinical_writes.recover()
+        assert record["state"] == "conflict" and not record["retryable"]
+        assert data.discard_recovered_clinical_write(command.operation_id)
+        data.configure_clinical_writes(writer.facade, role, journal_path=path)
+        assert not data._clinical_writes.recover()
+        assert db.state()[1] == 0
+        with closing(sqlite3.connect(db.db_path)) as central:
+            assert central.execute("SELECT version, comment FROM administrations").fetchall() == [(1, "private")]
+    finally:
+        assert data.shutdown(application_exit=True)

@@ -82,7 +82,15 @@ def test_main_initializes_diagnostics_before_window_only_for_primary_instance(tm
     monkeypatch.setenv("REMCARD_CRASH_OUTBOX_DIR", str(tmp_path))
     monkeypatch.setattr(unified_main.multiprocessing, "freeze_support", lambda: None)
     app = Mock()
-    app.exec.return_value = 0
+    from rem_card.app import exit_watchdog
+    stages = []
+    monkeypatch.setattr(exit_watchdog, "record_exit_stage", lambda phase, **fields: stages.append(phase))
+
+    def run_loop():
+        app.aboutToQuit.connect.call_args.args[0]()
+        return 0
+
+    app.exec.side_effect = run_loop
     monkeypatch.setattr(QtWidgets.QApplication, "instance", lambda: app)
     monkeypatch.setattr(QtCore.QTimer, "singleShot", lambda *args: None)
     monkeypatch.setattr(QLocalServer, "removeServer", lambda *args: True)
@@ -105,6 +113,7 @@ def test_main_initializes_diagnostics_before_window_only_for_primary_instance(tm
     assert gc_steps == ["disabled", "installed", "closed"]
     assert created == ([True] if acquired else [])
     assert app.exec.call_count == int(acquired)
+    assert stages == (["about_to_quit", "exec_returned"] if acquired else [])
     assert not crash_reports.current_crash_session_id()
     assert not list((tmp_path / "sessions").glob("*.json"))
 

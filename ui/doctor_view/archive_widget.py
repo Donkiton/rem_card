@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
                              QPushButton, QLabel, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
                              QButtonGroup, QComboBox, QStackedWidget)
 from rem_card.app.logger import logger
-from rem_card.ui.shared.async_call import AsyncCallThread
+from rem_card.ui.shared.async_call import AsyncCallThread, connect_worker_finished
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.shared.archive_date_edit import ArchiveDateEdit
 from rem_card.ui.shared.loading_overlay import LoadingSpinner
@@ -410,7 +410,7 @@ class ArchiveWidget(QWidget):
         self._load_worker = worker
         worker.succeeded.connect(lambda payload, token=load_token, source_mode=mode: self._apply_loaded_records(token, source_mode, payload))
         worker.failed.connect(lambda exc, token=load_token, source_mode=mode: self._on_load_failed(exc, token, source_mode))
-        worker.finished.connect(lambda: self._on_load_finished(worker))
+        connect_worker_finished(worker, self._on_load_finished)
         worker.start()
 
     def _show_load_status(self, message: str, *, loading: bool):

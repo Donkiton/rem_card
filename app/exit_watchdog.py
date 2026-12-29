@@ -16,6 +16,20 @@ _DIAGNOSTIC_WAIT_SEC = 0.1
 _PUBLISH_RETRY_SEC = 0.2
 
 
+def record_exit_stage(stage, **fields):
+    """Sparse process samples, including Qt notifications that may precede a cancelled exit."""
+    try:
+        from rem_card.app.incident_diagnostics import process_sample
+        from rem_card.app.local_metrics import record_metric
+        record_metric("application_exit_stage", 1, stage=stage, **process_sample(), **fields)
+    except Exception:
+        pass
+
+
+def record_quit_signal():
+    record_exit_stage("about_to_quit")
+
+
 @dataclass(slots=True)
 class _ArmSession:
     generation: int

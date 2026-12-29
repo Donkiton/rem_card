@@ -109,6 +109,7 @@ def test_worker_allocations_leave_calendar_cycle_for_real_gui_timer(platform):
         assert controller._callback not in gc.callbacks
         assert any('phase=begin' in line and 'sequence' in line for line in records), records
         assert any('phase=summary' in line and 'elapsed_ms' in line for line in records)
+        assert any('async_workers_alive' in line and 'async_workers_pending' in line for line in records)
         assert any('phase=installed' in line and 'pyside' in line for line in records)
         assert not any('unexpected_worker' in line for line in records)
         gc.callbacks.remove(observe)

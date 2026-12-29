@@ -282,3 +282,74 @@ def test_blocked_replica_read_is_interrupted_after_local_write_grace(tmp_path, m
     with pytest.raises(worker.LocalReplicaWriterBusy):
         client.sync(local_state=None, temp_db_path=str(tmp_path / "snapshot.db"))
     assert len(stopped) == 1 and 1.5 <= stopped[0] < 2.0
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_replica_timeout_pairs_wait_and_cleanup_without_paths(tmp_path, monkeypatch, stopped):
+    from types import SimpleNamespace
+    from rem_card.app import local_metrics
+
+    events = []
+    client = worker.LocalReplicaWorkerClient(central_db_path=str(tmp_path / "central.db"))
+    clock = [1.0]
+
+    def poll(timeout):
+        clock[0] += timeout
+        return clock[0] < 1.25
+
+    def stop():
+        clock[0] += 0.125
+        client._fenced = not stopped
+        return stopped
+
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(client, "_ensure_started", lambda: None)
+    monkeypatch.setattr(client, "_terminate", stop)
+    monkeypatch.setattr(local_metrics, "record_metric", lambda name, value, **kw: events.append((name, value, kw)))
+    client._pipe = SimpleNamespace(send=lambda _: None, poll=poll,
+                                   recv=lambda: {"progress": "delta_collect"})
+    client._process = SimpleNamespace(pid=42)
+    with pytest.raises(worker.LocalReplicaWorkerTimeout):
+        client.sync(local_state=None, temp_db_path=str(tmp_path / "snapshot.db"), timeout_sec=1)
+    wait, cleanup = [row for row in events if row[0].startswith("replica_worker_")]
+    assert wait[2]["sync_id"] == cleanup[2]["sync_id"]
+    assert wait[2]["stage"] == "delta_collect"
+    assert wait[2]["stage_wait_ms"] == pytest.approx((1 - worker.WORKER_POLL_SLICE_SEC) * 1000)
+    assert cleanup[1] == 125 and cleanup[2]["completed"] is stopped and cleanup[2]["fenced"] is not stopped
+    assert str(tmp_path) not in repr(events)
+
+
+@pytest.mark.parametrize("stage", ["worker_stop", "lock_cleanup", "temp_cleanup"])
+def test_blocked_worker_restart_reports_outstanding_cleanup(tmp_path, monkeypatch, stage):
+    client = worker.LocalReplicaWorkerClient(central_db_path=str(tmp_path / "central.db"))
+    client._fenced = stage == "worker_stop"
+    client._cleanup_required_pid = 42 if stage == "lock_cleanup" else None
+    client._active_temp_path = str(tmp_path / "private.db") if stage == "temp_cleanup" else ""
+    monkeypatch.setattr(client, "_terminate_locked", lambda: False)
+    with pytest.raises(worker.LocalReplicaWorkerError) as caught:
+        client._ensure_started()
+    assert caught.value.stage == stage
+
+
+def test_close_reaps_previous_cleanup_within_remaining_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    client = worker.LocalReplicaWorkerClient(central_db_path=str(tmp_path / "central.db"))
+    # First close exhausted its budget after receiving the cleanup reply.
+    # Windows still exposes the exiting child as alive until the next wait.
+    from rem_card.app import local_metrics
+    waits = []
+    pending = []
+    monkeypatch.setattr(local_metrics, "record_metric", lambda name, value, **kw: pending.append((name, kw)))
+
+    def join(timeout):
+        waits.append(timeout)
+
+    client._cleanup_process = SimpleNamespace(is_alive=lambda: not waits, join=join, close=lambda: None)
+    client._cleanup_required_pid = client._cleanup_completed_pid = 42
+    monkeypatch.setattr(worker.multiprocessing, "get_context", lambda *_: pytest.fail("overlapping cleanup"))
+    assert not client.close(timeout_sec=0)
+    assert waits == []
+    assert pending == [("replica_worker_close_pending_ms", {"stage": "lock_cleanup"})]
+    assert client.close(timeout_sec=0.1)
+    assert len(waits) == 1 and 0 < waits[0] <= 0.1
+    assert client._cleanup_process is client._cleanup_required_pid is None

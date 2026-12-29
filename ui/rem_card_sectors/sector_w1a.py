@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel, QFrame, QScrollArea, QSizePolicy, QWidget, QVBoxLayout
 
 from rem_card.app.logger import logger
-from rem_card.app.clinical_timing import requested
+from rem_card.app.clinical_timing import mark_requested, mark_snapshot, requested
 from rem_card.services.clinical_write import clinical_write
 from rem_card.services.order_domain_service import NURSE_MARK_EXECUTED, NURSE_MARK_NOT_EXECUTED
 from rem_card.ui.shared.async_call import AsyncCallThread
@@ -90,6 +90,7 @@ class SectorW1a(BaseSectorWidget):
         self._group_pin_rerun_requested = False
         self._last_render_signature = None
         self._refresh_apply_count = 0
+        self._snapshot_sequence = 0
 
         self._time_timer = QTimer(self)
         self._time_timer.setSingleShot(True)
@@ -204,7 +205,7 @@ class SectorW1a(BaseSectorWidget):
     def set_service(self, service):
         if self.service is service:
             return
-        self._clear_pending_marks()
+        self._sleep_display_disabled()
         self.service = service
         if self._display_enabled:
             self.refresh_data(force=True)
@@ -230,6 +231,8 @@ class SectorW1a(BaseSectorWidget):
             return True
 
     def _sleep_display_disabled(self):
+        self._snapshot_sequence += 1
+        self._last_change_id = 0
         self._time_timer.stop()
         self._refresh_timer.stop()
         self._refresh_pending = False
@@ -285,7 +288,14 @@ class SectorW1a(BaseSectorWidget):
         if not callable(loader):
             return
 
-        worker = AsyncCallThread(loader, datetime.now())
+        self._snapshot_sequence += 1
+        sequence = self._snapshot_sequence
+        requested_at = time.monotonic()
+
+        def load(shift_date):
+            return dict(loader(shift_date) or {}, request_sequence=sequence, requested_at=requested_at)
+
+        worker = AsyncCallThread(load, datetime.now())
         self._refresh_worker = worker
         worker.succeeded.connect(self._apply_snapshot)
         worker.failed.connect(self._on_refresh_failed)
@@ -329,8 +339,19 @@ class SectorW1a(BaseSectorWidget):
         sender = self.sender()
         if sender is not None and sender is not self._refresh_worker:
             return
+        # A queued resize callback can run after a newer direct delivery or
+        # after a service switch. The original Qt sender is then unavailable.
+        sequence = (snapshot or {}).get("request_sequence")
+        if sequence is None:
+            self._snapshot_sequence += 1
+            sequence = self._snapshot_sequence
+        self._present_snapshot(snapshot, sequence)
+
+    def _present_snapshot(self, snapshot, sequence):
+        if self._is_shutting_down or not self._display_enabled or sequence != self._snapshot_sequence:
+            return
         from rem_card.ui.shared.window_transition import defer_transition_update
-        if defer_transition_update(self, 'orders', lambda: self._apply_snapshot(snapshot)):
+        if defer_transition_update(self, 'orders', lambda: self._present_snapshot(snapshot, sequence)):
             return
         self._refresh_apply_count += 1
         snapshot = dict(snapshot or {})
@@ -341,6 +362,7 @@ class SectorW1a(BaseSectorWidget):
             self._schedule_next_time_tick()
             return
 
+        mark_snapshot(self, "snapshot", sequence, snapshot.get("change_id"), requested_at=snapshot.get("requested_at"))
         self._last_content_hash = content_hash or self._last_content_hash
         self._all_data = self._mark_state.reconcile(snapshot.get("rows") or [])
         self._schedule_pending_mark_timeout()
@@ -810,6 +832,7 @@ class SectorW1a(BaseSectorWidget):
             description = f"lab_order_complete_panel:w1a:{lab_order_id}"
         else:
             operation = clinical_write(service, "set_nurse_order_mark", admin_id, mark, expected_version=version, marked_at=datetime.now())
+            mark_requested(operation, self, "w1a", version)
             description = f"nurse_order_panel_mark:w1a:{admin_id}"
 
         requested(operation, mark_started)

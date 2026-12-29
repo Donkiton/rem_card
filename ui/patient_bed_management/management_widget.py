@@ -21,7 +21,7 @@ from rem_card.ui.patient_bed_management.bed_labels import is_recovery_bed
 from rem_card.ui.patient_bed_management.bed_widget import BedWidget
 from rem_card.ui.patient_bed_management.patient_form import PatientForm
 from rem_card.ui.patient_bed_management.side_patient_card import SidePatientCard
-from rem_card.ui.shared.async_call import AsyncCallThread
+from rem_card.ui.shared.async_call import AsyncCallThread, connect_worker_finished
 from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.styles.theme import (
     STYLE_PATIENT_BED_HEADER,
@@ -515,7 +515,7 @@ class PatientBedManagementWidget(QWidget):
         self._refresh_worker = worker
         worker.succeeded.connect(self._apply_bed_status_rows)
         worker.failed.connect(self._on_bed_status_refresh_failed)
-        worker.finished.connect(lambda: self._on_bed_status_refresh_finished(worker))
+        connect_worker_finished(worker, self._on_bed_status_refresh_finished)
         worker.start()
 
     def _load_bed_status_rows(self):
