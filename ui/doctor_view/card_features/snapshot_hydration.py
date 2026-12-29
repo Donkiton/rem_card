@@ -499,8 +499,9 @@ class DoctorSnapshotHydrationMixin:
         previous_snapshot = self._card_snapshot_cache or {}
         snapshot = self._balance_snapshot_sync.merge_card_snapshot(snapshot)
         snapshot_signature = self._card_snapshot_apply_signature(snapshot)
+        awaiting_input = getattr(getattr(self, "vitals_input", None), "awaiting_vitals_snapshot", False)
         if (
-            snapshot_signature is not None
+            not awaiting_input and snapshot_signature is not None
             and snapshot_signature == self._last_applied_card_snapshot_signature
         ):
             self._card_snapshot_cache = snapshot
@@ -519,7 +520,7 @@ class DoctorSnapshotHydrationMixin:
                 snapshot.get("version"),
             )
             return
-        if not request.get("from_cache") and self._same_card_snapshot_load(previous_snapshot, snapshot):
+        if not awaiting_input and not request.get("from_cache") and self._same_card_snapshot_load(previous_snapshot, snapshot):
             logger.info(
                 "DoctorRemCardWidget skipped unchanged cached snapshot admission_id=%s scope=%s version=%s",
                 request.get("admission_id"),

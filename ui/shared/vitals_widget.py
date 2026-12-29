@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QGridLayout, QLabel, QApplication,
                              QLineEdit, QPushButton, QHBoxLayout)
 from .custom_message_box import CustomMessageBox
+from .async_call import AsyncCallThread
 from .clinical_write_dialog import refresh_clinical_write_context, show_clinical_write_failure
 from PySide6.QtCore import QEvent, QLocale, QSize, Signal, Qt
 from PySide6.QtGui import QIntValidator, QDoubleValidator, QIcon
@@ -33,14 +34,25 @@ class VitalsWidget(QWidget):
     vital_changed = Signal(object)
 
     @property
+    def service(self):
+        return self._service
+
+    @service.setter
+    def service(self, value):
+        if self._service is not value:
+            self._service = value
+            self._invalidate_context()
+
+    @property
     def admission_id(self):
         return self._admission_id
 
     @admission_id.setter
     def admission_id(self, value):
-        if value != getattr(self, "_admission_id", None):
-            self._context_generation = getattr(self, "_context_generation", 0) + 1
+        changed = value != getattr(self, "_admission_id", None)
         self._admission_id = value
+        if changed:
+            self._invalidate_context()
 
     @property
     def shift_date(self):
@@ -48,9 +60,25 @@ class VitalsWidget(QWidget):
 
     @shift_date.setter
     def shift_date(self, value):
-        if value != getattr(self, "_shift_date", None):
-            self._context_generation = getattr(self, "_context_generation", 0) + 1
+        previous = self._shift_date
         self._shift_date = value
+        if previous == value:
+            return
+        previous_key = self._make_time_context_key(self.admission_id, previous)
+        if previous_key != self._make_time_context_key(self.admission_id, value):
+            self._invalidate_context()
+        elif self._forced_settings is None and previous.date() != value.date():
+            # Настройки привязаны к календарной дате, черновик — к смене 08:00–08:00.
+            self.mark_dirty()
+
+    def _invalidate_context(self):
+        self._context_generation += 1
+        if self._forced_settings is None:
+            self.mark_dirty()
+            self.patient = None
+            self._time_manually_edited = False
+            for field in (self.sys, self.dia, self.pulse, self.temp, self.spo2, self.rr, self.cvp):
+                field.clear()
 
     def __init__(
         self,
@@ -60,6 +88,7 @@ class VitalsWidget(QWidget):
         parent=None,
         *,
         forced_settings: dict | None = None,
+        snapshot_managed: bool = False,
         allow_inactive_status_input: bool = False,
         force_vital_status: bool = False,
         allow_future_input: bool = False,
@@ -67,9 +96,12 @@ class VitalsWidget(QWidget):
         time_quick_actions=None,
     ):
         super().__init__(parent)
-        self.service = remcard_service
-        self.admission_id = admission_id
-        self.shift_date = shift_date or datetime.now()
+        self._service = remcard_service
+        self._admission_id = admission_id
+        self._shift_date = shift_date or datetime.now()
+        self._context_generation = 0
+        self._snapshot_managed = snapshot_managed
+        self._context_worker = None
         self._forced_settings = dict(forced_settings or {}) if forced_settings else None
         self._allow_inactive_status_input = bool(allow_inactive_status_input)
         self._force_vital_status = bool(force_vital_status)
@@ -173,14 +205,47 @@ class VitalsWidget(QWidget):
         # Первичная проверка состояния кнопки отмены
         self.update_undo_button_state()
 
-    def _current_settings(self) -> dict:
+    def _current_settings(self) -> dict | None:
         if self._forced_settings is not None:
             return dict(self._forced_settings)
-        if not self.service or not self.admission_id:
+        if not self.service:
             return {'ad': 1, 'pulse': 1, 'temp': 1, 'spo2': 1, 'rr': 0, 'cvp': 0}
         if self._cached_settings is not None:
             return dict(self._cached_settings)
-        return self.service.get_vital_settings_cached(self.admission_id, self.shift_date)
+        return None
+
+    @property
+    def awaiting_vitals_snapshot(self):
+        return self._forced_settings is None and self.service is not None and self._cached_settings is None
+
+    def _request_context(self):
+        # Doctor and nurse cards already read all these values in their snapshot worker.
+        if self._snapshot_managed or not self.admission_id or self._context_worker is not None:
+            return
+        service, admission_id, date = self.service, self.admission_id, self.shift_date
+
+        def load():
+            return {
+                "settings": service.get_vital_settings_cached(admission_id, date),
+                "patient": service.get_patient(admission_id),
+                "effective_bounds": service.get_effective_bounds(admission_id, date),
+                "vitals": service.get_vitals(admission_id, date),
+            }
+
+        worker = self._context_worker = AsyncCallThread(load)
+        worker.succeeded.connect(self._context_loaded)
+        worker.failed.connect(self._context_failed)
+        worker.start()
+
+    def _context_loaded(self, snapshot):
+        if self._context_worker is not None and self.sender() is self._context_worker:
+            self.apply_context_snapshot(**snapshot, has_vitals=bool(snapshot["vitals"]))
+
+    def _context_failed(self, error):
+        if self._context_worker is not None and self.sender() is self._context_worker:
+            from ...app.logger import logger
+            self._context_worker = None
+            logger.error("Vitals input snapshot failed: %s", error)
 
     def eventFilter(self, obj, event):
         if obj is self.sys and event.type() == QEvent.KeyPress:
@@ -197,11 +262,7 @@ class VitalsWidget(QWidget):
         for field in fields:
             field.setReadOnly(self._forced_read_only)
         self.time_edit.setReadOnly(self._forced_read_only)
-        self.save_btn.setEnabled(not self._forced_read_only)
-        if self._forced_read_only:
-            self.undo_btn.setEnabled(False)
-        else:
-            self.update_undo_button_state()
+        self.update_undo_button_state()
 
     def set_extra_action_widgets(self, widgets):
         self._extra_action_widgets = [widget for widget in (widgets or []) if widget is not None]
@@ -223,7 +284,7 @@ class VitalsWidget(QWidget):
         except (TypeError, ValueError):
             normalized_admission_id = admission_id
         if isinstance(shift_date, datetime):
-            normalized_shift_date = shift_date.date()
+            normalized_shift_date = ShiftService.get_day_period(shift_date)[0]
         else:
             normalized_shift_date = shift_date
         return normalized_admission_id, normalized_shift_date
@@ -258,6 +319,11 @@ class VitalsWidget(QWidget):
         self._last_settings = None
         self._cached_settings = None
         self._cached_vitals = None
+        self._context_worker = None
+        self._eff_start = self._eff_end = None
+        if self.awaiting_vitals_snapshot:
+            self.grid_container.hide()
+            self.update_undo_button_state()
 
     def _cache_saved_vital(self, vital: VitalDTO) -> None:
         cached = list(self._cached_vitals or [])
@@ -319,6 +385,9 @@ class VitalsWidget(QWidget):
         if context_changed:
             self._time_manually_edited = False
         self.mark_dirty()
+        if self.awaiting_vitals_snapshot:
+            self._request_context()
+            return
         
         if self.service:
             try:
@@ -332,6 +401,10 @@ class VitalsWidget(QWidget):
                 logger.error(f"Error updating context in VitalsWidget: {e}")
 
     def apply_context_snapshot(self, *, patient, settings, effective_bounds, has_vitals: bool, vitals=None):
+        self._context_worker = None
+        if not settings and self._forced_settings is None:
+            self.mark_dirty()
+            return
         context_changed = self._time_context_changed()
         if context_changed:
             self._time_manually_edited = False
@@ -355,7 +428,10 @@ class VitalsWidget(QWidget):
     def build_grid(self):
         """Перестраивает сетку полей ввода в зависимости от настроек показателей."""
         settings = self._current_settings()
-
+        if settings is None:
+            self._request_context()
+            return
+        self.grid_container.show()
         if self._last_settings == settings:
             return
         self._last_settings = settings.copy()
@@ -473,6 +549,9 @@ class VitalsWidget(QWidget):
         """Обновляет только предлагаемое время ввода на основе последних данных в БД."""
         if not self.service or not self.admission_id:
             return
+        if self.awaiting_vitals_snapshot:
+            self._request_context()
+            return
 
         if not force and any(w.hasFocus() for w in [self.time_edit, self.sys, self.dia, self.pulse, self.temp, self.spo2, self.rr, self.cvp]):
             return
@@ -516,7 +595,7 @@ class VitalsWidget(QWidget):
 
     def update_undo_button_state(self):
         context = self._write_context()
-        pending = context in self._pending_contexts
+        pending = context in self._pending_contexts or self.awaiting_vitals_snapshot
         self.undo_btn.setEnabled(
             not self._forced_read_only and not pending
             and bool(self.admission_id)
@@ -663,6 +742,8 @@ class VitalsWidget(QWidget):
         CardUndoPreview(self, lambda: service.preview_vital_undo(admission_id), show_preview, preview_failed)
 
     def save_data(self):
+        if self.awaiting_vitals_snapshot:
+            return
         context = self._write_context()
         generation = self._context_generation
         if context in self._pending_contexts:

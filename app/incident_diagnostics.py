@@ -224,6 +224,27 @@ def _scheduled_backup_deferral(payload):
     return deferred
 
 
+def _validation_rejection(payload, state):
+    if (payload.get("outcome_unknown") or payload.get("cleanup_error") or payload.get("attempt_error")
+            or payload.get("recovered_error") or payload.get("database_outcome") == "unknown"
+            or state in {"unknown", "callback_failed"}):
+        return False
+    if payload["metric"] == "clinical_write_timeline":
+        return state == "failed" and payload.get("validation_rejected") is True
+    return (payload["metric"] in {"accepted_write_outcome", "write_queue_diagnostic",
+                                  "sqlite_write_transaction_diagnostic"}
+            and payload.get("error_class") == "ClinicalValidationError")
+
+
+def _is_failure(name, payload, state):
+    return bool(payload.get("error_class") or payload.get("outcome_unknown")
+                  or name.endswith(("_failed", "_timeout"))
+                  or payload.get("state") == "budget_exhausted" or payload.get("fsync_errno")
+                  or ((state in _ERRORS or payload.get("failure_stage")
+                       or payload.get("attempt_status") in ("failure", "deferred"))
+                      and not _scheduled_backup_deferral(payload)))
+
+
 def enrich(payload):
     name = payload["metric"]
     if (name not in _DURATIONS and name not in _INCIDENTS and not name.endswith(("_failed", "_timeout"))
@@ -234,12 +255,11 @@ def enrich(payload):
     elapsed = round(elapsed, 2) if isinstance(elapsed, (int, float)) else 0
     state = next((token(payload[k]) for k in ("outcome", "result", "status", "event", "phase")
                   if isinstance(payload.get(k), str)), "ok")
-    failed = bool(payload.get("error_class") or payload.get("outcome_unknown")
-                  or name.endswith(("_failed", "_timeout"))
-                  or payload.get("state") == "budget_exhausted" or payload.get("fsync_errno")
-                  or ((state in _ERRORS or payload.get("failure_stage")
-                       or payload.get("attempt_status") in ("failure", "deferred"))
-                      and not _scheduled_backup_deferral(payload)))
+    failed = _is_failure(name, payload, state)
+    validation = _validation_rejection(payload, state)
+    if validation:
+        failed = False
+        payload["validation_rejected"] = True
     threshold = 250 if name in {"card_view_ms", "event_loop_pause_ms"} else 500
     if name.startswith(("local_replica_", "replica_")):
         threshold = 1000
@@ -265,6 +285,8 @@ def enrich(payload):
         _HISTORY.append((now, name if name in _DURATIONS or name in _INCIDENTS else "error",
                          state if state in _STATES else "other", elapsed))
         _COUNTS["observations"] += 1
+        if validation and name == "accepted_write_outcome":
+            _COUNTS["validation_rejections"] += 1
         if failed:
             _COUNTS["errors"] += 1
         if slow:

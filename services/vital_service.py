@@ -6,6 +6,7 @@ from ..data.dao.patient_dao import PatientDAO
 from ..data.dao.vitals_dao import VitalsDAO
 from ..data.dto.remcard_dto import PatientStatus, VitalDTO
 from .shift_service import ShiftService
+from .clinical_validation import ClinicalValidationError
 from .vital_validation import validate_vital_dto
 from .vital_undo import undo_vital_change
 from .card_entry_undo import preview_card_entry_undo, undo_card_entry
@@ -133,7 +134,7 @@ class VitalService:
         validate_vital_dto(dto)
         is_ok, msg = self.validate_timestamp(dto.admission_id, dto.timestamp, shift_date, force)
         if not is_ok:
-            raise ValueError(msg)
+            raise ClinicalValidationError(msg)
         with self.vitals_dao.db.remcard_transaction():
             identity = {"expected_vital_id": expected_vital_id} if expected_vital_id is not None else {}
             return self.vitals_dao.add_vital(dto, expected_revision=expected_revision, **identity)
@@ -151,7 +152,7 @@ class VitalService:
         validate_vital_dto(dto)
         is_ok, message = self.validate_timestamp(dto.admission_id, dto.timestamp, shift_date, force=True)
         if not is_ok:
-            raise ValueError(message)
+            raise ClinicalValidationError(message)
 
         # Read the timeline once, on the write connection. A status saved by
         # another client while this operation was queued must take effect.

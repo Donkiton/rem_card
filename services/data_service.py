@@ -29,6 +29,7 @@ from rem_card.app.runtime_outage import (
     RuntimeNetworkOutageWriteBlockedError,
     runtime_outage_transition_allowed,
 )
+from rem_card.services.clinical_validation import ClinicalValidationError
 from rem_card.services.data_update_monitor import DataUpdateMonitor
 from rem_card.services.clinical_write import (
     ClinicalJournalUnavailable, ClinicalWrite, ClinicalWriteCoordinator,
@@ -1621,10 +1622,16 @@ class DataService(QObject):
                         exc,
                         mark_fields=mark_outcome_fields(clinical_action, error=exc),
                     )
+                    validation = state == "failed" and isinstance(exc, ClinicalValidationError)
                     if timing:
+                        if validation:
+                            timing.fields["validation_rejected"] = True
                         timing.finish(state)
                     settle(state, exc)
-                    logger.error("Queued write failed for %s: %s", description, exc)
+                    if validation:
+                        logger.info("validation_rejected operation=%s", write_operation_family(description))
+                    else:
+                        logger.error("Queued write failed for %s: %s", description, exc)
                     self._mark_operblock_write_outcome(operation_uuid, description, exc)
                     if not local_failure and not rejected_intake:
                         self._handle_database_access_failure(exc, source=description, write_description=description)

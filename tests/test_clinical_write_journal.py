@@ -1296,3 +1296,47 @@ def test_stale_mark_records_displayed_and_central_version_without_replay(client,
             assert central.execute("SELECT version, comment FROM administrations").fetchall() == [(1, "private")]
     finally:
         assert data.shutdown(application_exit=True)
+
+
+@pytest.mark.parametrize("reason", ["expiration", "admission", "vitals", "unexpected"])
+def test_write_validation_logging_preserves_failure(queued_lab, monkeypatch, reason):
+    from unittest.mock import Mock
+    from rem_card.services import data_service
+    from rem_card.services.procedures_service import ProceduresService
+
+    db, data, command, facade = queued_lab
+    service = ProceduresService(None)
+    recorded = Mock()
+    logged = threading.Event()
+    recorded.error.side_effect = recorded.info.side_effect = lambda *_: logged.set()
+    monkeypatch.setattr(data_service, "logger", recorded)
+
+    def rejected(*args, **kwargs):
+        if reason == "vitals":
+            from rem_card.services.vital_validation import validate_vital_values
+            validate_vital_values(sys=80, dia=100)
+        if reason == "expiration":
+            service._validate_transfusion_expiration(SimpleNamespace(expiration_date="01.01.2000"))
+        if reason == "admission":
+            procedure = SimpleNamespace(started_at=None, finished_at=None,
+                                        patient_snapshot_json='{"admission_datetime":"2020-01-02T10:00"}')
+            service._validate_transfusion_times(procedure, SimpleNamespace(request_at=datetime(2020, 1, 1)))
+        raise ValueError("unexpected")
+
+    facade.mark_lab_order_completed = rejected
+    settled = threading.Event()
+    results = []
+    assert data.enqueue_write("synthetic:12345", command,
+                              on_settled=lambda *args: (results.append(args), settled.set()))
+    assert settled.wait(5)
+    assert logged.wait(5)
+    assert results[0][0] == "failed" and isinstance(results[0][1], ValueError)
+    assert [row["state"] for row in data.write_outcomes()] == ["failed"]
+    with closing(sqlite3.connect(db.db_path)) as central:
+        assert not central.execute("SELECT operation_id FROM runtime_write_receipts").fetchall()
+    if reason == "unexpected":
+        recorded.error.assert_called_once()
+    else:
+        recorded.error.assert_not_called()
+        assert "validation_rejected" in str(recorded.info.call_args_list)
+        assert "12345" not in str(recorded.info.call_args_list)

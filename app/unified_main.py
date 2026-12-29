@@ -198,7 +198,10 @@ def main(argv=None):
     start()
     from PySide6.QtWidgets import QApplication
 
+    from rem_card.app.windows_policy import install_policy_filter
+
     app = QApplication.instance() or QApplication(sys.argv)
+    install_policy_filter(app)
     # A quit notification can precede continued event processing. Keep the
     # GUI-thread collector alive until exec() actually returns, also on errors.
     with closing(install_gui_gc(app)):

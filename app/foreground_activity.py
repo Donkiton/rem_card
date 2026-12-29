@@ -15,6 +15,17 @@ _LAST_ACTIVITY: dict[str, dict[str, object]] = {}
 _ACTIVE_RESUME_LEASE: dict[str, object] | None = None
 _DEFERRED_FOREGROUND_TASKS: dict[str, dict[str, object]] = {}
 _TOKEN_COUNTER = count(1)
+_LAST_USER_INPUT = time.monotonic()
+
+
+def note_user_input(now: float) -> None:
+    """Keep the last Qt input separate from background, monitor-driven refreshes."""
+    global _LAST_USER_INPUT
+    _LAST_USER_INPUT = now
+
+
+def user_idle_seconds() -> float:
+    return max(0.0, time.monotonic() - _LAST_USER_INPUT)
 
 FOREGROUND_RESUME_LEASE_SEC = 90.0
 FOREGROUND_RESUME_MIN_SEC = 60.0

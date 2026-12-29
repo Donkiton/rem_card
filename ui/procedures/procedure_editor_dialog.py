@@ -208,6 +208,10 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
         footer.addWidget(self.save_btn)
         footer.addWidget(self.close_btn)
         body_layout.addLayout(footer)
+        if self.transfusion_observation_widget is not None:
+            self.finished.connect(self.transfusion_observation_widget.cancel_refresh)
+            self.transfusion_observation_widget.loading_changed.connect(self._on_observations_loading)
+            self.transfusion_observation_widget.refresh_failed.connect(self._on_observations_failed)
         apply_procedure_combo_style(self)
         apply_procedure_datetime_style(self)
 
@@ -548,7 +552,7 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
         self._save_procedure(close_after_success=False)
 
     def _save_procedure(self, *, close_after_success: bool):
-        if self._write_pending:
+        if self._write_pending or self._observations_loading():
             return
         try:
             procedure, cvc, consent = self._collect_bundle()
@@ -630,10 +634,31 @@ class ProcedureEditorDialog(SavedFramelessDialogMixin, QDialog):
 
     def _set_write_pending(self, pending: bool, text: str):
         self._write_pending = bool(pending)
+        # «Применить» заменяет форму снимком сохранённой процедуры.
+        # Не даём вводить правки, которые этот снимок тут же затрёт.
+        if self.transfusion_observation_widget is not None:
+            self.tabs.setEnabled(not pending)
         self.status_label.setText(text)
-        self.apply_btn.setEnabled(not pending)
-        self.save_btn.setEnabled(not pending)
+        self._on_observations_loading(self._observations_loading())
         self.close_btn.setEnabled(not pending)
+
+    def _observations_loading(self):
+        return self.transfusion_observation_widget is not None and self.transfusion_observation_widget.loading
+
+    def _on_observations_loading(self, loading: bool):
+        # Не отправляем неполные наблюдения, пока они загружаются.
+        self.apply_btn.setEnabled(not self._write_pending and not loading)
+        self.save_btn.setEnabled(not self._write_pending and not loading)
+        if not self._write_pending:
+            message = "Загрузка показателей наблюдения…"
+            if loading:
+                self.status_label.setText(message)
+            elif self.status_label.text() == message:
+                self.status_label.clear()
+
+    def _on_observations_failed(self):
+        if not self._write_pending:
+            self.status_label.setText("Не удалось загрузить показатели. Обновите их или заполните вручную.")
 
     def _print_document(self, document_kind: str):
         if not self.procedure_id:

@@ -4,6 +4,7 @@ import json
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Optional
 
+from rem_card.services.clinical_validation import ClinicalValidationError
 from rem_card.data.dao.procedures_dao import ProceduresDAO
 from rem_card.data.dto.procedures_dto import (
     ConsentKind,
@@ -576,10 +577,10 @@ class ProceduresService:
     def _validate_transfusion_times(self, procedure: ProcedureDTO, transfusion: ProcedureTransfusionDTO) -> None:
         now = datetime.now().replace(second=59, microsecond=999999)
         if transfusion.request_at and transfusion.request_at > now:
-            raise ValueError("Время подачи заявки не может быть в будущем.")
+            raise ClinicalValidationError("Время подачи заявки не может быть в будущем.")
 
         if procedure.started_at and procedure.finished_at and procedure.started_at > procedure.finished_at:
-            raise ValueError("Начало трансфузии не может быть позже окончания.")
+            raise ClinicalValidationError("Начало трансфузии не может быть позже окончания.")
 
         snapshot = {}
         try:
@@ -596,7 +597,7 @@ class ProceduresService:
         ]
         for label, value in admission_limited_times:
             if value and value < admission_dt.replace(second=0, microsecond=0):
-                raise ValueError(
+                raise ClinicalValidationError(
                     f"{label.capitalize()} не может быть раньше поступления пациента "
                     f"({admission_dt.strftime('%d.%m.%Y %H:%M')})."
                 )
@@ -605,7 +606,7 @@ class ProceduresService:
     def _validate_transfusion_expiration(cls, transfusion: ProcedureTransfusionDTO) -> None:
         expiration = cls._parse_date(transfusion.expiration_date)
         if expiration and expiration < date.today():
-            raise ValueError(
+            raise ClinicalValidationError(
                 "Срок годности компонента крови истек. "
                 "Трансфузия невозможна: исправьте срок годности или дату заготовки."
             )

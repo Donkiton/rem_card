@@ -263,3 +263,18 @@ def test_fast_lease_release_separates_marker_unlock_and_close(logs, tmp_path):
     for phase in ("session_marker_ms", "unlock_ms", "descriptor_close_ms"):
         assert 0 <= event[phase] <= event["value"]
     assert str(tmp_path) not in repr(event)
+
+
+def test_rejected_input_is_counted_once_without_hiding_technical_errors(logs):
+    for name in ("accepted_write_outcome", "write_queue_diagnostic", "sqlite_write_transaction_diagnostic"):
+        local_metrics.record_metric(name, 1, result="failed", error_class="ClinicalValidationError")
+    local_metrics.record_metric("clinical_write_timeline", 1, result="failed", validation_rejected=True)
+    assert incidents._COUNTS["errors"] == 0
+    assert incidents._COUNTS["validation_rejections"] == 1
+    local_metrics.record_metric("clinical_write_timeline", 1, result="callback_failed", validation_rejected=True)
+    local_metrics.record_metric("accepted_write_outcome", 1, result="unknown", error_class="ClinicalValidationError")
+    local_metrics.record_metric("write_queue_diagnostic", 1, error_class="ClinicalValidationError",
+                                cleanup_error={"error_class": "OSError"})
+    local_metrics.record_metric("accepted_write_outcome", 1, result="failed", error_class="ValueError")
+    assert incidents._COUNTS["errors"] == 4
+    assert incidents._COUNTS["validation_rejections"] == 1

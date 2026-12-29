@@ -9,7 +9,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, QTimer  # noqa: E402
+from PySide6.QtCore import QSettings, Qt, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QProgressDialog, QPushButton, QWidget  # noqa: E402
 
 from rem_card.data.dto.procedures_dto import ProcedureDTO, ProcedureType  # noqa: E402
@@ -438,3 +438,167 @@ def test_existing_transfusion_prefetches_once_and_preserves_manual_values(app, m
     assert not errors
     assert opened == [("75", "120/80")]
     assert len(calls) == 1 and calls[0][0] != threading.get_ident() and calls[0][1:] == (11, 10, 11)
+
+
+class _DelayedObservations:
+    def __init__(self):
+        self.calls = []
+        self.release = threading.Event()
+
+    def get_transfusion_observation_values(self, admission, start, end):
+        self.calls.append((threading.get_ident(), admission, start, end))
+        assert self.release.wait(3.0)
+        return {"before": {"pulse": str(70 + len(self.calls)), "bp": "120/80", "temp": "36.7"}}
+
+
+def _observation_widget(service):
+    from rem_card.ui.procedures.transfusion_widgets import TransfusionObservationWidget
+
+    widget = TransfusionObservationWidget()
+    widget.set_context(service, 11, datetime(2026, 12, 8, 10), datetime(2026, 12, 8, 11))
+    return widget
+
+
+def test_observation_refresh_coalesces_and_protects_manual_edits(app):
+    from PySide6.QtTest import QTest
+
+    service = _DelayedObservations()
+    widget = _observation_widget(service)
+    widget.load_json('{"before":{"pulse":"68","bp":"110/70"}}')
+    widget.refresh_all()
+    widget.refresh_slot("before", "pulse")
+    try:
+        assert _pump_until(app, lambda: service.calls)
+        assert service.calls[0][0] != threading.get_ident()
+        edit = widget.pulse_edits["before"]
+        edit.selectAll()
+        QTest.keyClicks(edit, "81")
+        widget.refresh_missing()
+        edit = widget.bp_edits["before"]
+        edit.selectAll()
+        QTest.keyClick(edit, Qt.Key_Backspace)
+    finally:
+        service.release.set()
+    assert _pump_until(app, lambda: widget._observation_worker is None)
+    assert len(service.calls) == 1
+    assert widget.pulse_edits["before"].text() == "81"
+    assert widget.bp_edits["before"].text() == ""
+    assert widget.temp_edits["before"].text() == "36.7"
+    widget.refresh_slot("before", "pulse")
+    assert _pump_until(app, lambda: not widget.loading)
+    assert widget.pulse_edits["before"].text() == "72"
+    assert widget.bp_edits["before"].text() == ""
+
+
+def test_observation_refresh_applies_only_last_context_including_return_to_initial(app):
+    service = _DelayedObservations()
+    widget = _observation_widget(service)
+    start, end = widget.started_at, widget.finished_at
+    widget.refresh_missing()
+    try:
+        assert _pump_until(app, lambda: service.calls)
+        for patient, when in [(12, start), (11, end), (11, start)]:
+            widget.set_context(service, patient, when, end)
+            widget.refresh_missing()
+            app.processEvents()
+        assert len(service.calls) == 1
+        assert widget.loading
+    finally:
+        service.release.set()
+    assert _pump_until(app, lambda: not widget.loading)
+    assert [call[1:] for call in service.calls] == [(11, start, end), (11, start, end)]
+    assert widget.pulse_edits["before"].text() == "72"
+    widget.set_context(service, 11, end, end)
+    assert widget.pulse_edits["before"].text() == ""
+    widget.load_json('{"before":{"pulse":"68"}}')
+    widget.set_context(service, 11, start, end)
+    assert widget.pulse_edits["before"].text() == "68"
+
+
+@pytest.mark.parametrize("operation", ["close", "reload", "destroy"])
+def test_observation_refresh_discards_response_after_close_or_reload(app, operation):
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from shiboken6 import isValid
+
+    service = _DelayedObservations()
+    widget = _observation_widget(service)
+    widget.refresh_missing()
+    try:
+        assert _pump_until(app, lambda: service.calls)
+        worker = widget._observation_worker
+        if operation == "close":
+            widget.close()
+        elif operation == "destroy":
+            widget.deleteLater()
+            QCoreApplication.sendPostedEvents(widget, QEvent.DeferredDelete)
+            assert not isValid(widget)
+        else:
+            widget.load_json('{"before":{"pulse":"68"}}')
+    finally:
+        service.release.set()
+    assert _pump_until(app, lambda: not worker.isRunning())
+    if operation != "destroy":
+        assert _pump_until(app, lambda: widget._observation_worker is None)
+        assert not widget.loading
+        assert widget.pulse_edits["before"].text() == ("68" if operation == "reload" else "")
+        assert widget.temp_edits["before"].text() == ""
+
+
+def test_transfusion_editor_keeps_close_available_and_does_not_save_partial_data(app):
+    from rem_card.data.dto.procedures_dto import ProcedureBundle, ProcedureTransfusionDTO
+    from rem_card.ui.procedures.procedure_editor_dialog import ProcedureEditorDialog
+
+    service = _DelayedObservations()
+    procedure = _procedure(13, 11)
+    procedure.procedure_type = ProcedureType.TRANSFUSION.value
+    procedure.finished_at = datetime(2026, 12, 8, 11)
+    bundle = ProcedureBundle(procedure, transfusion=ProcedureTransfusionDTO())
+    dialog = ProcedureEditorDialog(service, 11, prepared=(bundle, [], {}))
+    widget = dialog.transfusion_observation_widget
+    dialog.finish_edit.setDateTime(dialog.finish_edit.dateTime().addSecs(60))
+    try:
+        assert _pump_until(app, lambda: service.calls)
+        assert not dialog.save_btn.isEnabled() and not dialog.apply_btn.isEnabled()
+        assert dialog.close_btn.isEnabled() and dialog.tabs.isEnabled()
+        dialog.reject()
+        assert not widget.loading
+    finally:
+        service.release.set()
+    assert _pump_until(app, lambda: widget._observation_worker is None)
+    assert not widget.temp_edits["before"].text()
+
+
+def test_observation_refresh_failure_allows_retry(app):
+    class Service:
+        def get_transfusion_observation_values(self, *_):
+            raise OSError("read failed")
+
+    service = Service()
+    widget = _observation_widget(service)
+    failures = []
+    widget.refresh_failed.connect(lambda: failures.append(True))
+    widget.refresh_missing()
+    assert _pump_until(app, lambda: not widget.loading and widget._observation_worker is None)
+    assert failures == [True]
+    service.get_transfusion_observation_values = lambda *_: {"before": {"pulse": "65"}}
+    widget.refresh_missing()
+    assert _pump_until(app, lambda: not widget.loading)
+    assert widget.pulse_edits["before"].text() == "65"
+
+
+def test_transfusion_editor_does_not_accept_edits_during_apply_reload(app):
+    from rem_card.data.dto.procedures_dto import ProcedureBundle, ProcedureTransfusionDTO
+    from rem_card.ui.procedures.procedure_editor_dialog import ProcedureEditorDialog
+
+    procedure = _procedure(13, 11)
+    procedure.procedure_type = ProcedureType.TRANSFUSION.value
+    bundle = ProcedureBundle(procedure, transfusion=ProcedureTransfusionDTO())
+    dialog = ProcedureEditorDialog(_DelayedObservations(), 11, prepared=(bundle, [], {}))
+    field = dialog.transfusion_observation_widget.temp_edits["before"]
+    assert field.isEnabled()
+    dialog._set_write_pending(True, "Сохранение")
+    assert not field.isEnabled()
+    dialog._set_write_pending(True, "Обновление")
+    assert not field.isEnabled()
+    dialog._set_write_pending(False, "Обновлено")
+    assert field.isEnabled()

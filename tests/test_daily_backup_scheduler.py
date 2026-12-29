@@ -88,14 +88,14 @@ def test_database_lock_is_released_before_validation_hash_and_pruning(tmp_path: 
         assert snapshot_lease.exists(), "rotation reader lease must cover the live SQLite read"
         return original_copy(*args, **kwargs)
 
-    def checked_validate(path: str):
+    def checked_validate(path: str, **kwargs):
         assert db_lock.is_file() and not db_writer_busy(str(db_lock)), "central DB lock leaked into backup validation"
         assert not snapshot_lease.exists(), "rotation reader lease leaked into local validation"
-        return original_validate(path)
+        return original_validate(path, **kwargs)
 
-    def checked_sha(path: str):
+    def checked_sha(path: str, **kwargs):
         assert db_lock.is_file() and not db_writer_busy(str(db_lock)), "central DB lock leaked into backup hashing"
-        return original_sha(path)
+        return original_sha(path, **kwargs)
 
     monkeypatch.setattr(daily, "_bounded_sqlite_copy", checked_copy)
     monkeypatch.setattr(sqlite_shared, "validate_sqlite_file", checked_validate)
@@ -391,6 +391,7 @@ def test_busy_foreground_or_writer_defers_without_starting_worker(tmp_path: Path
         database_lock_path=str(tmp_path / "db.lock"),
         role="doctor",
         idle_probe=lambda: (False, reason),
+        target_hour=0,
         startup_delay_sec=0.01,
         deferred_retry_sec=5.0,
     )
@@ -776,6 +777,10 @@ def test_scheduler_keeps_failed_stop_owner_and_reaps_after_child_later_dies(tmp_
         assert scheduler._process is workers[0]
         assert db_writer_busy(str(tmp_path / "db.lock"))
         assert len(workers) == 1
+        # The short timeout above forces the first child's failed stop.
+        # The replacement must actually start on a loaded Windows runner.
+        # Keep the original overall deadline for recovery below.
+        scheduler.worker_timeout_sec = 5.0
         Path(str(source) + ".exit-child").touch()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not scheduler._completed_date:
@@ -1137,3 +1142,139 @@ def test_same_reservation_name_does_not_freeze_retry_clock(tmp_path):
     with daily._daily_reservation(paths["reservation"], "second") as (_, now):
         assert daily._claim_daily_attempt(config, paths, now) == 0
         assert daily._claim_daily_attempt(config, paths, now) == pytest.approx(0.2, abs=0.001)
+
+
+def test_slow_progress_is_not_an_overall_deadline(tmp_path, monkeypatch):
+    cfg = _config(tmp_path, backup_date="2026-12-29")
+    cfg.update(copy_pages=16, copy_budget_sec=0.25)
+    _make_database(Path(cfg["database_path"]), "a" * 524288)
+    connect = sqlite3.connect
+
+    class Paced(sqlite3.Connection):
+        def backup(self, *args, progress, **kwargs):
+            def step(*values):
+                time.sleep(0.06)
+                progress(*values)
+
+            super().backup(*args, progress=step, **kwargs)
+
+    def opened(*args, **kwargs):
+        if kwargs.get("uri"):
+            kwargs["factory"] = Paced
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", opened)
+    started = time.monotonic()
+    result = daily._perform_daily_backup(cfg)
+    assert time.monotonic() - started > cfg["copy_budget_sec"]
+    assert result["reason"] == "created"
+    with connect(result["backup_path"]) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT length(value) FROM records").fetchone() == (524288,)
+
+
+@pytest.mark.parametrize("stage", ["copy", "upload", "verify_upload"])
+def test_resumed_input_aborts_before_publication_then_retries(tmp_path, stage):
+    cfg = _config(tmp_path, backup_date="2026-12-29")
+    cfg["cancelled"] = SimpleNamespace(value=0)
+    _make_database(Path(cfg["database_path"]), "a" * 524288)
+
+    def on_progress(event):
+        if event["stage"] == stage:
+            cfg["cancelled"].value = 1
+
+    with pytest.raises(daily.DailyBackupDeferred, match="foreground_activity:resumed"):
+        daily._perform_daily_backup(cfg, progress_callback=on_progress)
+    paths = daily._daily_paths(cfg)
+    assert not db_writer_busy(cfg["database_lock_path"])
+    for key in ("done", "staging", "backup", "snapshot_lease", "reservation", "publication_staging"):
+        assert not Path(paths[key]).exists()
+    daily._atomic_json(paths["schedule"], {"retry_at": time.time() - 1, "attempt": 1})
+    retry = dict(cfg, cancelled=None, job_token=uuid.uuid4().hex)
+    assert daily._perform_daily_backup(retry)["reason"] == "created"
+
+
+def test_idle_gate_requires_ten_minutes_of_application_inactivity(monkeypatch):
+    from rem_card.app import foreground_activity as activity
+
+    manager = SimpleNamespace(_maintenance_defer_reason=lambda *a, **k: (None, {}))
+    monkeypatch.setattr(activity, "_LAST_USER_INPUT", 0.0)
+    monkeypatch.setattr(activity.time, "monotonic", lambda: 1000.0)
+    probe = dbm.DatabaseManager._daily_backup_idle_probe
+    activity.note_user_input(400.0)
+    assert probe(manager) == (True, "idle")
+    activity.note_user_input(400.01)
+    assert not probe(manager)[0]
+    activity.note_user_input(1000.0)
+    assert not probe(manager)[0]
+
+
+def test_spawned_worker_receives_resumed_input_during_gate_wait(tmp_path):
+    source = tmp_path / "medical.db"
+    _make_database(source)
+    lock = FileWriteLock(str(tmp_path / "db.lock"), logger=daily.logger)
+    assert lock.acquire("other-writer", "test_busy_writer")
+    scheduler = daily.DailyBackupScheduler(
+        database_path=str(source), database_lock_path=str(tmp_path / "db.lock"), role="doctor",
+        backup_dir=str(tmp_path / "backups"), health_dir=str(tmp_path / "health"),
+        invalid_dir=str(tmp_path / "invalid"),
+        idle_probe=lambda: scheduler.get_probe().get("current_stage") != "read_wait",
+    )
+    try:
+        result = scheduler._run_worker("2026-12-29")
+        assert result["status"] == "deferred"
+        assert result["reason"] == "foreground_activity:resumed"
+        lock.assert_owned()
+        assert not scheduler.get_probe()["worker_alive"]
+    finally:
+        lock.release()
+        scheduler.stop()
+
+
+def test_local_sqlite_validation_reports_progress_and_distinguishes_cancellation(tmp_path, monkeypatch):
+    path = tmp_path / "synthetic.db"
+    _make_database(path)
+    with sqlite3.connect(path) as db:
+        db.executemany("INSERT INTO records VALUES (?)", (("row",) for _ in range(12000)))
+    signal = SimpleNamespace(value=0)
+    config = {"cancelled": signal}
+    messages = []
+    ticks = iter(range(1000))
+    monkeypatch.setattr(daily, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(daily, "record_metric", lambda *a, **k: None)
+    assert daily._validate_local_snapshot(config, str(path), messages.append, {}) == (True, "ok")
+    high_water = {}
+    assert len(messages) > 1
+    assert all(daily._advanced(m, high_water) for m in messages)
+    assert not daily._advanced(messages[-1], high_water)
+    assert daily._advanced({"stage": "verify_local", "hash_bytes": 1}, high_water)
+    with pytest.raises(daily.DailyBackupDeferred, match="foreground_activity"):
+        daily._validate_local_snapshot(config, str(path), lambda _: setattr(signal, "value", 1), {})
+    assert validate_sqlite_file(str(path)) == (True, "ok")
+
+
+@pytest.mark.parametrize("maintenance", [False, True])
+def test_existing_backup_hash_progress_yields_without_replacing_valid_file(tmp_path, monkeypatch, maintenance):
+    cfg = _config(tmp_path, backup_date="2026-12-29")
+    _make_database(Path(cfg["database_path"]), "a" * 2500000)
+    backup = Path(daily._perform_daily_backup(cfg)["backup_path"])
+    digest = _sha(backup)
+    signal = SimpleNamespace(value=0)
+    cfg.update(cancelled=signal, prune_only=maintenance)
+    stage = "prune" if maintenance else "verify_existing"
+    observed = []
+
+    def cancel_after_first_chunk(message):
+        if message["stage"] == stage and "hash_bytes" in message:
+            observed.append(message["hash_bytes"])
+            signal.value = 1
+
+    clock = iter(range(1000))
+    with monkeypatch.context() as patch:
+        patch.setattr(daily, "time", SimpleNamespace(monotonic=lambda: next(clock), time=time.time))
+        with pytest.raises(daily.DailyBackupDeferred, match="foreground_activity:resumed"):
+            daily._perform_daily_backup(cfg, progress_callback=cancel_after_first_chunk)
+    assert observed == [1024 * 1024]
+    assert _sha(backup) == digest
+    signal.value = 0
+    assert daily._perform_daily_backup(cfg)["reason"] == ("pruned" if maintenance else "already_done")

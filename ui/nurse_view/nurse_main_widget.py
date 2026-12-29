@@ -842,8 +842,9 @@ class NurseMainWidget(QWidget):
             request_generation,
         )
         snapshot_signature = self._card_snapshot_apply_signature(snapshot)
+        awaiting_input = getattr(getattr(self, "vitals_input", None), "awaiting_vitals_snapshot", False)
         if (
-            snapshot_signature is not None
+            not awaiting_input and snapshot_signature is not None
             and snapshot_signature == self._last_applied_card_snapshot_signature
         ):
             self._card_snapshot_cache = snapshot
@@ -861,7 +862,7 @@ class NurseMainWidget(QWidget):
             )
             return
         if (
-            previous_snapshot
+            not awaiting_input and previous_snapshot
             and not request.get("from_cache")
             and previous_snapshot.get("cache_key") == snapshot.get("cache_key")
             and int(previous_snapshot.get("version") or 0) == int(snapshot.get("version") or 0)
@@ -2087,6 +2088,7 @@ class NurseMainWidget(QWidget):
             self.remcard_service,
             None,
             datetime.now(),
+            snapshot_managed=True,
             future_input_limit_minutes=20,
         )
         self.vitals_input.save_btn.clicked.connect(self.refresh_data)
