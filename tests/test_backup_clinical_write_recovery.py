@@ -208,3 +208,27 @@ def test_unreaped_backup_cannot_report_success_or_admit_a_nurse_write(clinical_b
     assert clinical.outcome() == ((None, 0), 0, 0)
     assert not clinical.conn.in_transaction
     assert lock.read_bytes() == lock_before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows advisory writer byte")
+def test_blocked_copy_yields_to_clinical_writer_before_stall_timeout(clinical_backup):
+    from concurrent.futures.thread import ThreadPoolExecutor
+    from rem_card.app.sqlite_shared import clinical_writer_intent
+
+    scheduler, _, clinical, lock = clinical_backup(kill_really=True)
+    scheduler.worker_timeout_sec = 10
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(scheduler._run_worker, "2026-10-24")
+        deadline = time.monotonic() + 5
+        while scheduler.get_probe().get("current_stage") != "copy":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert db_writer_busy(str(lock))
+        with clinical_writer_intent(str(lock)):
+            result = future.result(timeout=6)
+        assert result["reason"] == "clinical_writer_waiting"
+        assert result["status"] == "deferred"
+        assert result["outcome_origin"] == "cancel_stalled_copy"
+        assert not db_writer_busy(str(lock))
+    clinical.mark()
+    assert clinical.outcome() == (("nurse_executed", 1), 1, 1)

@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .clinical_validation import ClinicalValidationError
+
 
 VITAL_RANGES: dict[str, tuple[str, float, float, bool]] = {
     "sys": ("АД систолическое", 0, 300, True),
@@ -20,17 +22,17 @@ def _validate_value(name: str, value: Any) -> None:
         return
     label, minimum, maximum, integer_only = VITAL_RANGES[name]
     if isinstance(value, bool):
-        raise ValueError(f"Некорректное значение показателя «{label}».")
+        raise ClinicalValidationError(f"Некорректное значение показателя «{label}».")
     try:
         numeric = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"Некорректное значение показателя «{label}».") from exc
+        raise ClinicalValidationError(f"Некорректное значение показателя «{label}».") from exc
     if not math.isfinite(numeric):
-        raise ValueError(f"Некорректное значение показателя «{label}».")
+        raise ClinicalValidationError(f"Некорректное значение показателя «{label}».")
     if integer_only and not numeric.is_integer():
-        raise ValueError(f"Показатель «{label}» должен быть целым числом.")
+        raise ClinicalValidationError(f"Показатель «{label}» должен быть целым числом.")
     if not minimum <= numeric <= maximum:
-        raise ValueError(
+        raise ClinicalValidationError(
             f"Значение показателя «{label}» должно быть в диапазоне "
             f"от {minimum:g} до {maximum:g}."
         )
@@ -58,7 +60,7 @@ def validate_vital_values(
     for name, value in values.items():
         _validate_value(name, value)
     if sys is not None and dia is not None and float(dia) > float(sys):
-        raise ValueError("АД диастолическое не может быть выше систолического.")
+        raise ClinicalValidationError("АД диастолическое не может быть выше систолического.")
 
 
 def validate_vital_dto(dto: Any) -> None:

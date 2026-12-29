@@ -1022,7 +1022,9 @@ def list_backup_candidates(backup_dir: str, prefix: Optional[str] = None) -> lis
     return candidates
 
 
-def validate_sqlite_file(file_path: str) -> tuple[bool, str]:
+def validate_sqlite_file(
+    file_path: str, *, progress_handler: Callable[[], int] | None = None,
+) -> tuple[bool, str]:
     if not file_path:
         return False, "empty file path"
     if not os.path.exists(file_path):
@@ -1042,6 +1044,8 @@ def validate_sqlite_file(file_path: str) -> tuple[bool, str]:
         )
         configure_connection(conn, readonly=True)
 
+        if progress_handler is not None:
+            conn.set_progress_handler(progress_handler, 10000)
         ok, result = run_quick_check(conn)
         if not ok:
             return False, f"quick_check failed: {result}"

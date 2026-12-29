@@ -52,6 +52,8 @@ def disable_automatic_gui_gc() -> None:
 
 class GuiGarbageCollector(QObject):
     def __init__(self, application, logger):
+        from rem_card.app.foreground_activity import note_user_input
+
         if QThread.currentThread() != application.thread():
             raise RuntimeError("GUI garbage collector must be installed on the GUI thread")
         super().__init__(application)
@@ -66,6 +68,7 @@ class GuiGarbageCollector(QObject):
         self._minor_collections = 0
         self._last_full = time.monotonic()
         self._last_user_activity = float("-inf")
+        self._note_user_input = note_user_input
         self._deferred_since = None
         self._last_deferred_warning = 0.0
         self._detail_policy = CompactLogPolicy()
@@ -93,6 +96,7 @@ class GuiGarbageCollector(QObject):
         try:
             if event.type() in _USER_ACTIVITY_EVENTS:
                 self._last_user_activity = time.monotonic()
+                self._note_user_input(self._last_user_activity)
         except Exception:
             # Activity diagnostics must never consume or break a Qt event.
             pass

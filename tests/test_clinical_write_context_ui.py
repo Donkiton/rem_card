@@ -890,3 +890,173 @@ def test_balance_timeout_explains_deadline_without_claiming_another_writer(app, 
     assert retries == [True]
     assert "Истекло время ожидания записи" in messages[0]
     assert "занята" not in messages[0] and "file_lock_timeout" not in messages[0]
+
+
+@pytest.mark.parametrize(
+    "before, after, same_shift, refresh_settings",
+    [
+        (SHIFT, SHIFT + timedelta(hours=2, microseconds=1), True, False),
+        (SHIFT + timedelta(hours=15, minutes=59), SHIFT + timedelta(hours=16), True, True),
+        (SHIFT + timedelta(hours=23, minutes=59), SHIFT + timedelta(days=1), False, True),
+    ],
+)
+def test_vitals_reopen_distinguishes_medical_shift_from_settings_date(
+    app, before, after, same_shift, refresh_settings,
+):
+    view = VitalsWidget(QueuedService(), 1, before, snapshot_managed=True)
+
+    def apply(when):
+        view.apply_context_snapshot(
+            patient=None, settings={"pulse": 1, "temp": int(when.date() != before.date())},
+            effective_bounds=ShiftService.get_day_period(when), has_vitals=False, vitals=[],
+        )
+
+    apply(before)
+    view.time_edit.set_time("22:30")
+    view.pulse.setText("81")
+    view.shift_date = after
+    assert view.awaiting_vitals_snapshot is refresh_settings
+    assert view._time_context_changed() is not same_shift
+    # Both role controllers invalidate data on reopen, even for an unchanged shift.
+    view.mark_dirty()
+    apply(after)
+    assert view.pulse.text() == ("81" if same_shift else "")
+    assert view.time_edit.value_str() == ("22:30" if same_shift else "08:00")
+    assert view._time_manually_edited is same_shift
+    assert view._current_settings()["temp"] == int(after.date() != before.date())
+
+
+def test_vitals_card_waits_for_snapshot_without_ui_reads_or_duplicate_loads(app):
+    service = QueuedService()
+    reads = []
+    service.get_vital_settings_cached = lambda *_: reads.append("settings")
+    service.get_effective_bounds = lambda *_: reads.append("bounds")
+    service.get_vitals = lambda *_: reads.append("vitals")
+    view = VitalsWidget(service, 1, SHIFT, snapshot_managed=True)
+    view.show()
+    view.refresh_time_only(force=True)
+    view.save_data()
+    assert not reads and not service.queue and not view.save_btn.isEnabled()
+    assert view._context_worker is None
+
+    def snapshot(settings):
+        view.apply_context_snapshot(
+            patient=None, settings=settings, effective_bounds=(SHIFT, SHIFT + timedelta(days=1)),
+            has_vitals=False, vitals=[],
+        )
+
+    snapshot({"pulse": 1})
+    assert view.save_btn.isEnabled() and view.pulse.isVisible()
+    view.pulse.setText("79")
+    snapshot({"pulse": 1})
+    assert view.pulse.text() == "79"
+    view.admission_id = 2
+    assert not view.pulse.text() and not view.pulse.isVisible()
+    view.save_data()
+    assert not service.queue
+    snapshot({"temp": 1})
+    assert not view.pulse.isVisible() and view.temp.isVisible()
+    view.temp.setText("37")
+    view.shift_date = SHIFT + timedelta(days=1)
+    view.refresh_time_only(force=True)
+    assert not view.temp.text() and not view.save_btn.isEnabled()
+    snapshot({})
+    assert not view.save_btn.isEnabled()
+    view.set_forced_read_only(True)
+    snapshot({"pulse": 1})
+    assert not view.save_btn.isEnabled()
+    assert not reads
+
+
+@pytest.mark.parametrize("change", ["admission", "date", "service", "snapshot"])
+def test_standalone_vitals_ignores_late_read_after_context_change(app, change):
+    service = QueuedService()
+    entered, release = threading.Event(), threading.Event()
+    reads = []
+
+    def delayed(admission_id, date):
+        reads.append((admission_id, date, threading.get_ident()))
+        entered.set()
+        assert release.wait(3)
+        return {"temp": 1}
+
+    service.get_vital_settings_cached = delayed
+    service.get_patient = lambda *_: None
+    view = VitalsWidget(service, 1, SHIFT)
+    try:
+        view.build_grid()
+        worker = view._context_worker
+        view.build_grid()
+        assert entered.wait(1)
+        assert len(reads) == 1 and reads[0][2] != threading.get_ident()
+        if change == "admission":
+            view.admission_id = 2
+        elif change == "date":
+            view.shift_date = SHIFT + timedelta(days=1)
+        elif change == "service":
+            view.service = QueuedService()
+        view.apply_context_snapshot(
+            patient=None, settings={"pulse": 1}, effective_bounds=(SHIFT, SHIFT + timedelta(days=1)),
+            has_vitals=False, vitals=[],
+        )
+    finally:
+        release.set()
+    assert worker.wait(2000)
+    app.processEvents()
+    assert view._current_settings() == {"pulse": 1}
+    assert view.save_btn.isEnabled()
+
+
+def test_standalone_vitals_loads_its_context_in_worker(app):
+    service = QueuedService()
+    service.get_patient = lambda *_: "test patient"
+    service.get_vital_settings_cached = lambda *_: {"temp": 1}
+    view = VitalsWidget(service, 1, SHIFT)
+    view.build_grid()
+    worker = view._context_worker
+    assert worker.wait(2000)
+    app.processEvents()
+    assert view._current_settings() == {"temp": 1}
+    assert view.patient == "test patient"
+    assert view.save_btn.isEnabled()
+
+
+@pytest.mark.parametrize("role", ["doctor", "nurse"])
+def test_same_card_snapshot_rehydrates_invalidated_vitals_but_not_stale_date(app, role):
+    from rem_card.ui.doctor_view.card_features.snapshot_hydration import DoctorSnapshotHydrationMixin
+    from rem_card.ui.nurse_view.nurse_main_widget import NurseMainWidget
+
+    def noop(*_):
+        pass
+
+    view = VitalsWidget(QueuedService(), 1, SHIFT, snapshot_managed=True)
+    view.mark_dirty()
+    snapshot = {
+        "settings": {"pulse": 1}, "effective_bounds": (SHIFT, SHIFT + timedelta(days=1)),
+        "cache_key": "card", "version": 5, "scope": "full", "load_trace_id": "same",
+    }
+    request = {
+        "request_id": 1, "patient_open_generation": 1, "admission_id": 1,
+        "context_key": "current", "shift_date": SHIFT, "snapshot": snapshot,
+    }
+    card = SimpleNamespace(
+        _is_closing=False, _snapshot_request_id=1, _patient_open_generation=1, admission_id=1,
+        layout_manager=SimpleNamespace(current_admission_id=1), _current_date=SHIFT,
+        _current_snapshot_context_key=lambda **_: "current", _card_snapshot_cache=dict(snapshot),
+        _card_snapshot_apply_signature=lambda _: "same", _last_applied_card_snapshot_signature="same",
+        _balance_snapshot_sync=SimpleNamespace(merge_card_snapshot=lambda data: data),
+        _same_card_snapshot_load=DoctorSnapshotHydrationMixin._same_card_snapshot_load,
+        _sync_burn_patient_from_snapshot=noop, _ensure_card_widgets_initialized=noop,
+        _bind_balance_widgets_if_ready=noop, _schedule_chart_init=noop, _last_change_id=0,
+        update_patient_info=noop, _update_emergency_notice_sector=noop, update_latest_indicators=noop,
+        update_balance_data=noop, refresh_data=noop, vitals_input=view,
+    )
+    card._apply_vitals_input_snapshot = lambda *args: DoctorSnapshotHydrationMixin._apply_vitals_input_snapshot(
+        card, *args,
+    )
+    controller = DoctorSnapshotHydrationMixin if role == "doctor" else NurseMainWidget
+    controller._apply_card_snapshot(card, dict(request, shift_date=SHIFT - timedelta(days=1)))
+    assert view.awaiting_vitals_snapshot
+    controller._apply_card_snapshot(card, request)
+    assert view._current_settings() == {"pulse": 1}
+    assert view.save_btn.isEnabled()

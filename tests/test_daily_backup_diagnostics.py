@@ -114,11 +114,13 @@ def test_timeout_snapshot_distinguishes_no_progress_from_stalled_copy(tmp_path, 
     assert outcome["outcome_origin"] == "deadline"
     assert outcome["progress_received"] is with_progress
     assert result["last_progress_age_ms"] == outcome["last_progress_age_ms"]
-    assert result["attempt_elapsed_ms"] == outcome["attempt_elapsed_ms"] == pytest.approx(400.0)
-    assert outcome["stage_wait_ms"] == pytest.approx(300.0 if with_progress else 400.0)
+    assert result["attempt_elapsed_ms"] == outcome["attempt_elapsed_ms"] == pytest.approx(
+        500.0 if with_progress else 400.0
+    )
+    assert outcome["stage_wait_ms"] == pytest.approx(400.0)
     if with_progress:
         assert outcome["copy_pages_remaining"] == 300 and outcome["copy_pages_total"] == 400
-        assert outcome["last_progress_age_ms"] == outcome["copy_progress_age_ms"] == pytest.approx(300.0)
+        assert outcome["last_progress_age_ms"] == outcome["copy_progress_age_ms"] == pytest.approx(400.0)
         assert outcome["stage_reported_elapsed_ms"] == 120.0
     else:
         assert outcome["stage"] == "worker_start"
@@ -340,3 +342,30 @@ def test_stop_diagnostic_failure_keeps_exit_race_handling():
             raise PermissionError("already exited")
     state, errors = daily._stop_process_bounded(ExitRace(), diagnostic=lambda *_a, **_k: (_ for _ in ()).throw(OSError()))
     assert state == "stopped" and errors == ("terminate:PermissionError",)
+
+
+def test_night_schedule_never_fabricates_yesterdays_snapshot(tmp_path):
+    scheduler = _scheduler(tmp_path)
+    for hour, expected in [(1, ("", "before_night_window")), (3, ("2026-12-29", "night_window")),
+                           (12, ("2026-12-29", "idle_catchup"))]:
+        assert scheduler._due(daily.datetime(2026, 12, 29, hour)) == expected
+
+
+@pytest.mark.parametrize("advancing", [True, False])
+@pytest.mark.parametrize("stage", ["copy", "upload", "verify_upload"])
+def test_only_measurable_progress_extends_stall_timeout(tmp_path, monkeypatch, telemetry, advancing, stage):
+    scheduler = _scheduler(tmp_path)
+    messages = []
+    for i in range(10):
+        count = i + 1 if advancing else 1
+        measures = {
+            "copy": {"pages_total": 10, "pages_remaining": 10 - count},
+            "upload": {"upload_bytes_copied": count},
+            "verify_upload": {"hash_bytes": count},
+        }
+        messages.append({"message_type": "progress", "attempt_id": ATTEMPT, "stage": stage,
+                         "state": "progress", **measures[stage]})
+    messages.append({"status": "success", "reason": "created"})
+    _install_worker(monkeypatch, scheduler, messages)
+    result = scheduler._run_worker("2026-12-29")
+    assert result["reason"] == ("created" if advancing else "worker_timeout")

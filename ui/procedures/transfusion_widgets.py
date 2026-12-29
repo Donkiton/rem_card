@@ -4,7 +4,7 @@ import json
 import re
 from datetime import date, datetime, timedelta
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
     QComboBox,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from rem_card.data.dto.procedures_dto import ConsentKind, ProcedureConsentDTO, ProcedureTransfusionDTO
 from rem_card.ui.procedures.consent_doctor_combo import ConsentDoctorCombo
+from rem_card.ui.shared.async_call import AsyncCallThread
 
 
 BLOOD_GROUPS = (
@@ -466,6 +467,8 @@ class TransfusionMedicalWidget(QWidget):
 
 
 class TransfusionObservationWidget(QWidget):
+    loading_changed = Signal(bool)
+    refresh_failed = Signal()
     DEFAULT_DIURESIS_TEXT = "сохранен, желтая"
     SLOT_LABELS = (
         ("before", "Перед началом переливания"),
@@ -486,7 +489,22 @@ class TransfusionObservationWidget(QWidget):
         self.temp_edits: dict[str, QLineEdit] = {}
         self.diuresis_edits: dict[str, QLineEdit] = {}
         self._manual_fields: set[tuple[str, str]] = set()
+        self._auto_fields: set[tuple[str, str]] = set()
+        self._requested_fields: set[tuple[str, str]] | None = None
+        self._active_fields = None
+        self._observation_worker = None
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._start_refresh)
         self._build_ui()
+        self._fields = {
+            (slot, component): edit
+            for component, edits in (
+                ("bp", self.bp_edits), ("pulse", self.pulse_edits),
+                ("temp", self.temp_edits), ("diuresis", self.diuresis_edits),
+            )
+            for slot, edit in edits.items()
+        }
 
     def _build_ui(self):
         outer = QVBoxLayout(self)
@@ -570,8 +588,21 @@ class TransfusionObservationWidget(QWidget):
         layout.addStretch(1)
 
     def set_context(self, remcard_service, admission_id: int, started_at, finished_at):
+        admission_id = int(admission_id or 0)
+        if self.remcard_service is not remcard_service or self.admission_id != admission_id:
+            self.cancel_refresh()
+            if self.admission_id:
+                self.load_json("{}")
+        elif (started_at, finished_at) != (self.started_at, self.finished_at):
+            self.cancel_refresh()
+            # Пересчитываем только автоподстановку. Сохранённые показатели
+            # и введённые вручную значения остаются у врача.
+            for key in self._auto_fields:
+                default = self.DEFAULT_DIURESIS_TEXT if key[1] == "diuresis" else ""
+                self._set_edit_text(self._fields[key], default)
+            self._auto_fields.clear()
         self.remcard_service = remcard_service
-        self.admission_id = int(admission_id or 0)
+        self.admission_id = admission_id
         self.started_at = started_at
         self.finished_at = finished_at
 
@@ -587,6 +618,8 @@ class TransfusionObservationWidget(QWidget):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     def load_json(self, value: str):
+        self.cancel_refresh()
+        self._auto_fields.clear()
         try:
             payload = json.loads(value or "{}")
         except Exception:
@@ -612,58 +645,96 @@ class TransfusionObservationWidget(QWidget):
         return False
 
     def refresh_all(self):
-        self._refresh_all(force=True)
+        self._request_fields(set(self._fields))
 
     def refresh_missing(self):
-        self._refresh_all(force=False)
+        self._request_fields(self._missing_fields())
 
-    def _refresh_all(self, *, force: bool):
-        self.apply_missing(self._fetch_values(), force=force)
+    def _missing_fields(self):
+        return {key for key, edit in self._fields.items() if self._can_auto_fill(*key, edit)}
 
     def apply_missing(self, values, *, force=False):
-        if not values:
-            return
-        for slot in ("before", "hour1", "hour2"):
-            self._apply_slot_values(slot, values.get(slot) or {}, component=None, force=force)
+        self._apply_fields(values, set(self._fields) if force else self._missing_fields())
 
     def refresh_slot(self, slot: str, component: str):
-        values = self._fetch_values()
-        if not values:
+        self._request_fields({(slot, component)})
+
+    @property
+    def loading(self):
+        return self._requested_fields is not None
+
+    def cancel_refresh(self):
+        self._refresh_timer.stop()
+        if self.loading:
+            self._requested_fields = None
+            self.loading_changed.emit(False)
+
+    def closeEvent(self, event):
+        self.cancel_refresh()
+        super().closeEvent(event)
+
+    def _request_fields(self, fields):
+        if not fields or not self.remcard_service or not self.admission_id:
             return
-        self._apply_slot_values(slot, values.get(slot) or {}, component=component, force=True)
+        if self.loading:
+            self._requested_fields.update(fields)
+            return
+        self._requested_fields = fields
+        self.loading_changed.emit(True)
+        if self._observation_worker is None:
+            self._refresh_timer.start(0)
 
-    def _fetch_values(self) -> dict:
-        if not self.remcard_service or not self.admission_id:
-            return {}
+    @Slot()
+    def _start_refresh(self):
+        if not self.loading or self._observation_worker is not None:
+            return
+        # Новый набор полей отличает даже возврат к прежнему времени A → B → A.
+        self._active_fields = self._requested_fields
         try:
-            return self.remcard_service.get_transfusion_observation_values(
-                int(self.admission_id),
-                self.started_at,
-                self.finished_at,
+            worker = AsyncCallThread(
+                self.remcard_service.get_transfusion_observation_values,
+                self.admission_id, self.started_at, self.finished_at,
             )
+            self._observation_worker = worker
+            worker.succeeded.connect(self._refresh_loaded, Qt.QueuedConnection)
+            worker.finished.connect(self._refresh_finished, Qt.QueuedConnection)
+            worker.start()
         except Exception:
-            return {}
+            self._refresh_finished()
 
-    def _apply_slot_values(self, slot: str, values: dict, *, component: str | None, force: bool):
-        field_maps = {
-            "bp": self.bp_edits,
-            "pulse": self.pulse_edits,
-            "temp": self.temp_edits,
-            "diuresis": self.diuresis_edits,
-        }
-        for name, edits in field_maps.items():
-            if component not in (None, name):
-                continue
-            value = str(values.get(name) or "").strip()
-            if not value:
-                continue
-            edit = edits.get(slot)
-            if edit is None or (not force and not self._can_auto_fill(slot, name, edit)):
-                continue
-            self._set_edit_text(edit, value)
+    @Slot(object)
+    def _refresh_loaded(self, values):
+        if self._requested_fields is self._active_fields:
+            self._apply_fields(values, self._active_fields)
+            self.cancel_refresh()
+
+    @Slot()
+    def _refresh_finished(self):
+        # При успехе текущий запрос снят в _refresh_loaded. При смене
+        # контекста не показываем ошибку предыдущего запроса.
+        if self.loading and self._requested_fields is self._active_fields:
+            self.cancel_refresh()
+            self.refresh_failed.emit()
+        self._active_fields = None
+        self._observation_worker = None
+        if self.loading:
+            self._refresh_timer.start(0)
+
+    def _apply_fields(self, values, fields):
+        for key in fields:
+            slot, name = key
+            value = str(((values or {}).get(slot) or {}).get(name) or "").strip()
+            if value:
+                self._set_edit_text(self._fields[key], value)
+                self._auto_fields.add(key)
+                self._manual_fields.discard(key)
 
     def _mark_manual(self, slot: str, component: str):
-        self._manual_fields.add((str(slot), str(component)))
+        key = (slot, component)
+        self._manual_fields.add(key)
+        self._auto_fields.discard(key)
+        if self.loading:
+            self._requested_fields.discard(key)
 
     def _can_auto_fill(self, slot: str, component: str, edit: QLineEdit) -> bool:
         if (slot, component) in self._manual_fields:

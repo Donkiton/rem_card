@@ -286,3 +286,30 @@ def test_dev_restart_does_not_replay_previous_emergency_role(monkeypatch, tmp_pa
     assert '--resume-role' not in calls[0]
     assert not any('request.json' in value for value in calls[0])
     assert calls[0].count('--restart-after-pid') == 1
+
+
+@pytest.mark.parametrize(("code", "action", "section", "filtered"), [
+    (0x001A, 1, "Policy", True), (0x001A, 0, "Policy", True),
+    (0x001A, 0, "Environment", False), (0x001A, 1, "PolicyX", False),
+    (0x001A, 0, None, False), (0x001A, 47, "Policy", False),
+    (0x007E, 0, "Policy", False), (0x02E0, 0, "Policy", False), (0x031A, 0, "Policy", False),
+])
+def test_windows_policy_filter_preserves_display_and_setting_changes(code, action, section, filtered):
+    import ctypes
+    from ctypes import wintypes
+    import sys
+    from rem_card.app.windows_policy import _PolicyFilter
+
+    if sys.platform != "win32":
+        pytest.skip("Windows native messages")
+    msg = wintypes.MSG()
+    msg.message, msg.wParam = code, action
+    if section:
+        string = ctypes.create_unicode_buffer(section)
+        msg.lParam = ctypes.addressof(string)
+    guard = _PolicyFilter()
+    address = ctypes.addressof(msg)
+    assert guard.nativeEventFilter(b"windows_generic_MSG", address) == (filtered, 0)
+    assert guard.nativeEventFilter(b"windows_dispatcher_MSG", address) == (False, 0)
+    msg.lParam = 1
+    assert guard.nativeEventFilter(b"windows_generic_MSG", address) == (False, 0)

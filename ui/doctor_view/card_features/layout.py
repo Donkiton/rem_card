@@ -562,6 +562,7 @@ class DoctorLayoutMixin:
             self.service,
             self.admission_id,
             self._current_date,
+            snapshot_managed=True,
             allow_future_input=True,
         )
         self.vitals_input.save_btn.clicked.connect(self.refresh_data)

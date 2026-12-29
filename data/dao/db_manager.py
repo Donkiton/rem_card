@@ -43,7 +43,7 @@ from rem_card.app.daily_backup_scheduler import (
     normalize_backup_role,
 )
 from rem_card.app.client_identity import get_client_id
-from rem_card.app.foreground_activity import foreground_activity_snapshot, should_defer_background_io
+from rem_card.app.foreground_activity import foreground_activity_snapshot, should_defer_background_io, user_idle_seconds
 from rem_card.app.logger import logger
 from rem_card.app.local_replica_sync import (
     LocalReplicaSync,
@@ -4298,6 +4298,8 @@ class DatabaseManager:
         return True
 
     def _daily_backup_idle_probe(self) -> tuple[bool, str]:
+        if user_idle_seconds() < 600.0:
+            return False, "foreground_activity:recent:user_input"
         reason, _fields = self._maintenance_defer_reason(
             "daily_central_backup",
             source="daily_central_backup",
