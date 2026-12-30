@@ -14,6 +14,9 @@ from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
 
 _MESSAGES = {
+    "validation_rejected": "Запись не сохранилась из-за ошибки ввода. Проверьте данные в карте. "
+                           "Если нужно, исправьте их и сохраните заново. "
+                           "Нажмите «Понятно», чтобы убрать напоминание.",
     "failed": "Запись не прошла. Проверьте данные в карте или отмените это действие.",
     "conflict": "Данные изменились. Сохранить это действие не удалось.\n"
                 "Нажмите «Обновить» и проверьте запись в указанной карте. "
@@ -108,11 +111,12 @@ def show_recovered_writes(parent, service, records, is_current, refresh):
             if not is_current():
                 return
             resolving_conflict = state == "conflict" and choice == CustomMessageBox.Ok
+            acknowledged = state == "validation_rejected" and choice == CustomMessageBox.Ok
             cancelling = state in {"failed", "dependency_abandoned"} and choice == CustomMessageBox.Cancel
             if resolving_conflict:
                 conflict_event(operation_id, "refresh_requested")
                 refresh(admission_id)
-            if operation_id and (resolving_conflict or cancelling):
+            if operation_id and (acknowledged or resolving_conflict or cancelling):
                 discard_clinical_write(
                     parent, partial(service.discard_recovered_clinical_write, operation_id),
                     message=subtitle, is_current=is_current, on_removed=partial(removed, operation_id, resolving_conflict),

@@ -351,6 +351,21 @@ def test_retry_reuses_id_and_conflict_leaves_central_value_intact(client):
     assert writer.recover() == []
 
 
+def test_unknown_rollback_takes_priority_over_validation(client):
+    from rem_card.services.clinical_validation import ClinicalValidationError
+
+    db, start, action = client
+    writer = start()
+    request = action()
+    writer.prepare(request, "balance:12")
+    error = ClinicalValidationError("invalid input")
+    error.outcome_unknown = True
+    assert writer.failed(request.operation_id, error) == "unknown"
+    assert not request.discard()
+    assert writer.journal.read()[0]["state"] == "unknown"
+    assert db.state() == ((0, 0), 0)
+
+
 def test_replacement_at_same_path_is_not_replayed(client, tmp_path):
     db, start, action = client
     start().prepare(action(), "balance:12")
@@ -458,14 +473,13 @@ def test_legacy_unverifiable_commands_require_refresh(client, method, args, kwar
     assert report["state"] == "conflict" and report["retryable"] is False
 
 
-@pytest.mark.parametrize("misclassified_failed", [False, True])
-def test_receipt_is_checked_before_legacy_status_command_is_reported_as_unresolved(client, misclassified_failed):
+@pytest.mark.parametrize("state", ["pending", "failed", "validation_rejected"])
+def test_receipt_is_checked_before_legacy_status_command_is_reported_as_unresolved(client, state):
     db, start, _action = client
     writer = start()
     command = clinical_write(None, "change_status", 12, PatientStatus.OUT, target="status")
     writer.prepare(command, "synthetic_legacy_move")
-    if misclassified_failed:
-        writer.journal.transition(command.operation_id, "failed")
+    writer.journal.transition(command.operation_id, state)
     with closing(sqlite3.connect(db.db_path)) as central, central:
         central.execute("INSERT INTO runtime_write_receipts (operation_id, source, node_id, role) VALUES (?, ?, ?, ?)",
                         (command.operation_id, "clinical:change_status", db._node_id, "doctor"))
@@ -1332,6 +1346,9 @@ def test_write_validation_logging_preserves_failure(queued_lab, monkeypatch, rea
     assert logged.wait(5)
     assert results[0][0] == "failed" and isinstance(results[0][1], ValueError)
     assert [row["state"] for row in data.write_outcomes()] == ["failed"]
+    record, = data._clinical_writes.recover()
+    assert record["state"] == ("failed" if reason == "unexpected" else "validation_rejected")
+    assert not record["retryable"]
     with closing(sqlite3.connect(db.db_path)) as central:
         assert not central.execute("SELECT operation_id FROM runtime_write_receipts").fetchall()
     if reason == "unexpected":

@@ -202,7 +202,7 @@ class ClinicalWriteJournal:
     def remove(self, operation_id: str, *, only_resolved: bool = False, allow_pending: bool = False) -> bool:
         query = "DELETE FROM clinical_write_intents WHERE operation_id=? AND source=? AND role=?"
         if only_resolved:
-            states = "'failed', 'conflict', 'dependency_abandoned'"
+            states = "'failed', 'validation_rejected', 'conflict', 'dependency_abandoned'"
             if allow_pending:
                 states += ", 'pending'"
             query += f" AND state IN ({states})"

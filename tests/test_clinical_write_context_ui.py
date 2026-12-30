@@ -582,6 +582,85 @@ def _wait_for_discard(app, predicate):
     pytest.fail("Timed out waiting for the local journal or its Qt callback")
 
 
+@pytest.mark.parametrize("acknowledge_now", [True, False])
+def test_validation_acknowledgement_clears_only_rejected_input(app, widget, tmp_path, acknowledge_now):
+    from rem_card.app.clinical_write_journal import ClinicalWriteJournal, database_generation
+    from rem_card.app.unified_db_schema import ensure_unified_schema
+    from rem_card.services.clinical_validation import ClinicalValidationError
+    from rem_card.services.clinical_write import ClinicalWriteCoordinator
+    from rem_card.services.data_service import DataService
+    from rem_card.ui.shared.clinical_recovery_dialogs import show_recovered_writes
+
+    view, service = widget
+    source = str(tmp_path / "central.db")
+    with closing(sqlite3.connect(source)) as conn:
+        ensure_unified_schema(conn)
+    db = SimpleNamespace(db_path=source)
+
+    def reopen():
+        journal = ClinicalWriteJournal(tmp_path / "pending.db", source, "doctor")
+        return ClinicalWriteCoordinator(db, service, journal, database_generation(source), "doctor",
+                                        DataService._terminal_write_state)
+
+    writer = reopen()
+    view.save_data()
+    request = service.queue.pop()
+    operation = request["operation"]
+    writer.prepare(operation, request["description"])
+    error = ClinicalValidationError("Проверьте значение показателя.")
+    writer.failed(operation.operation_id, error)
+    writer.journal.record("other", writer.generation, "other", operation.freeze_payload())
+    writer.journal.transition("other", "failed", retryable=True)
+    observed = []
+
+    def respond():
+        dialog = app.activeModalWidget()
+        buttons = dialog.findChildren(QPushButton, "DialogOkBtn")
+        observed.append([button.text() for button in buttons])
+        if acknowledge_now:
+            buttons[0].click()
+        else:
+            dialog.reject()
+
+    QTimer.singleShot(0, respond)
+    request["on_error"](error)
+    assert observed == [["Понятно"]]
+    assert view.pulse.text() == "70"
+    if not acknowledge_now:
+        reopened = reopen()
+        record, unrelated = reopened.recover()
+        assert record["state"] == "validation_rejected"
+        assert unrelated["retryable"]
+        recovery = SimpleNamespace(discard_recovered_clinical_write=lambda op: reopened.discard(op, recovered=True))
+        show_recovered_writes(view, recovery, [record], lambda: True, service.saved.append)
+        dialog = app.activeModalWidget()
+        button, = dialog.findChildren(QPushButton, "DialogOkBtn")
+        assert button.text() == "Понятно"
+        button.click()
+    _wait_for_discard(app, lambda: not writer.journal.read(operation.operation_id))
+    remaining, = reopen().recover()
+    assert remaining["operation_id"] == "other" and remaining["retryable"]
+    assert not service.saved and not service.queue
+    view.pulse.setText("80")
+    view.save_data()
+    assert service.queue[0]["operation"].operation_id != operation.operation_id
+    service.finish()
+    assert service.saved == [(1, SHIFT)]
+
+
+def test_validation_with_unknown_outcome_never_acknowledges_local_write(app, monkeypatch):
+    from rem_card.services.clinical_validation import ClinicalValidationError
+    from rem_card.ui.shared.clinical_write_dialog import show_clinical_write_failure
+
+    error = ClinicalValidationError("invalid input")
+    error.outcome_unknown = True
+    messages = []
+    monkeypatch.setattr(CustomMessageBox, "warning", lambda _, title, text: messages.append(title))
+    monkeypatch.setattr(CustomMessageBox, "warning_with_actions", lambda *_: pytest.fail("unsafe acknowledgement"))
+    show_clinical_write_failure(None, error, message="Ошибка", discard=lambda: pytest.fail("unexpected discard"))
+    assert messages == ["Результат записи не подтверждён"]
+
+
 @pytest.mark.parametrize("action", ["close", "esc", "shutdown", "cancel", "retry"])
 def test_busy_dialog_discards_only_explicit_cancel(app, tmp_path, action):
     from rem_card.app.clinical_write_journal import ClinicalWriteJournal
