@@ -53,7 +53,13 @@ The Windows distribution is a complete PyInstaller folder, rather than an MSI pa
 
 Run **`RemCard.exe`**, select the data folder on first launch, then choose a role. Keep the entire distribution folder, including `_internal`: the EXE alone is insufficient. `remcard_data_path.json` is stored beside the application; updates are discovered in `<data folder>\UPD\releases`.
 
-Separate `RemCardDoctor.exe`, `RemCardNurse.exe`, OR executables and `RemCardPathSetup.exe` belong to the previous distribution model. Version 5.1 uses one entry point. The project distributes **full updates only**: `PATCH` in SemVer denotes the version level, not a separate package format.
+Separate `RemCardDoctor.exe`, `RemCardNurse.exe`, OR executables and `RemCardPathSetup.exe` belong to the previous distribution model. The project distributes **full updates only**: `PATCH` in SemVer denotes the version level, not a separate package format.
+
+### Choosing the data folder
+
+To connect, select the root of the existing shared data folder. For a new database, select a separate empty folder. RemCard creates the medical database, settings and access policy even in a build that disables migrations of existing databases. Unrelated files or an incomplete structure can block setup.
+
+When switching from the old `db.lock` format, close older clients and update all workstations before signing in. Leave `archiv/db.lock` in place. If another PC is upgrading the schema, sign-in waits up to 60 seconds. You can cancel and try again after the upgrade. [Recovery guide](../exit_recovery.md) (Russian).
 
 <details>
 <summary><strong>Test builds and safe production publication</strong></summary>
@@ -85,13 +91,18 @@ These measures reduce known risks; they do not automatically make an arbitrary S
 
 ## Shared log maintenance
 
-This section describes the current source code. The published release may differ.
+Daily backups and PDF cleanup run on separate schedules.
 
 For the nightly run, keep RemCard open in network mode with the doctor role active across **00:00 local time**. You can minimize the window. If the run is missed, the next automatic attempt is at the following midnight.
 
 To check manually, open **Doctor → Control Center → Maintenance → Service files**. Check the last successful run and select **Inspect** (`Инспектировать`). Review the reports to process and files to delete before selecting **Run maintenance** (`Выполнить обслуживание`).
 
 RemCard keeps files marked `_active`. Close RemCard on all workstations before handling these files manually. See [maintenance and retention rules](../storage_maintenance.md) (in Russian).
+
+### Daily backups and PDF reports
+
+- **From 03:00** by default, RemCard waits for 10 minutes without input in the app and an empty write queue. If the overnight window is missed, the next eligible idle period produces a backup for the current date. Clinical writes take priority.
+- **At 05:00**, a doctor or nurse workstation open in network mode cleans up PDFs directly in the shared `report` folder. Files are kept for seven days from creation by default. A missed run waits until 05:00 the next day.
 
 ## Developer checks
 

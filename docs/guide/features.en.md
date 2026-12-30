@@ -23,11 +23,13 @@
 
 ## Current features
 
-### Unified 5.1 application
+### One application for all roles
 
 Doctor, nurse, planned OR and emergency OR workspaces open from one window. When switching roles, the application finishes accepted writes and releases the previous session's resources. Database checks and workstation preparation show their progress; entry can be cancelled. Startup diagnostics help investigate delays when opening the application or a role.
 
 Data-folder setup is built into the application. Shared maintenance mode coordinates workstation access to the database. If the central database is unavailable, emergency entry checks whether a local copy exists, is usable and is recent enough; returning to network mode and transferring changes follow a separate workflow.
+
+In the admin settings, open **Startup announcements** («Объявления при запуске»), enter the message and display dates, then preview it before saving.
 
 ### Patient charts and shift work
 
@@ -35,9 +37,15 @@ The chart combines orders and completion records, vital signs and graphs, fluid 
 
 After selecting Save, the doctor can leave the chart once the local journal has accepted all submitted orders and there are no newer edits. The order sheet becomes editable again when the write finishes. Other workstations see the orders after the shared database confirms the save and the chart refreshes.
 
-In the **Diet** («Диета») tab, the doctor sets the nutrition plan and applies editable templates, while the nurse records actual consumption. Refusal can be recorded as **0 ml**. Nutritional intake contributes to fluid balance; users can undo their own changes in sequence. Record-version checks prevent overwriting another user's changes.
+Editing a transfer or death time in Events / Movements also changes the cutoff for vital signs. RemCard rejects a time that conflicts with existing entries.
 
-Procedure documents cover central venous catheterization, lumbar puncture and blood transfusion, alongside PDF reports for patient charts and surgical cases.
+In the **Diet** («Диета») tab, the doctor sets the nutrition plan and applies editable templates, while the nurse records actual consumption. Refusal can be recorded as **0 ml**. Actual intake counts toward fluid balance. Record-version checks prevent overwriting another user's changes. The tab reloads after the plan is saved. If the refresh fails, check the saved plan before entering it again.
+
+**Undoing an entry.** For vital signs, hourly fluid balance and actual intake, Undo selects the last saved action in that section of the patient’s chart, including a colleague’s entry. Check the entry and the values to be restored. If the history changes while you review it, check the updated details and confirm again.
+
+**Fluid balance.** Volumes in ml or l count directly. For a solution prescribed by mass, RemCard converts the dose to mg and divides by the concentration in mg/ml. Without a concentration, it uses the first listed presentation’s volume and the default dose if the mass units can be converted. Otherwise only the known diluent volume counts. For inhalation, both drug and diluent are excluded on screen and in print.
+
+Procedure documents cover central venous catheterization, lumbar puncture and blood transfusion, alongside PDF reports for patient charts and surgical cases. A loading indicator names the procedure while its editor loads in the background.
 
 ### Calculators and burn fluid monitoring
 

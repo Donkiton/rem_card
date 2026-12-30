@@ -53,7 +53,13 @@ Die Windows-Version für den Betrieb wird als vollständiger PyInstaller-Ordner 
 
 Starten Sie **`RemCard.exe`**, wählen Sie beim ersten Start den Datenordner und anschließend die gewünschte Rolle. Bewahren Sie den vollständigen Programmordner einschließlich `_internal` auf: Die EXE allein reicht nicht aus. Neben der Anwendung wird `remcard_data_path.json` gespeichert; Updates werden in `<папка данных>\UPD\releases` gesucht, wobei `<папка данных>` für den gewählten Datenordner steht.
 
-Die separaten Programme `RemCardDoctor.exe`, `RemCardNurse.exe`, die OP-EXE-Dateien und `RemCardPathSetup.exe` gehören zum früheren Auslieferungsmodell. Version 5.1 verwendet einen gemeinsamen Einstieg. Das Projekt verteilt ausschließlich **vollständige Updates**: `PATCH` in SemVer bezeichnet die Versionsstufe und kein separates Paketformat.
+Die separaten Programme `RemCardDoctor.exe`, `RemCardNurse.exe`, die OP-EXE-Dateien und `RemCardPathSetup.exe` gehören zum früheren Auslieferungsmodell. Das Projekt verteilt ausschließlich **vollständige Updates**: `PATCH` in SemVer bezeichnet die Versionsstufe und kein separates Paketformat.
+
+### Datenordner auswählen
+
+Wählen Sie für die Verbindung das Stammverzeichnis des gemeinsamen Datenordners. Wählen Sie für eine neue Datenbank einen eigenen leeren Ordner. RemCard legt die medizinische Datenbank, die Einstellungen und die Zugriffsrichtlinie auch bei deaktivierter Migration bestehender Datenbanken an. Fremde Dateien oder eine unvollständige Ordnerstruktur können die Einrichtung verhindern.
+
+Schließen Sie beim Wechsel vom alten `db.lock`-Format alle alten Clients und aktualisieren Sie vor der ersten Anmeldung alle Arbeitsplätze. Belassen Sie `archiv/db.lock` am Speicherort. Aktualisiert ein anderer PC das Schema, wartet die Anmeldung bis zu 60 Sekunden. Sie können abbrechen und sich danach erneut anmelden. [Wiederherstellung](../exit_recovery.md) (Russisch).
 
 <details>
 <summary><strong>Test-Build und sichere Veröffentlichung für den Produktivbetrieb</strong></summary>
@@ -85,13 +91,18 @@ Diese Maßnahmen verringern bekannte Risiken, machen aber nicht jede beliebige A
 
 ## Wartung der gemeinsamen Protokolle
 
-Dieser Abschnitt beschreibt den aktuellen Quellcode. Die veröffentlichte Version kann davon abweichen.
+Für tägliche Sicherungen und die PDF-Bereinigung gelten eigene Zeitpläne.
 
 Lassen Sie RemCard über **Mitternacht (00:00 Uhr Ortszeit)** im Netzwerkmodus mit aktiver Arztrolle geöffnet. Sie können das Fenster minimieren. Fällt ein Lauf aus, erfolgt der nächste automatische Versuch erst in der folgenden Nacht um 00:00 Uhr.
 
 Öffnen Sie für die manuelle Prüfung **Arzt → Kontrollzentrum → Wartung → Dienstdateien**. Prüfen Sie den Zeitpunkt des letzten erfolgreichen Laufs und wählen Sie **Prüfen** (`Инспектировать`). Kontrollieren Sie die Liste der zu verarbeitenden Berichte und der zu löschenden Dateien, bevor Sie **Wartung durchführen** (`Выполнить обслуживание`) wählen.
 
 RemCard behält Dateien mit der Kennzeichnung `_active`. Schließen Sie RemCard auf allen Arbeitsplätzen, bevor Sie diese Dateien manuell bearbeiten. Siehe [Wartung und Aufbewahrungsfristen](../storage_maintenance.md) (auf Russisch).
+
+### Tägliche Sicherung und PDF-Berichte
+
+- **Ab 03:00 Uhr** wartet RemCard standardmäßig auf zehn Minuten ohne Eingabe in der Anwendung und eine leere Schreibwarteschlange. Nach einem verpassten Nachtlauf entsteht in der nächsten geeigneten Ruhephase eine Sicherung für den aktuellen Tag. Klinische Einträge haben Vorrang.
+- **Um 05:00 Uhr** bereinigt ein im Netzwerkmodus geöffneter Arzt- oder Pflegearbeitsplatz die PDF-Dateien direkt im gemeinsamen Ordner `report`. Die Aufbewahrungsfrist beträgt standardmäßig sieben Tage ab Erstellung. Ein verpasster Lauf wird erst am Folgetag um 05:00 Uhr erneut versucht.
 
 ## Prüfungen für die Entwicklung
 

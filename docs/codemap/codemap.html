@@ -2,20 +2,20 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RemCard 5.2 · интерактивная карта кода</title>
+<title>RemCard 5.3 · интерактивная карта кода</title>
 <style>
 :root{color-scheme:dark;--bg:#070b14;--panel:#0d1626;--line:#2a3955;--text:#edf3fb;--muted:#91a1ba;--up:#fb7185;--down:#5eead4;--flow:#fbbf24}*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:13px/1.45 "Segoe UI",system-ui,sans-serif;overflow:hidden}body{display:grid;grid-template-rows:auto auto minmax(0,1fr)}header{display:flex;gap:20px;align-items:flex-start;padding:15px 19px 11px;background:linear-gradient(#111a2c,#0a111e);border-bottom:1px solid #1e2b43}h1{font-size:20px;margin:0 0 5px}.meta{color:var(--muted);font-size:12px}.meta code{color:#cbd5e1}.stats{margin-left:auto;display:flex;gap:7px}.pill{padding:4px 9px;border:1px solid #344663;border-radius:999px;color:#bdcbe0;background:#111b2d}.toolbar{display:flex;gap:7px;align-items:center;padding:8px 11px;background:#0b1220;border-bottom:1px solid #1e2b43;overflow-x:auto}.toolbar input,.toolbar select,.toolbar button{height:32px;border:1px solid #334564;border-radius:7px;background:#111b2d;color:var(--text);padding:0 10px}.toolbar input{width:235px}.toolbar button{cursor:pointer;font-weight:600}.toolbar button:hover{background:#182640}.types{display:flex;gap:5px}.types button{--c:#94a3b8}.types button:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--c)}.types button.off{opacity:.35;text-decoration:line-through}.work{display:grid;grid-template-columns:minmax(0,1fr) 330px;min-height:0}.stage{position:relative;min-width:0;min-height:0;overflow:hidden;background:radial-gradient(circle at 50% 18%,#14233e,#090f1b 50%,#070b14)}svg{display:block;width:100%;height:100%;touch-action:none;cursor:grab}svg.pan{cursor:grabbing}.hint{position:absolute;left:11px;bottom:9px;padding:5px 8px;border:1px solid #263650;border-radius:7px;background:#08101ddd;color:#7184a0;pointer-events:none}aside{overflow:auto;padding:15px;border-left:1px solid #253550;background:linear-gradient(#0e1727,#09101c)}aside h2{font-size:17px;margin:0 0 3px}aside h3{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:#8193ae;margin:15px 0 6px}aside p{margin:0;color:#c7d3e4}aside ul{padding-left:18px;margin:4px 0;color:#bac8da}aside code{color:#7dd3fc;word-break:break-word}.empty{text-align:center;color:var(--muted);padding:28px 6px}.kind{display:inline-block;margin:6px 0 11px;padding:2px 8px;border:1px solid #405474;border-radius:999px}.ev{margin:5px 0;padding:7px 8px;border:1px solid #263853;border-radius:6px;background:#091321}.flow-card{margin:6px 0;padding:7px 9px;border-left:3px solid var(--flow);background:#181a22}.flow-card b{display:block;color:#fde68a}.legend{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-top:12px;text-align:left;font-size:11px}.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}.boundary{fill:#0b1424;stroke:#324360;stroke-width:1.2;stroke-dasharray:7 5}.boundary-title{fill:#8294af;font-size:12px;font-weight:700;letter-spacing:.1em}.edge{fill:none;stroke:#52627e;stroke-width:1.4;opacity:.52;marker-end:url(#arrow)}.edge.dim{opacity:.06}.edge.up{stroke:var(--up);stroke-width:2.5;opacity:1}.edge.down{stroke:var(--down);stroke-width:2.5;opacity:1}.edge.flow{stroke:var(--flow);stroke-width:3;opacity:1}.edge.hide,.node.hide{display:none}.hit{fill:none;stroke:transparent;stroke-width:12;cursor:pointer}.node{cursor:pointer;filter:drop-shadow(0 6px 9px #0008)}.node.dim{opacity:.14}.node .card{fill:#121d30;stroke:var(--c);stroke-width:1.5;rx:10}.node .band{fill:var(--c);opacity:.18;rx:10}.node .badge{fill:var(--c);font-size:9px;font-weight:700}.node .title{fill:#f4f7fb;font-size:13px;font-weight:700}.node .path{fill:#94a6c0;font-size:10px}.node .tests{fill:#687b98;font-size:9px}.node.selected .card{stroke:#fff;stroke-width:3}.node.upstream .card{stroke:var(--up);stroke-width:2.7}.node.downstream .card{stroke:var(--down);stroke-width:2.7}.node.in-flow .card{stroke:var(--flow);stroke-width:3}.node.search .card{stroke:#c084fc;stroke-width:3}@media(max-width:850px){.work{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,0.7fr)}aside{position:static;min-height:0;border-left:0;border-top:1px solid #253550}.stats{display:none}.hint{font-size:10px}.toolbar select{max-width:220px}}
 </style>
 </head>
 <body>
-<header><div><h1>RemCard 5.2 · интерактивная карта кода</h1><div class="meta">Базовый снимок <code id="generated"></code> из коммита <code id="commit"></code> · потоки данных сверены с 5.2.2 от 08.12.2026</div></div><div class="stats"><span class="pill" id="nc"></span><span class="pill" id="ec"></span><span class="pill" id="fc"></span><span class="pill">только подтверждённые связи</span></div></header>
+<header><div><h1>RemCard 5.3 · интерактивная карта кода</h1><div class="meta">Базовый снимок <code id="generated"></code> из коммита <code id="commit"></code> · потоки данных сверены с 5.3.2 от 29.12.2026</div></div><div class="stats"><span class="pill" id="nc"></span><span class="pill" id="ec"></span><span class="pill" id="fc"></span><span class="pill">только подтверждённые связи</span></div></header>
 <div class="toolbar"><input id="search" type="search" placeholder="Поиск модуля, пути или роли…"><select id="flow"><option value="">Все потоки</option></select><button id="fit">Вписать</button><button id="zin" title="Увеличить">＋</button><button id="zout" title="Уменьшить">−</button><button id="reset">Сбросить</button><div class="types" id="types"></div></div>
 <main class="work"><section class="stage"><svg id="map" viewBox="0 0 1320 860" aria-label="Интерактивный граф архитектуры"><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0 0L0 6L7 3z" fill="#7487a6"/></marker></defs><g id="view"><g id="bounds"></g><g id="edges"></g><g id="nodes"></g></g></svg><div class="hint">Колесо: масштаб · фон: перемещение · модуль: перетаскивание · щелчок: трассировка зависимостей</div></section><aside id="details"></aside></main>
 <script id="codemap-data" type="application/json">
 {
   "generated_at": "2026-09-23T09:52:30Z",
   "generated_from_commit": "c4f7f3e520048e70bce21422d5e67fe2638922e3",
-  "maintenance_note": "2026-09-28: уточнены точки входа, оперблок, карта врача, назначения и импорты DAO. 2026-11-30: исправлены ссылки на символы карты пациента и процесса репликации. Базовый снимок соответствует коммиту генерации. 2026-12-12: по коду 5.2.2 (56d5bd8) уточнены клинические команды, повторный вход, чтение на втором ПК, оперблок и ссылки на зависимости.",
+  "maintenance_note": "2026-09-28: уточнены точки входа, оперблок, карта врача, назначения и импорты DAO. 2026-11-30: исправлены ссылки на символы карты пациента и процесса репликации. Базовый снимок соответствует коммиту генерации. 2026-12-12: по коду 5.2.2 (56d5bd8) уточнены клинические команды, повторный вход, чтение на втором ПК, оперблок и ссылки на зависимости. 2026-12-30: по коду 5.3.2 (2612c2e) уточнены допуск, восстановление, блокировка записи, резервирование и проверка свежести данных.",
   "scope": [
     "run_*.py",
     "app/",
@@ -471,11 +471,13 @@
       "tests": [
         "tests/test_data_update_monitor_connection_reuse.py",
         "tests/test_network_write_outcome_handling.py",
-        "tests/test_sync_coordinator_refresh_policy.py"
+        "tests/test_sync_coordinator_refresh_policy.py",
+        "tests/test_current_orders_cache_format.py"
       ],
       "constraints": [
         "После потери сети новые записи отклоняются.",
-        "Порядок подачи сохраняется. Центральное выполнение ждёт успешного приёма команды в журнал."
+        "Порядок подачи сохраняется. Центральное выполнение ждёт успешного приёма команды в журнал.",
+        "Сохранённый курсор после неудачного опроса не подтверждает свежесть данных для «Движения» и «Ближайших назначений»."
       ],
       "evidence": [
         {
@@ -497,6 +499,10 @@
         {
           "path": "services/data_service.py",
           "symbol": "recover_clinical_writes"
+        },
+        {
+          "path": "services/data_update_monitor.py",
+          "symbol": "DataUpdateMonitor.get_change_state"
         }
       ]
     },
@@ -549,12 +555,14 @@
       "tests": [
         "tests/test_sqlite_shared_maintenance_lock.py",
         "tests/test_manual_db_rotation_undo.py",
-        "tests/test_network_write_worker.py"
+        "tests/test_network_write_worker.py",
+        "tests/test_daily_backup_scheduler.py"
       ],
       "constraints": [
         "Выбранный контекст среды задаёт один путь медицинской базы данных.",
         "Записи проходят через SQLiteWriteController или изолированный сетевой процесс согласно политике.",
-        "Проверка целостности выполняется до штатного использования."
+        "Проверка целостности выполняется до штатного использования.",
+        "Ежедневный снимок ждёт простоя и уступает записи. Проверка и публикация идут после освобождения db.lock."
       ],
       "evidence": [
         {
@@ -576,6 +584,10 @@
         {
           "path": "data/dao/db_manager.py",
           "symbol": "_should_read_from_local"
+        },
+        {
+          "path": "app/daily_backup_scheduler.py",
+          "symbol": "DailyBackupScheduler"
         }
       ]
     },
@@ -598,7 +610,8 @@
       ],
       "constraints": [
         "Локальный приём позволяет восстановить команду. Общую запись подтверждает COMMIT изменения и квитанции в одной транзакции.",
-        "При неизвестном результате сначала сверяется operation_id. При повторе сохраняются исходный ID, время и ожидаемая версия."
+        "При неизвестном результате сначала сверяется operation_id. При повторе сохраняются исходный ID, время и ожидаемая версия.",
+        "При занятости журнала повтор проверки не отправляет команду. Если результат неизвестен, команда остаётся в журнале до сверки."
       ],
       "evidence": [
         {
@@ -616,6 +629,10 @@
         {
           "path": "services/clinical_write.py",
           "symbol": "ClinicalWriteCoordinator.recover"
+        },
+        {
+          "path": "services/data_service.py",
+          "symbol": "DataService.recover_clinical_writes"
         }
       ]
     },
@@ -640,7 +657,8 @@
       "constraints": [
         "Записи из очереди выполняются одним рабочим потоком.",
         "DurableSqlOutbox по умолчанию выключен. Для клинических команд используется ClinicalWriteJournal.",
-        "Интерактивные записи операционного блока имеют ограниченное ожидание блокировки."
+        "Интерактивные записи операционного блока имеют ограниченное ожидание блокировки.",
+        "В Windows право записи в общую медицинскую БД даёт системная блокировка открытого archiv/db.lock. Сам файл остаётся после освобождения."
       ],
       "evidence": [
         {
@@ -658,6 +676,10 @@
         {
           "path": "app/durable_sql_outbox.py",
           "symbol": "DurableSqlOutbox"
+        },
+        {
+          "path": "app/sqlite_shared.py",
+          "symbol": "FileWriteLock"
         }
       ]
     },
@@ -680,7 +702,8 @@
       ],
       "constraints": [
         "Реплика не принимает клинические записи и не заменяет центральный COMMIT.",
-        "Читатель проверяет свежесть снимка; при недостаточной версии использует центральную БД."
+        "Читатель проверяет свежесть снимка; при недостаточной версии использует центральную БД.",
+        "Ожидающая клиническая запись имеет приоритет. Штатные отсрочки не входят в счётчик сбоев обновления."
       ],
       "evidence": [
         {
@@ -694,6 +717,10 @@
         {
           "path": "app/local_replica_worker.py",
           "symbol": "LocalReplicaWorkerClient"
+        },
+        {
+          "path": "app/local_replica_sync.py",
+          "symbol": "LocalReplicaSync.FAILURE_BACKOFF_SEC"
         }
       ]
     },
@@ -909,11 +936,13 @@
       ],
       "tests": [
         "tests/test_unified_preflight.py",
-        "tests/test_unified_runtime.py"
+        "tests/test_unified_runtime.py",
+        "tests/test_schema_migration_lock_wait.py"
       ],
       "constraints": [
         "Сетевой bootstrap требует действующего центрального SessionLease.",
-        "Локальный аварийный режим использует собственный допуск и не запускает центральные планировщики."
+        "Локальный аварийный режим использует собственный допуск и не запускает центральные планировщики.",
+        "Медицинская версия определяется отдельно от миграций оперблока. Более новую схему клиент не понижает."
       ],
       "evidence": [
         {
@@ -923,6 +952,10 @@
         {
           "path": "app/unified_preflight.py",
           "symbol": "prepare_local_operblock_runtime_context"
+        },
+        {
+          "path": "app/unified_db_schema.py",
+          "symbol": "MEDICAL_MIGRATION_SQL"
         }
       ]
     },
@@ -1738,7 +1771,7 @@
         "unified_preflight",
         "container"
       ],
-      "outcome": "После допуска SessionLease и фоновых проверок оболочка показывает встроенное рабочее место. Отмена входа завершает проверку и освобождает ресурсы."
+      "outcome": "Если другой ПК обновляет схему, вход ждёт до 60 секунд. Ожидание можно отменить. После допуска SessionLease и фоновых проверок открывается рабочее место."
     },
     {
       "id": "order_save",
@@ -1777,7 +1810,7 @@
         "clinical_journal",
         "medical_db"
       ],
-      "outcome": "Квитанция подтверждает запись без дубля. Неизвестный результат требует новой сверки. При подтверждённой временной ошибке можно повторить ту же команду, при конфликте нужно обновить карту."
+      "outcome": "Квитанция подтверждает запись без дубля. Если журнал занят, можно повторить проверку без отправки команды. При неизвестном результате дождитесь сверки. При конфликте обновите карту."
     },
     {
       "id": "operblock_protocol",
@@ -1803,7 +1836,7 @@
         "medical_db",
         "local_replica"
       ],
-      "outcome": "Медсестра получает обновление затронутой карты. Для чтения подходит реплика с требуемой версией. Если она отстаёт, данные поступают из общей БД."
+      "outcome": "Медсестра получает обновление карты. Если версия реплики недостаточна, данные читаются из общей БД. Для показа кэша ближайших назначений нужна свежая проверка версии монитором."
     },
     {
       "id": "emergency_fallback",
@@ -1825,10 +1858,10 @@
         "unified_shell",
         "container"
       ],
-      "outcome": "SessionShutdown дожидается завершения принятых записей и фоновых ресурсов, затем оболочка освобождает SessionLease и возвращает выбор ролей."
+      "outcome": "После завершения приёма в журнал SessionShutdown дожидается принятых записей и завершает фоновые задачи. При успешном освобождении SessionLease открывается выбор ролей. При ошибке освобождения сессии процесс завершается без повторного входа."
     }
   ],
-  "product_version": "5.2.2",
+  "product_version": "5.3.2",
   "scope_note": "Исходный снимок от 23.09.2026 с точечными обновлениями. Версия продукта относится к последней сверке потоков данных. Скриншоты README сделаны в сборке 5.1.0."
 }
 </script>
