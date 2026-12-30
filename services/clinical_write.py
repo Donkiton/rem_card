@@ -27,6 +27,7 @@ from rem_card.app.sqlite_shared import (
 )
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.data.dto import lab_orders_dto, procedures_dto, remcard_dto
+from rem_card.services.clinical_validation import ClinicalValidationError
 from rem_card.services.concurrency import EXPECTED_ABSENT, DataConflictError
 from rem_card.services.shift_service import ShiftService
 
@@ -722,6 +723,9 @@ class ClinicalWriteCoordinator:
             state = "conflict"
         else:
             state = self.terminal_state(exc)
+            # A failed rollback still needs receipt reconciliation, even for invalid input.
+            if state == "failed" and isinstance(exc, ClinicalValidationError):
+                state = "validation_rejected"
         retryable = state == "failed" and is_retryable_clinical_failure(exc)
         transition_failed = False
         try:
@@ -731,7 +735,7 @@ class ClinicalWriteCoordinator:
             logger.warning("Clinical write status update failed (%s, %s)", operation_id, type(journal_error).__name__)
         finally:
             with self._active_lock:
-                if transition_failed and state in {"failed", "conflict", "dependency_abandoned"}:
+                if transition_failed and state in {"failed", "validation_rejected", "conflict", "dependency_abandoned"}:
                     self._unrecorded_failures[operation_id] = (state, retryable)
                 self._active.discard(operation_id)
         return state
@@ -800,7 +804,7 @@ class ClinicalWriteCoordinator:
             return "wrong_database", False
         state = row["state"]
         retryable = bool(row["retryable"])
-        if state in {"pending", "unknown", "failed"}:
+        if state in {"pending", "unknown", "failed", "validation_rejected"}:
             started = monotonic()
             confirmed = probe.receipt(row["operation_id"])
             safe_write_metric("clinical_receipt_probe", round((monotonic()-started)*1000, 3),

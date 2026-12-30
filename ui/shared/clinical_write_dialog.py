@@ -3,6 +3,7 @@ from PySide6.QtWidgets import QPushButton
 from shiboken6 import isValid
 
 from rem_card.app.sqlite_shared import QueuedWriteDeadlineExceeded
+from rem_card.services.clinical_validation import ClinicalValidationError
 from rem_card.services.clinical_write import (
     ClinicalJournalBusy, ClinicalOrderDependencyPending, ClinicalWrite, is_retryable_clinical_failure,
 )
@@ -123,6 +124,15 @@ def show_clinical_write_failure(parent, error, *, message, refresh=None, retry=N
             parent, "Результат записи не подтверждён",
             f"{message}\n\nПроверьте данные после восстановления связи или повторного входа.",
         )
+        return
+
+    if isinstance(error, ClinicalValidationError):
+        response = CustomMessageBox.warning_with_actions(
+            parent, "Проверьте введённые данные", f"{message}\n\n{error}",
+            [("Понятно", CustomMessageBox.Ok)],
+        )
+        if response == CustomMessageBox.Ok and discard is not None:
+            discard_clinical_write(parent, discard, message=message, on_removed=on_discarded)
         return
 
     if is_retryable_clinical_failure(error) and retry is not None:
