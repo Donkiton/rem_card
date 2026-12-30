@@ -19,7 +19,7 @@ import time
 from contextlib import closing
 from typing import Callable
 
-from rem_card.app.sqlite_shared import db_writer_busy
+from rem_card.app.sqlite_shared import replica_writer_busy
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 
 _owned_workspaces: set[str] = set()
@@ -173,7 +173,8 @@ def _source_state(path: str) -> tuple[dict, dict]:
 
 def _wait_for_writer(lock_path: str, progress=None) -> bool:
     deadline = time.monotonic() + 2.0
-    while db_writer_busy(lock_path):
+    # Match the copy worker: an announced writer may not own db.lock yet.
+    while replica_writer_busy(lock_path):
         if progress:
             progress({"stage": "writer_wait"})
             progress = None
@@ -196,7 +197,7 @@ def _direct_without_seed(path: str, original: dict, progress, *,
     current, _ = _source_state(path)
     if current != original or os.path.exists(rotation):
         return False, "database is locked: source changed before direct check", False
-    if db_writer_busy(writer):
+    if replica_writer_busy(writer):
         return _WRITER_BUSY
     if progress:
         progress({"stage": "direct_check"})
@@ -282,7 +283,8 @@ def check_snapshot(path: str, workspace: str, *, lease_duration_sec: float = 183
         _local_destination,
     )
     from rem_card.app.startup_db_guard import _check_quick_direct, is_confirmed_db_corruption_reason
-    from rem_card.app.startup_diagnostics import startup_event, startup_span
+    from rem_card.app.startup_diagnostics import startup_context, startup_event, startup_span
+    from rem_card.app.startup_block_copy import enabled as block_copy_enabled
     from rem_card.app.role_admission import ADMISSION_TTL_SEC
     from rem_card.app import startup_snapshot_cache
 
@@ -314,6 +316,7 @@ def check_snapshot(path: str, workspace: str, *, lease_duration_sec: float = 183
         root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
         sync_message = {
             "central_db_path": path, "temp_db_path": snapshot_path,
+            "startup_block_copy": block_copy_enabled(path, snapshot_path, startup_context().get("role")),
             "rotation_lock_path": os.path.join(os.path.dirname(path), "db_rotation.lock"),
             "snapshot_lease_path": os.path.join(root, "locks", "replica_snapshots",
                                                  f"startup_{os.getpid()}.lock"),
@@ -332,7 +335,7 @@ def check_snapshot(path: str, workspace: str, *, lease_duration_sec: float = 183
             result = _copy_snapshot_with_writer_wait(sync_message, has_cache=cached is not None, stage=stage, pages=pages)
             if result is None:
                 return _WRITER_BUSY
-        # Backup API already quick_checked, checkpointed, closed and fsynced the
+        # The worker already quick_checked, checkpointed, closed and fsynced the
         # local snapshot. Verify its schema/cycle against the live source too.
         stage("source_confirmation")
         with startup_span("startup_source_confirmation", target="central_medical"):

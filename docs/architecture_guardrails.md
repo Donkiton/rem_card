@@ -12,7 +12,8 @@ python scripts\architecture_safety_check.py
 - write/DDL SQL из UI;
 - `DataService.run_write` из UI;
 - доступ UI к private service fields;
-- обход SQLite Backup API для живой БД;
+- обход SQLite Backup API для живой БД за пределами
+  [защищённого стартового снимка](source_of_truth_and_sync_contract.md#startup-block-copy);
 - изменение network SQLite profile.
 
 Зафиксированные инварианты network profile:

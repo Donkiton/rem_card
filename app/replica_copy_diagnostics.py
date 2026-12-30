@@ -88,6 +88,9 @@ class CopyDiagnostics:
         self.page_count_last = None
         self.page_count_max = 0
         self.backup_started = False
+        self.copy_method = "none"
+        self.blocks = 0
+        self.block_max_ms = 0.0
         self.source_sizes = {}
         self.result_status = "unknown"
         self.sync_mode = "unknown"
@@ -155,6 +158,19 @@ class CopyDiagnostics:
         return began
 
     @_quiet
+    def block_progress(self, remaining, total):
+        self.blocks += 1
+        now = time.perf_counter()
+        if self.previous_callback_exit is not None:
+            self.block_max_ms = max(self.block_max_ms, (now - self.previous_callback_exit) * 1000)
+        self.previous_callback_exit = now
+        if self.remaining_first is None:
+            self.remaining_first = remaining
+            self.page_count_first = total
+        self.remaining_last = remaining
+        self.page_count_last = self.page_count_max = total
+
+    @_quiet
     def callback_end(self, began):
         ended = time.perf_counter()
         if began is not None:
@@ -202,6 +218,8 @@ class CopyDiagnostics:
             error_class=type(error).__name__ if error is not None else "",
             failure_phase=self.failure_phase if error is not None else "",
             result_status=self.result_status, sync_mode=self.sync_mode,
+            copy_method=self.copy_method, block_count=self.blocks,
+            block_max_ms=round(self.block_max_ms, 3),
             total_ms=round(max(0, (ended - self.started) * 1000), 3),
             full_backup_ms=phases.get("full_backup", {}).get("total_ms", 0.0),
             phases=phases, sqlite_status_counts=dict(self.status_counts),
@@ -219,6 +237,9 @@ class CopyDiagnostics:
 
 
 class _NoDiagnostics:
+    def block_progress(self, *args):
+        pass
+
     def call(self, phase, function, *args, **kwargs):
         return function(*args, **kwargs)
 

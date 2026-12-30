@@ -2,7 +2,7 @@
 
 SQLite's rollback-journal file change counter is designed for cache invalidation:
 https://www.sqlite.org/fileformat.html#file_change_counter
-Only 100 header bytes are inspected; full central copies use SQLite's Backup API.
+This probe inspects only 100 header bytes. A caller may own the read lock.
 No SQLite connection or shared-file handle remains open between worker requests.
 """
 from __future__ import annotations

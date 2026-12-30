@@ -23,6 +23,10 @@ class StartupCheckAborted(RuntimeError):
 
 _runner = ContextVar("startup_readonly_check_runner", default=None)
 _migration_deadline = ContextVar("startup_migration_deadline", default=None)
+# A wedged SMB read must not keep the continuous SHARED lock for the whole
+# admission timeout. Healthy block copies report progress at least per block
+# when a block takes more than 100 ms.
+_GUARDED_READ_STALL_SEC = 3.0
 
 
 @contextmanager
@@ -174,19 +178,38 @@ def _stop_probe(process, path, workspace):
 
 
 def _await_probe(process, receiver, cancel, deadline, progress):
+    read_deadline = None
+
+    def observe(value):
+        nonlocal read_deadline
+        if isinstance(value, dict):
+            stage = value.get("stage")
+            if stage == "guarded_release":
+                read_deadline = None
+            elif stage == "guarded_read" or (read_deadline is not None and stage == "backup"):
+                read_deadline = time.monotonic() + _GUARDED_READ_STALL_SEC
+        if progress:
+            progress(value)
+
     result = None
     while True:
         if cancel.is_set():
             raise StartupCheckAborted()
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
+            raise StartupCheckAborted("timeout")
+        if read_deadline is not None and now >= read_deadline and not receiver.poll():
+            from rem_card.app.startup_diagnostics import startup_event
+            startup_event("startup_snapshot_aborted", reason="guarded_read_stall",
+                          stall_sec=_GUARDED_READ_STALL_SEC)
             raise StartupCheckAborted("timeout")
         if result is None and receiver.poll(0.025):
-            result = _receive_result(receiver, progress)
+            result = _receive_result(receiver, observe)
         process.join(0.025)
         if process.is_alive():
             continue
         while result is None and receiver.poll():
-            result = _receive_result(receiver, progress)
+            result = _receive_result(receiver, observe)
         if process.exitcode != 0 or result is None:
             raise StartupCheckAborted("worker_failed")
         if cancel.is_set():

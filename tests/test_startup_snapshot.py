@@ -61,6 +61,186 @@ def remember(payload):
     return admission.recent_admission(payload["admission"]["identity"]["path"])[0]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows handle and lock semantics")
+def test_guarded_copy_selection_is_limited_to_network_role_startup(tmp_path, monkeypatch):
+    from rem_card.app.startup_block_copy import enabled
+    network = r"\\server\share\archiv\rao_journal.db"
+    local = str(tmp_path / "validated.db")
+    monkeypatch.delenv("REMCARD_STARTUP_BLOCK_COPY", raising=False)
+    assert enabled(network, local, "doctor") and enabled(network, local, "nurse")
+    assert not enabled(local, local, "doctor")
+    assert not enabled(network, local, "settings")
+    assert not enabled(r"\\?\C:\db", local, "doctor")
+    monkeypatch.setenv("REMCARD_STARTUP_BLOCK_COPY", "0")
+    assert not enabled(network, local, "doctor")
+
+
+@pytest.fixture
+def guarded(source, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("closing a second file handle can release POSIX locks")
+    from rem_card.app import startup_block_copy as blocks
+    monkeypatch.setattr(blocks, "enabled", lambda *args: True)
+    monkeypatch.setattr(blocks, "BLOCK_BYTES", 4096)
+    return blocks
+
+
+def test_guarded_snapshot_pins_until_last_block_then_releases_before_local_checks(source, guarded):
+    events = []
+    with closing(sqlite3.connect(source, isolation_level=None, timeout=0)) as writer:
+        def progress(message):
+            events.append(message)
+            if "remaining" in message:
+                # This callback is best-effort. Record outcomes outside it.
+                try:
+                    writer.execute("BEGIN EXCLUSIVE")
+                except sqlite3.OperationalError as exc:
+                    events.append({"locked": exc.sqlite_errorcode})
+                else:
+                    writer.rollback()
+            elif message["stage"] == "guarded_release":
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.rollback()
+
+        before = source.read_bytes()
+        ok, data, corrupt = snapshots.check_snapshot(str(source), snapshots.create_workspace(),
+                                                     use_cache=False, progress=progress)
+    assert ok and not corrupt, data
+    assert {"stage": "guarded_release"} in events
+    pages = [e for e in events if "remaining" in e]
+    assert pages[0]["remaining"] > 0 and pages[-1]["remaining"] == 0
+    assert [e["locked"] for e in events if "locked" in e] == [sqlite3.SQLITE_BUSY] * len(pages)
+    assert source.read_bytes() == before
+    with closing(sqlite3.connect(json.loads(data)["snapshot"]["path"])) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert conn.execute("SELECT value FROM example").fetchone() == ("synthetic",)
+
+
+@pytest.mark.parametrize("fault", ["io", "digest", "stamp", "identity"])
+def test_guarded_failure_discards_candidate_without_direct_admission(source, guarded, fault, monkeypatch):
+    from rem_card.app import startup_db_guard, startup_snapshot_cache
+    monkeypatch.setattr(startup_db_guard, "_check_quick_direct", lambda *a, **k: pytest.fail("live scan"))
+    monkeypatch.setattr(startup_snapshot_cache, "store", lambda *a, **k: pytest.fail("published"))
+    original = guarded.capture_source_stamp
+    transfer = guarded._transfer
+    stamps = []
+
+    def stamp(*args):
+        value = original(*args)
+        stamps.append(value)
+        if fault == "stamp" and len(stamps) > 1:
+            return None
+        if fault == "identity":
+            return dict(value, identity={})
+        return value
+
+    def failing_transfer(src, dest, *args):
+        if fault == "io":
+            with open(dest, "xb") as file:
+                file.write(b"incomplete")
+            raise OSError("network read interrupted")
+        digest = transfer(src, dest, *args)
+        if fault == "digest":
+            with open(dest, "ab") as file:
+                file.write(b"changed")
+        return digest
+
+    monkeypatch.setattr(guarded, "capture_source_stamp", stamp)
+    monkeypatch.setattr(guarded, "_transfer", failing_transfer)
+    workspace = snapshots.create_workspace()
+    ok, _, corrupt = snapshots.check_snapshot(str(source), workspace, use_cache=False)
+    assert not ok and not corrupt and stamps
+    assert not any(name.startswith("validated.db") for name in os.listdir(workspace))
+    with closing(sqlite3.connect(source, timeout=0)) as conn:
+        conn.execute("BEGIN EXCLUSIVE")
+
+
+@pytest.mark.parametrize("failure", ["open", "write", "close", "verify"])
+def test_guarded_local_disk_failure_allows_checked_entry_without_seed(source, guarded, monkeypatch, failure):
+    class FullDisk:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def write(self, data):
+            if failure == "write":
+                raise OSError("disk full")
+            return self.handle.write(data)
+
+        def close(self):
+            self.handle.close()
+            if failure == "close":
+                raise OSError("close failed")
+
+    def open_fault(path, mode, **kwargs):
+        if os.path.basename(path) != "validated.db":
+            return open(path, mode, **kwargs)
+        if mode == "xb":
+            if failure == "open":
+                raise PermissionError("local disk read-only")
+            return FullDisk(open(path, mode, **kwargs))
+        assert failure == "verify"
+        raise OSError("local disk read failed")
+
+    monkeypatch.setattr(guarded, "open", open_fault, raising=False)
+    workspace = snapshots.create_workspace()
+    ok, data, corrupt = snapshots.check_snapshot(str(source), workspace, use_cache=False)
+    assert ok and not corrupt, data
+    assert json.loads(data)["snapshot"] is None
+    assert not any(name.startswith("validated.db") for name in os.listdir(workspace))
+
+
+def test_guarded_unsupported_stamp_uses_backup_api(source, guarded, monkeypatch):
+    monkeypatch.setattr(guarded, "capture_source_stamp", lambda *args: None)
+    monkeypatch.setattr(guarded, "_transfer", lambda *args: pytest.fail("unlocked copy"))
+    observed = []
+    from rem_card.app import local_metrics
+    def record(name, value, **fields):
+        if name == "replica_copy_summary":
+            observed.append(fields)
+
+    monkeypatch.setattr(local_metrics, "record_metric", record)
+    payload = checked(source)
+    assert observed[-1]["copy_method"] == "sqlite_backup"
+    assert observed[-1]["sqlite_status_counts"]["done"] == 1
+    assert payload["sync_mode"] == "full"
+    assert payload["snapshot"]["state"]["change_cursor"] == 1
+
+
+def test_guarded_copy_discards_partial_snapshot_and_waits_for_intent(source, guarded, monkeypatch):
+    from rem_card.app.sqlite_shared import clinical_writer_intent
+    writer = clinical_writer_intent(str(source.with_name("db.lock")))
+    started, finished = [], []
+    original = snapshots.replica_writer_busy
+
+    def busy(path):
+        waiting = original(path)
+        if waiting and started and not finished:
+            writer.__exit__(None, None, None)
+            finished.append(True)
+            with closing(sqlite3.connect(source, timeout=0)) as conn, conn:
+                conn.execute("INSERT INTO change_log VALUES (2, 'example')")
+                conn.execute("UPDATE example SET value='committed'")
+        return waiting
+
+    def progress(event):
+        if event.get("remaining", 0) > 0 and not started:
+            writer.__enter__()
+            started.append(True)
+
+    monkeypatch.setattr(snapshots, "replica_writer_busy", busy)
+    try:
+        ok, data, corrupt = snapshots.check_snapshot(str(source), snapshots.create_workspace(),
+                                                     use_cache=False, progress=progress)
+    finally:
+        if started and not finished:
+            writer.__exit__(None, None, None)
+    assert ok and not corrupt and finished, data
+    result = json.loads(data)["snapshot"]
+    assert result["state"]["change_cursor"] == 2
+    with closing(sqlite3.connect(result["path"])) as conn:
+        assert conn.execute("SELECT value FROM example").fetchone() == ("committed",)
+
+
 def test_snapshot_validates_source_without_central_quickcheck_and_without_writes(source, monkeypatch):
     from rem_card.app import startup_db_guard as guard
     before = source.read_bytes()

@@ -20,6 +20,32 @@ def _slow_probe(path, sender):
     conn.close()
 
 
+def _stalled_read(path, sender):
+    with sqlite3.connect(path) as conn:
+        conn.execute("BEGIN")
+        conn.execute("SELECT * FROM example").fetchone()
+        sender.send({"progress": {"stage": "guarded_read"}})
+        sender.send({"progress": {"stage": "backup", "remaining": 1, "total": 2}})
+        time.sleep(10)
+
+
+def test_stalled_guarded_reader_is_stopped_before_admission_timeout(tmp_path, monkeypatch):
+    from rem_card.app import startup_check_worker as worker
+    from rem_card.app import startup_diagnostics
+    path = _db(tmp_path)
+    events = []
+    monkeypatch.setattr(startup_diagnostics, "startup_event", lambda name, **kw: events.append(kw))
+    monkeypatch.setattr(worker, "_GUARDED_READ_STALL_SEC", 0.3)
+    started = time.monotonic()
+    with pytest.raises(StartupCheckAborted) as error:
+        run_startup_probe(str(path), threading.Event(), timeout=20, _target=_stalled_read)
+    assert error.value.reason == "timeout"
+    assert any(event.get("reason") == "guarded_read_stall" for event in events)
+    assert time.monotonic() - started < 5
+    with sqlite3.connect(path, timeout=0) as conn:
+        conn.execute("BEGIN EXCLUSIVE")
+
+
 def _db(tmp_path):
     path = tmp_path / "probe.db"
     with sqlite3.connect(path) as conn:

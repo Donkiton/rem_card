@@ -324,6 +324,49 @@ def _flush_snapshot_file(path):
         os.fsync(handle.fileno())
 
 
+def _backup_with_writer_priority(central_conn, temp_conn, writer_lock_path, report_backup_progress):
+    diagnostics = current_copy()
+    last_writer_probe = 0.0
+    backup_reported_full = False
+
+    def yield_to_writer(status: int, remaining: int, total: int) -> None:
+        nonlocal backup_reported_full, last_writer_probe
+        now = time.monotonic()
+        observed_at = diagnostics.callback_begin(status, remaining, total)
+        try:
+            if int(status) & 0xFF == getattr(sqlite3, "SQLITE_FULL", 13):
+                backup_reported_full = True
+            sqlite_busy = status in (
+                getattr(sqlite3, "SQLITE_BUSY", 5),
+                getattr(sqlite3, "SQLITE_LOCKED", 6),
+            )
+            if (
+                not sqlite_busy
+                and now - last_writer_probe < WRITER_LOCK_PROBE_INTERVAL_SEC
+            ):
+                report_backup_progress(remaining, total)
+                return
+            last_writer_probe = now
+            _yield_to_writer(writer_lock_path)
+            report_backup_progress(remaining, total)
+        finally:
+            diagnostics.callback_end(observed_at)
+
+    try:
+        diagnostics.copy_method = "sqlite_backup"
+        with connection_lifetimes.statement_scope(central_conn, source="replica_backup"):
+            diagnostics.call("full_backup", central_conn.backup,
+                temp_conn,
+                pages=LOCAL_REPLICA_BACKUP_PAGES,
+                progress=yield_to_writer,
+                sleep=0.01,
+            )
+    except Exception as exc:
+        if backup_reported_full or _is_proven_backup_destination_failure(exc):
+            raise LocalReplicaDestinationError(str(exc)) from exc
+        raise
+
+
 @observed_copy("direct_snapshot")
 def _sync_snapshot(
     message: dict[str, Any],
@@ -351,7 +394,8 @@ def _sync_snapshot(
     central_conn: sqlite3.Connection | None = None
     temp_conn: sqlite3.Connection | None = None
     failed = False
-    _remove_with_sidecars(temp_db_path)
+    if not _remove_with_sidecars(temp_db_path) and message.get("startup_block_copy"):
+        raise LocalReplicaDestinationError("startup workspace is busy")
     try:
         if progress_callback is not None:
             progress_callback("central_open")
@@ -391,15 +435,12 @@ def _sync_snapshot(
 
         with _local_destination():
             os.makedirs(os.path.dirname(temp_db_path), exist_ok=True)
-            temp_conn = diagnostics.call("local_open", _open_temp_replica, temp_db_path)
 
-        last_writer_probe = 0.0
         last_backup_progress_emit = 0.0
         last_backup_progress: tuple[int, int] | None = None
-        backup_reported_full = False
 
         def report_backup_progress(remaining: int, total: int) -> None:
-            """Emit bounded, content-free SQLite backup progress diagnostics."""
+            """Emit bounded, content-free snapshot progress in pages."""
             nonlocal last_backup_progress_emit, last_backup_progress
             remaining = max(0, int(remaining))
             total = max(0, int(total))
@@ -424,44 +465,28 @@ def _sync_snapshot(
                 last_backup_progress_emit = now
             last_backup_progress = current
 
-        def yield_to_writer(status: int, remaining: int, total: int) -> None:
-            nonlocal backup_reported_full, last_writer_probe
-            now = time.monotonic()
-            observed_at = diagnostics.callback_begin(status, remaining, total)
-            try:
-                if int(status) & 0xFF == getattr(sqlite3, "SQLITE_FULL", 13):
-                    backup_reported_full = True
-                sqlite_busy = status in (
-                    getattr(sqlite3, "SQLITE_BUSY", 5),
-                    getattr(sqlite3, "SQLITE_LOCKED", 6),
-                )
-                if (
-                    not sqlite_busy
-                    and now - last_writer_probe < WRITER_LOCK_PROBE_INTERVAL_SEC
-                ):
-                    report_backup_progress(remaining, total)
-                    return
-                last_writer_probe = now
-                _yield_to_writer(writer_lock_path)
-                report_backup_progress(remaining, total)
-            finally:
-                diagnostics.callback_end(observed_at)
-
         mark_stage("replica_backup")
         if progress_callback is not None:
             progress_callback("backup")
-        try:
+        copied = False
+        if message.get("startup_block_copy"):
+            from rem_card.app.startup_block_copy import copy_if_supported
+
+            def block_progress(remaining, total):
+                diagnostics.block_progress(remaining, total)
+                report_backup_progress(remaining, total)
+
+            diagnostics.copy_method = "guarded_blocks"
             with connection_lifetimes.statement_scope(central_conn, source="replica_backup"):
-                diagnostics.call("full_backup", central_conn.backup,
-                    temp_conn,
-                    pages=LOCAL_REPLICA_BACKUP_PAGES,
-                    progress=yield_to_writer,
-                    sleep=0.01,
+                copied = diagnostics.call(
+                    "full_backup", copy_if_supported, central_conn, central_db_path, temp_db_path,
+                    message.get("startup_source_identity"), lambda: _yield_to_writer(writer_lock_path),
+                    block_progress, progress_callback,
                 )
-        except Exception as exc:
-            if backup_reported_full or _is_proven_backup_destination_failure(exc):
-                raise LocalReplicaDestinationError(str(exc)) from exc
-            raise
+        with _local_destination():
+            temp_conn = diagnostics.call("local_open", _open_temp_replica, temp_db_path)
+        if not copied:
+            _backup_with_writer_priority(central_conn, temp_conn, writer_lock_path, report_backup_progress)
         mark_stage("replica_checkpoint")
         if progress_callback is not None:
             progress_callback("checkpoint")
@@ -708,6 +733,8 @@ def _sync_snapshot_with_network_lease_observed(
             source_identity = file_identity(central_db_path)
         except ValueError:
             source_identity = {}
+        if message.get("startup_block_copy"):
+            message = {**message, "startup_source_identity": source_identity}
         result = _sync_snapshot(
             message,
             before_backup=acquire_snapshot_gate,
