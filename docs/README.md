@@ -8,7 +8,7 @@
 
 Ниже — подробные технические регламенты и исторические материалы, преимущественно на русском.
 
-В RemCard 5.2 один `RemCard.exe` обслуживает четыре роли. Для обновлений используется `RemCardUpdater.exe`.
+Все четыре роли открываются из `RemCard.exe`. Для обновлений используется `RemCardUpdater.exe`.
 [Интерактивная карта](codemap/codemap.html) показывает пути чтения, записи и передачи данных между рабочими местами.
 
 ## Где хранятся изменения
@@ -22,7 +22,7 @@
 ## Действующие регламенты
 
 - [Приоритеты разработки](development_priorities.md) · [постановка задачи и передача этапов](../.agents/skills/issue-create/SKILL.md) · [исправление по Issue](../.agents/skills/issue-fix/SKILL.md).
-
+- [Оформление PR](../.agents/skills/pr-create/SKILL.md) · [сверка документации по истории PR](../.agents/skills/docs-update/SKILL.md).
 - [public_release_automation.md](public_release_automation.md) - автоматическое обновление сайта и README через подписанные PR после публикации GitHub Release; одноразовая настройка GitHub App.
 - [windows_installer.md](windows_installer.md) - исходники WPF-установщика, сборка из принятого full ZIP и изолированная приёмка обоих языков.
 - `versioning.md` - версия, changelog и full release-сборка.
@@ -38,9 +38,10 @@
 - [testing.md](testing.md) - единый runner локальных проверок и CI, группы core/ui/quality/regression, изоляция и проверка полноты отчётов.
 - [analytics_clinical_contract.md](analytics_clinical_contract.md) - периоды, источники, определения показателей, когорты и детализация аналитики РАО и оперблока.
 - [analytics_implementation_matrix.md](analytics_implementation_matrix.md) - состав реализованной аналитики и результаты проверок на момент её внедрения.
-- [Обслуживание общей папки](storage_maintenance.md) — запуск у врача в полночь, ручная проверка, сроки хранения и журнал результатов.
+- [Обслуживание общей папки](storage_maintenance.md) — обслуживание журналов в полночь, очистка PDF в 05:00 и ручная проверка.
 - [Технические журналы](runtime_log_storage.md) — локальные файлы, сетевое зеркало аудита по месяцам и защита активных сегментов.
 - [Аварийные отчёты](crash_reporting.md) — обработка входящих, месячные сводки и восстановление после сбоя.
+- [Разбор инцидентов](incident_diagnostics.md) · [движение пациентов и реплика](movement_sync_troubleshooting.md) · [сборка мусора в Qt](gui_gc.md).
 - [database_operation_diagnostics.md](database_operation_diagnostics.md) - диагностика чтения и записи SQLite, загрузки назначений и резервирования.
 - [medical_audit_log.md](medical_audit_log.md) - отдельный аудит изменений медицинских таблиц и его ограничения.
 - `metric_aggregation.md` - минутные сводки штатных метрик, сохранение аномалий, временная диагностика и независимый откат второго этапа.
@@ -66,3 +67,5 @@
 ## Legacy в коде
 
 В проекте остается совместимость с legacy-данными: импорт старых JSON-настроек в settings DB, перенос старых фоновых файлов из `icon`, compatibility aliases для journal/remcard callers, legacy order/status migration paths. Это не "мертвый код" по одному только названию `legacy`; удалять такие места можно только после отдельной миграционной проверки и regression gates.
+
+<!-- docs-update: through=2612c2eb78403bd7c07d9caecf73aa60ac36cc22 -->

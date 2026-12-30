@@ -23,11 +23,13 @@
 
 ## Funktionen der aktuellen Version
 
-### Gemeinsame Anwendung 5.1
+### Eine Anwendung für alle Rollen
 
 Ärztlicher Arbeitsplatz, Pflegearbeitsplatz, elektiver und Notfall-OP werden aus einem gemeinsamen Fenster geöffnet. Beim Rollenwechsel schließt die Anwendung die bereits angenommenen Schreibvorgänge ab und gibt die Ressourcen der vorherigen Sitzung frei. Die Datenbankprüfung und die Vorbereitung des Arbeitsplatzes zeigen ihren jeweiligen Status an; der Einstieg kann abgebrochen werden. Die Startdiagnose hilft, Verzögerungen beim Öffnen der Anwendung und der jeweiligen Rolle zu untersuchen.
 
 Die Auswahl des Datenordners ist in die Anwendung integriert. Ein gemeinsamer Wartungsmodus koordiniert den Datenbankzugriff der Arbeitsplätze. Ist die zentrale Datenbank nicht erreichbar, prüft der Notfallzugang, ob eine lokale Kopie vorhanden, verwendbar und ausreichend aktuell ist. Die Rückkehr zum Netzwerkbetrieb und die Übertragung der Änderungen erfolgen in einem gesonderten Ablauf.
+
+In den Administratoreinstellungen können Sie unter **Startmeldungen** («Объявления при запуске») Text und Anzeigezeitraum festlegen und vor dem Speichern die Vorschau öffnen.
 
 ### Patientenkurve und Schichtarbeit
 
@@ -35,9 +37,15 @@ Die Patientenkurve umfasst Anordnungen und deren Durchführung, Vitalparameter u
 
 Nach dem Speichern kann der Arzt die Kurve verlassen, sobald das lokale Journal alle übermittelten Änderungen angenommen hat und keine neueren Bearbeitungen vorliegen. Das Anordnungsblatt ist nach Abschluss des Schreibvorgangs wieder bearbeitbar. Andere Arbeitsplätze sehen die Anordnungen nach Bestätigung durch die gemeinsame Datenbank und Aktualisierung der Kurve.
 
-Auf der Registerkarte **„Ernährung“ («Диета»)** legt das ärztliche Personal den Ernährungsplan fest und wendet bearbeitbare Vorlagen an; die Pflege dokumentiert die tatsächliche Aufnahme. Eine verweigerte Zufuhr lässt sich als **0 ml** speichern. Dokumentierte Ernährungsmengen fließen in die Flüssigkeitsbilanz ein; eigene Änderungen können schrittweise rückgängig gemacht werden. Eine Prüfung der Datensatzversion verhindert, dass Änderungen anderer Benutzer überschrieben werden.
+Eine Änderung der Verlegungs- oder Todeszeit unter Ereignisse / Verlegungen verschiebt auch die Zeitgrenze für die Eingabe von Vitalwerten. Bei einem Konflikt mit vorhandenen Einträgen wird die Änderung abgelehnt.
 
-Dokumente für Eingriffe, darunter zentralvenöse Katheter, Lumbalpunktionen und Bluttransfusionen, sowie PDF-Berichte zur Patientenkurve und zum OP-Fall stehen zur Verfügung.
+Auf der Registerkarte **„Ernährung“ («Диета»)** legt das ärztliche Personal den Ernährungsplan fest und wendet bearbeitbare Vorlagen an; die Pflege dokumentiert die tatsächliche Aufnahme. Eine verweigerte Zufuhr lässt sich als **0 ml** speichern. Die tatsächliche Aufnahme zählt zur Flüssigkeitsbilanz. Eine Prüfung der Datensatzversion verhindert, dass Änderungen anderer Benutzer überschrieben werden. Nach dem Speichern des Plans lädt die Registerkarte die Daten neu. Schlägt das Laden fehl, prüfen Sie den gespeicherten Plan vor einer erneuten Eingabe.
+
+**Letzten Eintrag rückgängig machen.** Bei Vitalwerten, stündlicher Bilanz und tatsächlicher Nahrungsaufnahme zählt die letzte gespeicherte Aktion im jeweiligen Abschnitt der Patientenkurve. Sie kann von einem anderen Teammitglied stammen. Prüfen Sie den Eintrag und die wiederherzustellenden Werte. Ändert sich der Verlauf währenddessen, prüfen und bestätigen Sie die aktualisierten Angaben erneut.
+
+**Flüssigkeitsbilanz.** Volumenangaben in ml oder l werden direkt übernommen. Bei Lösungen mit einer Massenangabe teilt RemCard die Dosis in mg durch die Konzentration in mg/ml. Fehlt die Konzentration, verwendet RemCard das Volumen der ersten gelisteten Darreichungsform und die Standarddosis, sofern die Masseneinheiten umgerechnet werden können. Andernfalls zählt nur das bekannte Lösungsmittelvolumen. Bei Inhalationen entfallen Arznei- und Lösungsmittel sowohl am Bildschirm als auch im Ausdruck.
+
+Dokumente für Eingriffe, darunter zentralvenöse Katheter, Lumbalpunktionen und Bluttransfusionen, sowie PDF-Berichte zur Patientenkurve und zum OP-Fall stehen zur Verfügung. Beim Laden des Editors im Hintergrund zeigt die Fortschrittsanzeige den Namen des Eingriffs.
 
 ### Rechner und Überwachung der Flüssigkeitstherapie bei Verbrennungen
 

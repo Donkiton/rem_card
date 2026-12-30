@@ -67,6 +67,7 @@ Orders, completion marks and fluid balance across the 08:00–08:00 shift.
 
 - **Patient chart** — orders and administration, vital signs, fluid balance, ventilation, nutrition, procedures and laboratory results.
 - **Team workflows** — doctor and nurse workspaces, planned and emergency operating rooms, and ICU–OR handover.
+- **Networked doctor and nurse charts** — the workstation logs changes locally. The shared database confirms writes in the background. After an interruption, RemCard [checks pending actions](docs/guide/architecture.en.md) at the next sign-in.
 - **Clinical tools** — infusion, electrolyte and burn calculators, plus PDF reports.
 - **Archive and analytics** — patient and surgical-case history, filters, comparisons and charts.
 
@@ -86,7 +87,7 @@ For source setup, data-folder selection and updates, follow the [setup guide](do
 
 | Guide | What you will find |
 | --- | --- |
-| [Features](docs/guide/features.en.md) | Workspaces, charting, nutrition, calculators and analytics. |
+| [Features](docs/guide/features.en.md) | Workspaces, undoing chart entries, fluid balance calculations, nutrition and analytics. |
 | [Setup and maintenance](docs/guide/setup.en.md) | Source setup, installation, updates, data safety and developer checks. |
 | [Architecture](docs/guide/architecture.en.md) | Shared data, synchronization and the interactive code map. |
 

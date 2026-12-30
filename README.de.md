@@ -67,6 +67,7 @@ Anordnungen, Durchführungsnachweise und Flüssigkeitsbilanz über die Schicht v
 
 - **Patientenkurve** — Anordnungen und Durchführung, Vitalparameter, Flüssigkeitsbilanz, Beatmung, Ernährung, Eingriffe und Laborwerte.
 - **Zusammenarbeit im Team** — ärztliche und pflegerische Arbeitsplätze, elektiver und Notfall-OP sowie Übergabe zwischen Intensivstation und OP.
+- **Patientenkurve im Netzwerk für Arzt und Pflege** — der Arbeitsplatz erfasst Änderungen im lokalen Journal. Die gemeinsame Datenbank bestätigt sie im Hintergrund. Nach einer Störung [prüft RemCard offene Vorgänge](docs/guide/architecture.de.md) bei der nächsten Anmeldung.
 - **Klinische Werkzeuge** — Infusions-, Elektrolyt- und Verbrennungsrechner sowie PDF-Berichte.
 - **Archiv und Analysen** — Patienten- und OP-Fallhistorie, Filter, Vergleiche und Diagramme.
 
@@ -86,7 +87,7 @@ Den Start aus dem Quellcode, die Auswahl des Datenordners und Updates beschreibt
 
 | Anleitung | Inhalt |
 | --- | --- |
-| [Funktionen](docs/guide/features.de.md) | Arbeitsplätze, Patientenkurve, Ernährung, Rechner und Analysen. |
+| [Funktionen](docs/guide/features.de.md) | Arbeitsplätze, Rücknahme von Einträgen, Flüssigkeitsbilanz, Ernährung und Analysen. |
 | [Start und Wartung](docs/guide/setup.de.md) | Start aus dem Quellcode, Installation, Updates, Datensicherheit und Entwicklerprüfungen. |
 | [Architektur](docs/guide/architecture.de.md) | Gemeinsame Daten, Synchronisierung und interaktive Architekturkarte. |
 
