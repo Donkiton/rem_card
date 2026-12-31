@@ -107,6 +107,13 @@ def _hold_snapshot_locks_until_killed(pipe, gate_path, lease_path):
     time.sleep(60)
 
 
+def _delayed_lock_cleanup(pipe, lock_paths, worker_pid):
+    from rem_card.app.local_replica_worker import _cleanup_stopped_worker_entry
+
+    time.sleep(0.85)
+    _cleanup_stopped_worker_entry(pipe, lock_paths, worker_pid)
+
+
 class _BlockingWorkerClient:
     def __init__(self):
         self.started = threading.Event()
@@ -304,6 +311,13 @@ class LocalReplicaSyncTest(unittest.TestCase):
             self.assertFalse(temp_path.exists())
             self.assertFalse(Path(f"{temp_path}-wal").exists())
 
+            # The scheduler settles a slow lock helper outside the sync
+            # deadline. A manual retry must observe the same boundary.
+            client.settle_pending_cleanup()
+            self.assertIsNone(client._cleanup_process)
+            self.assertIsNone(client._cleanup_required_pid)
+            self.assertFalse(Path(client.snapshot_gate_path).exists())
+            self.assertFalse(Path(client.snapshot_lease_path).exists())
             result = client.sync(
                 local_state={},
                 temp_db_path=str(temp_path),
@@ -1563,6 +1577,85 @@ class LocalReplicaSyncTest(unittest.TestCase):
             "LocalReplicaWorkerTimeout",
         )
         self.assertEqual(health["retry_backoff_sec"], 60.0)
+
+    def test_slow_cleanup_does_not_multiply_one_timeout_or_overlap_workers(self):
+        client = LocalReplicaWorkerClient(
+            central_db_path=str(self.central_path),
+            snapshot_lease_dir=str(self.root / "slow-cleanup-leases"),
+        )
+        self.replica = LocalReplicaSync(
+            central_db_path=str(self.central_path),
+            local_db_path=str(self.local_path),
+            worker_client=client,
+        )
+        callback = Mock()
+        self.replica.set_failure_callback(callback)
+        with (
+            patch("rem_card.app.local_replica_worker._cleanup_stopped_worker_entry", _delayed_lock_cleanup),
+            patch("rem_card.app.local_replica_sync.report_background_sync_failure") as report,
+            patch("rem_card.app.local_replica_sync.request_replica_crash_delivery"),
+            patch("rem_card.app.local_replica_sync.record_metric") as metric,
+        ):
+            with patch.object(client, "sync", side_effect=LocalReplicaWorkerTimeout(0.25)):
+                self.assertFalse(self.replica.sync_once())
+            retry_at = self.replica._next_retry_not_before
+            client._cleanup_required_pid = 987654
+            self.assertFalse(client._terminate())
+            helper = client._cleanup_process
+            self.assertIsNotNone(helper)
+            for _ in range(2):
+                self.assertFalse(self.replica.sync_once())
+                self.assertIs(client._cleanup_process, helper)
+                self.assertIsNone(client._process)
+                self.assertEqual(self.replica.consecutive_failures, 1)
+                self.assertEqual(self.replica.last_sync_error_class, "LocalReplicaWorkerTimeout")
+                self.assertEqual(self.replica._next_retry_not_before, retry_at)
+            client.settle_pending_cleanup()
+            self.assertIsNone(client._cleanup_process)
+            self.assertIsNone(client._cleanup_required_pid)
+            self.assertTrue(self.replica.sync_once())
+            self.assertEqual(self.replica.consecutive_failures, 0)
+        report.assert_not_called()
+        callback.assert_not_called()
+        self.assertEqual(
+            [call.kwargs["reason"] for call in metric.call_args_list
+             if call.args[0] == "local_replica_sync_deferred"],
+            ["lock_cleanup", "lock_cleanup"],
+        )
+
+    def test_late_cleanup_rejection_is_counted_once_before_retry(self):
+        client = LocalReplicaWorkerClient(
+            central_db_path=str(self.central_path),
+            snapshot_lease_dir=str(self.root / "failed-cleanup-leases"),
+        )
+        self.replica = LocalReplicaSync(
+            central_db_path=str(self.central_path),
+            local_db_path=str(self.local_path),
+            worker_client=client,
+        )
+        alive = True
+        client._cleanup_required_pid = 987654
+        client._cleanup_started_at = time.monotonic() - 0.85
+        client._cleanup_process = SimpleNamespace(is_alive=lambda: alive, close=lambda: None)
+        client._cleanup_pipe = SimpleNamespace(
+            poll=lambda _: True, close=lambda: None,
+            recv=lambda: {"local_replica_snapshot_gate": False, "local_replica_snapshot": True},
+        )
+        with patch.object(client, "_bounded_cleanup_stopped_worker_locks") as cleanup:
+            self.assertFalse(self.replica.sync_once())
+            self.assertEqual(self.replica.consecutive_failures, 0)
+            alive = False
+            client.settle_pending_cleanup()
+            self.assertFalse(self.replica.sync_once())
+            self.assertEqual(self.replica.consecutive_failures, 1)
+            self.assertEqual(self.replica.last_sync_error_class, "LocalReplicaWorkerError")
+            self.assertEqual(self.replica.health_snapshot()["retry_backoff_sec"], 60.0)
+            cleanup.assert_not_called()
+            cleanup.return_value = True
+            with patch("rem_card.app.local_replica_sync.request_replica_crash_delivery"):
+                self.assertTrue(self.replica.sync_once())
+            cleanup.assert_called_once_with(987654, deadline=None)
+            self.assertEqual(self.replica.consecutive_failures, 0)
 
     def test_old_empty_lock_is_quarantined_before_reuse(self):
         lock_path = self.root / "empty.lock"

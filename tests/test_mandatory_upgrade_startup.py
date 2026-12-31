@@ -61,6 +61,10 @@ medical = pathlib.Path(context.medical_db_path)
 assert medical.is_relative_to(baza)
 assert pathlib.Path(context.settings_db_path).is_relative_to(baza)
 with sqlite3.connect(medical) as connection:
+    if version < 32:
+        for name in schema.receipt_history.TRIGGERS:
+            connection.execute(f'DROP TRIGGER "{name}"')
+        connection.execute("DELETE FROM meta WHERE key GLOB 'receipt_history_*'")
     if version < 30:
         for name in schema.AUDIT_HISTORY_TRIGGERS:
             connection.execute(f'DROP TRIGGER "{name}"')
@@ -114,7 +118,7 @@ try:
     assert replica is not None and pending == [replica]
     assert pathlib.Path(replica.local_db_path).is_relative_to(pathlib.Path(os.environ['LOCALAPPDATA']))
     with sqlite3.connect(medical) as central:
-        assert central.execute('SELECT MAX(version) FROM schema_migrations').fetchone() == (31,)
+        assert central.execute('SELECT MAX(version) FROM schema_migrations').fetchone() == (32,)
         assert schema.is_unified_schema_ready(central)
     assert json.loads(policy_path.read_text(encoding='utf-8'))['min_client_version'] == '5.1.15'
     assert replica._read_local_state()['schema_revision'] == str(version)
@@ -155,19 +159,19 @@ try:
     assert first_request['schema_revision'] == str(version)
     assert first_response['status'] == 'snapshot_ready', first_response
     assert first_response['sync_mode'] == 'full', first_response
-    expected_full_reason = 'schema_revision_changed' if version == 30 else 'schema_mismatch'
+    expected_full_reason = 'schema_mismatch'
     assert first_response['full_reason'] == expected_full_reason, first_response
-    assert first_response['state']['schema_revision'] == '31'
+    assert first_response['state']['schema_revision'] == '32'
     assert first_response['source_identity'] == admission.file_identity(str(medical))
     assert replica.last_state['change_cursor'] >= required
-    assert replica._read_local_state()['schema_revision'] == '31'
+    assert replica._read_local_state()['schema_revision'] == '32'
     with sqlite3.connect(replica.local_db_path) as local:
         assert schema.is_unified_schema_ready(local)
         assert local.execute('SELECT full_name FROM patients WHERE id=?', (patient_id,)).fetchone() == (
             'synthetic after upgrade',
         )
     provenance = replica_provenance.read_baseline(replica.local_db_path, admission.file_identity(str(medical)))
-    assert provenance and provenance['state']['schema_revision'] == '31'
+    assert provenance and provenance['state']['schema_revision'] == '32'
     assert provenance['state']['change_cursor'] >= required
     assert manager.fetch_one_remcard('SELECT full_name FROM patients WHERE id=?', (patient_id,))[0] == (
         'synthetic after upgrade'
@@ -175,7 +179,7 @@ try:
     with manager.snapshot_read_scope('test_mandatory_upgrade_read_source'):
         assert manager.current_snapshot_read_source() == 'local_replica'
     report = {
-        'old_schema': version, 'role': role, 'new_schema': 31,
+        'old_schema': version, 'role': role, 'new_schema': 32,
         'seed_was_ready': False, 'sync_mode': first_response['sync_mode'],
         'full_reason': first_response.get('full_reason'), 'required_cursor_observed': True,
     }
@@ -192,7 +196,7 @@ print('MANDATORY_UPGRADE_CHECK ' + json.dumps(report))
 '''
 
 
-@pytest.mark.parametrize("version", [26, 27, 28, 29, 30])
+@pytest.mark.parametrize("version", [26, 27, 28, 29, 30, 31])
 @pytest.mark.parametrize("role", ["doctor", "nurse"])
 def test_old_preflight_seed_stays_not_ready_until_real_sync_of_upgraded_database(tmp_path, version, role):
     source = Path(__file__).resolve().parents[1]
@@ -232,6 +236,6 @@ def test_old_preflight_seed_stays_not_ready_until_real_sync_of_upgraded_database
                if line.startswith("MANDATORY_UPGRADE_CHECK ")]
     assert len(reports) == 1
     report = json.loads(reports[0])
-    assert report["old_schema"] == version and report["new_schema"] == 31
+    assert report["old_schema"] == version and report["new_schema"] == 32
     assert report["role"] == role and report["sync_mode"] == "full"
     assert report["seed_was_ready"] is False and report["required_cursor_observed"] is True

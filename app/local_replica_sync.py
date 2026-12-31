@@ -17,6 +17,7 @@ from rem_card.app.local_metrics import record_metric
 from rem_card.app.local_replica_worker import (
     DEFAULT_REPLICA_SYNC_TIMEOUT_SEC,
     MAX_REPLICA_SYNC_TIMEOUT_SEC,
+    LocalReplicaCleanupPending,
     LocalReplicaRotationBusy,
     LocalReplicaSnapshotBusy,
     LocalReplicaSourceBusy,
@@ -431,6 +432,7 @@ class LocalReplicaSync:
             self._reset_snapshot_blocked(outcome="stopped")
             return False
         except (
+            LocalReplicaCleanupPending,
             LocalReplicaRotationBusy,
             LocalReplicaSnapshotBusy,
             LocalReplicaWriterBusy,
@@ -440,24 +442,13 @@ class LocalReplicaSync:
             else:
                 self._reset_snapshot_blocked()
             reason = {
+                LocalReplicaCleanupPending: "lock_cleanup",
                 LocalReplicaRotationBusy: "rotation_busy",
                 LocalReplicaSnapshotBusy: "snapshot_busy",
                 LocalReplicaWriterBusy: "writer_busy",
                 LocalReplicaSourceBusy: "writer_busy",
             }[type(exc)]
-            with self._lock:
-                if reason == "writer_busy":
-                    self._writer_resume_at = time.monotonic() + self._writer_cooldown_sec
-                # A competing snapshot or clinical write is expected with two
-                # clients. It must not degrade a healthy replica or erase a
-                # preceding real failure before a successful sync recovers it.
-                if self.consecutive_failures <= 0:
-                    self.last_sync_error = None
-                    self.last_sync_error_class = type(exc).__name__
-                    self._current_backoff_sec = self.sync_interval_sec
-                self._next_retry_not_before = (
-                    time.monotonic() + self._current_backoff_sec
-                )
+            self._defer_sync(reason, type(exc).__name__)
             record_metric(
                 "local_replica_sync_deferred",
                 1,
@@ -586,6 +577,23 @@ class LocalReplicaSync:
         except Exception as exc:
             self.logger.warning("Local replica failure reporting failed: %s", exc)
 
+    def _defer_sync(self, reason: str, error_class: str) -> None:
+        # A deferral must neither degrade a healthy replica nor erase a
+        # preceding real failure before a successful sync recovers it.
+        with self._lock:
+            now = time.monotonic()
+            if reason == "writer_busy":
+                self._writer_resume_at = now + self._writer_cooldown_sec
+            if self.consecutive_failures <= 0:
+                self.last_sync_error = None
+                self.last_sync_error_class = error_class
+                self._current_backoff_sec = self.sync_interval_sec
+            if reason == "lock_cleanup":
+                # Preserve any unspent backoff without charging it twice.
+                self._next_retry_not_before = max(self._next_retry_not_before, now + self.sync_interval_sec)
+            else:
+                self._next_retry_not_before = now + self._current_backoff_sec
+
     def _reset_snapshot_blocked(self, *, outcome: str = "interrupted") -> None:
         if self._snapshot_blocked_since is not None:
             record_metric(
@@ -666,6 +674,8 @@ class LocalReplicaSync:
             self.sync_once()
             self._last_attempt_finished = time.monotonic()
             self._last_attempt_duration = self._last_attempt_finished - started
+            if isinstance(self._worker_client, LocalReplicaWorkerClient):
+                self._worker_client.settle_pending_cleanup()
 
     def _fast_sync_cooldown(self):
         minimum_gap = min(self.sync_interval_sec, self._last_attempt_duration * 0.5)

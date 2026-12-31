@@ -536,7 +536,7 @@ def validate_medical_db_snapshot(path: str) -> SnapshotValidationResult:
 
 
 def emergency_storage_compatible(snapshot: SnapshotValidationResult) -> bool:
-    # Older layouts retain their exact-version checks, never the 30 -> 31 exception.
+    # Older layouts retain their exact-version checks.
     return snapshot.ok and (snapshot.schema_version < 30 or bool(snapshot.details.get("storage_compatible")))
 
 
@@ -554,7 +554,8 @@ def snapshot_matches_metadata(snapshot: SnapshotValidationResult, recorded: int,
 def compatible_emergency_schema(base: SnapshotValidationResult, current: SnapshotValidationResult) -> bool:
     if not emergency_storage_compatible(base) or not emergency_storage_compatible(current):
         return False
-    return base.schema_version == current.schema_version or (base.schema_version, current.schema_version) == (30, 31)
+    # Migrations 31 and 32 only add metadata and triggers, no clinical columns.
+    return base.schema_version == current.schema_version or 30 <= base.schema_version < current.schema_version <= 32
 
 
 def _validate_settings_db_snapshot_uncached(path: str) -> SnapshotValidationResult:
