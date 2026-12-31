@@ -1974,6 +1974,21 @@ class FileWriteLock:
             expected_owner_source=owner_source,
         )
 
+    def stopped_local_owner_absent(self, *, owner_pid: int, owner_source: str) -> bool:
+        """A missing/replaced lock is safe. An unreadable owner is inconclusive."""
+        snapshot = self._read_lock_snapshot()
+        if not snapshot.exists:
+            return snapshot.reason == "missing"
+        if not snapshot.readable:
+            return False
+        payload = snapshot.payload or {}
+        pid = _coerce_lock_pid(payload.get("pid"))
+        host = str(payload.get("host") or "")
+        source = str(payload.get("source") or "")
+        if pid is None or not host or not source:
+            return False
+        return pid != owner_pid or source != owner_source or not _same_host(host, socket.gethostname())
+
     def cleanup_abandoned(
         self,
         *,

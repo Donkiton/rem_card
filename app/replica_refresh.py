@@ -11,7 +11,7 @@ from contextlib import closing
 
 from rem_card.app.sqlite_uri import build_sqlite_file_uri
 from rem_card.app import sqlite_connection_diagnostics as connection_lifetimes
-from rem_card.app.db_wait_diagnostics import bind_connection, mark_stage
+from rem_card.app.db_wait_diagnostics import bind_connection, mark_replica_phase, mark_stage
 
 
 def incremental_enabled() -> bool:
@@ -109,6 +109,7 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
     # so local disk work cannot prolong the central clinical writer's wait.
     with connection_lifetimes.closing_connection(_open_central_readonly(source_path)) as source:
         try:
+            mark_replica_phase("replica_delta_source_probe")
             before = read_admission_state(source, source_path)
         except ValueError as exc:
             if "identity is unavailable" in str(exc):
@@ -116,12 +117,15 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
             raise
         if str(before["schema"]["journal_mode"]).lower() != "delete":
             return {"status": "full_required", "reason": "unsupported_network_profile"}
+        mark_replica_phase("replica_delta_baseline")
         baseline = read_baseline(local_path, before["identity"])
         if (message.get("baseline_source_identity") != before["identity"]
                 and baseline is None):
             return {"status": "full_required", "reason": "baseline_source_identity_unknown"}
+        mark_replica_phase("replica_delta_source_stamp")
         stamp = capture_source_stamp(source, source_path)
         try:
+            mark_replica_phase("replica_delta_local_open")
             local = sqlite3.connect(build_sqlite_file_uri(local_path, mode="ro"),
                                     uri=True, isolation_level=None, timeout=0.25)
             connection_lifetimes.register_connection(local, local_path, source="replica_delta_local", readonly=True, new=True)
@@ -139,10 +143,12 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
             check_fence()
             if package["status"] == "full_required":
                 return package
+            mark_replica_phase("replica_delta_verify")
             after = read_admission_state(source, source_path)
             if before != after:
                 raise sqlite3.OperationalError("database is locked: source changed during delta")
             if package["status"] == "unchanged" and not message.get("require_snapshot"):
+                mark_replica_phase("replica_delta_source_stamp")
                 final_stamp = stamp if capture_source_stamp(source, source_path) == stamp else None
                 check_fence()
                 return {"status": "unchanged", "state": package["state"],
@@ -173,17 +179,21 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
                     mark_stage("replica_delta_quick_check")
                     progress("quick_check")
                     with _local_destination():
+                        mark_replica_phase("replica_delta_checkpoint")
                         checkpoint = candidate.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                         if checkpoint and int(checkpoint[0]):
                             raise sqlite3.OperationalError("local delta checkpoint failed")
+                        mark_replica_phase("replica_delta_quick_check")
                         rows = candidate.execute("PRAGMA quick_check").fetchall()
                         if len(rows) != 1 or tuple(rows[0]) != ("ok",):
                             raise sqlite3.DatabaseError("local delta quick_check failed")
+                        mark_replica_phase("replica_local_state")
                         state = _read_database_state(candidate)
                         if any(state.get(k) != package["state"].get(k)
                                for k in ("db_cycle", "change_cursor", "schema_revision")):
                             raise sqlite3.DatabaseError("local delta watermark mismatch")
                 check_fence()
+                mark_replica_phase("replica_delta_verify")
                 if read_admission_state(source, source_path) != before:
                     raise sqlite3.OperationalError("database is locked: source changed before delta publication")
                 mark_stage("replica_delta_fsync")
@@ -191,6 +201,7 @@ def try_incremental_snapshot(message: dict, *, check_cancel, progress, check_bou
                 with _local_destination(), open(temp_path, "r+b") as handle:
                     handle.flush()
                     os.fsync(handle.fileno())
+                mark_replica_phase("replica_delta_source_stamp")
                 final_stamp = stamp if capture_source_stamp(source, source_path) == stamp else None
                 check_fence()
                 return {"status": "snapshot_ready", "state": state, "temp_db_path": temp_path,

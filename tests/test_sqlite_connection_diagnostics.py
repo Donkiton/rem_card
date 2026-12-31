@@ -256,3 +256,84 @@ def test_replica_readonly_factory_registers_and_closes_central_source(tmp_path):
         row, = snapshot(path)["local_connection_candidates"]
         assert row["readonly_at_creation"] is True and row["scope"] == "worker"
     assert snapshot(path)["connection_registry_size"] == 0
+
+
+def _blocked_replica_worker(pipe, *args):
+    """Run the actual worker loop with a synthetic stalled SQLite statement."""
+    import time
+    from rem_card.app import local_replica_worker as worker
+
+    def blocked(_message, *, progress_callback, **_kwargs):
+        progress_callback("delta_collect")
+        waits.mark_stage("replica_delta_collect")
+        conn = sqlite3.connect(":memory:")
+        conn.create_function("delay", 1, lambda _: time.sleep(20))
+        with waits.replica_read_step("runtime_write_receipts", "central", "size"):
+            conn.execute("SELECT delay(?)", ("PRIVATE_PARAM",))
+
+    worker._sync_snapshot_with_network_lease_observed = blocked
+    pipe.send("ready")
+    worker._worker_main(pipe, *args)
+
+
+def test_replica_timeout_retains_exact_sql_step_after_worker_is_killed(tmp_path, monkeypatch):
+    from rem_card.app import local_metrics, local_replica_worker as worker
+
+    events = {}
+    client = worker.LocalReplicaWorkerClient(central_db_path=str(tmp_path / "archiv" / "central.db"))
+    monkeypatch.setattr(worker, "_worker_main", _blocked_replica_worker)
+    monkeypatch.setattr(local_metrics, "record_metric", lambda name, value, **kw: events.update({name: kw}))
+    try:
+        client._ensure_started()
+        assert client._pipe.poll(15) and client._pipe.recv() == "ready"
+        with pytest.raises(worker.LocalReplicaWorkerTimeout):
+            client.sync(local_state=None, temp_db_path=str(tmp_path / "snapshot.db"), timeout_sec=0.8)
+    finally:
+        client.close(timeout_sec=3)
+
+    event = events["replica_worker_interrupted"]
+    assert event["stage"] == "delta_collect"
+    assert event["worker_stage"] == "replica_delta_collect"
+    assert event["replica_table"] == "runtime_write_receipts"
+    assert event["replica_side"] == "central"
+    assert event["replica_step"] == "size"
+    assert 0 < event["replica_step_ms"] <= event["stage_wait_ms"] + 100
+    assert "PRIVATE_PARAM" not in repr(event) and str(tmp_path) not in repr(event)
+
+
+def test_replica_trace_distinguishes_nested_lock_probe_and_clears_completed_sql():
+    trace = waits.ReplicaWorkerTrace()
+    with waits.observe("replica_snapshot", stage="replica_delta_collect") as op:
+        op.payload["sync_id"] = "run"
+        op.replica_trace = trace
+        with waits.replica_read_step("runtime_write_receipts", "local", "tail"):
+            with waits.replica_probe("writer"):
+                event = trace.snapshot("run")
+                assert event["replica_probe"] == "writer"
+                assert event["replica_step"] == "tail"
+                assert event["replica_probe_ms"] <= event["replica_step_ms"]
+            assert "replica_probe" not in trace.snapshot("run")
+        assert trace.snapshot("run") == {"worker_stage": "replica_delta_collect"}
+        waits.mark_replica_phase("replica_delta_source_stamp")
+        assert trace.snapshot("run") == {"worker_stage": "replica_delta_source_stamp"}
+
+
+def test_replica_trace_ignores_stale_torn_and_sensitive_fields():
+    trace = waits.ReplicaWorkerTrace()
+    trace.publish("run", "PRIVATE_STAGE", waits.tick_ns(), "PRIVATE_TABLE", "PRIVATE_SIDE", "PRIVATE_STEP")
+    assert "PRIVATE" not in repr(trace.snapshot("run"))
+    assert trace.snapshot("previous") == {}
+    trace.sequence += 1
+    assert trace.snapshot("run") == {}
+
+
+def test_unavailable_replica_trace_is_optional():
+    context = Mock()
+    context.RawValue.side_effect = OSError("no shared memory")
+    assert waits.ReplicaWorkerTrace.create(context) is None
+    with waits.observe("replica_snapshot", stage="replica_delta_collect") as op:
+        op.payload["sync_id"] = "run"
+        op.replica_trace = Mock()
+        op.replica_trace.publish.side_effect = RuntimeError("trace unavailable")
+        with waits.replica_read_step("runtime_write_receipts", "local", "tail"):
+            assert op.replica_trace is None

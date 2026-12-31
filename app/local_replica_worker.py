@@ -15,7 +15,10 @@ from contextlib import contextmanager
 from typing import Any
 
 from rem_card.app.db_lifecycle import DB_CYCLE_META_KEY
-from rem_card.app.db_wait_diagnostics import observe, observed_call, mark_stage, current_operation, bind_connection
+from rem_card.app.db_wait_diagnostics import (
+    ReplicaWorkerTrace, observe, observed_call, mark_stage, current_operation, bind_connection,
+    mark_replica_phase, replica_probe,
+)
 from rem_card.app.sqlite_shared import (
     FileWriteLock, configure_connection, describe_sqlite_lock_holder, replica_writer_busy as db_writer_busy,
 )
@@ -33,7 +36,8 @@ WRITER_LOCK_PROBE_INTERVAL_SEC = 0.1
 BACKUP_PROGRESS_IPC_INTERVAL_SEC = 0.1
 WORKER_POLL_SLICE_SEC = 0.05
 WORKER_STOP_WAIT_SEC = 0.5
-STOPPED_WORKER_CLEANUP_TIMEOUT_SEC = 0.5
+STOPPED_WORKER_CLEANUP_TIMEOUT_SEC = 5.0
+_CLEANUP_INITIAL_WAIT_SEC = 0.35
 
 
 class LocalReplicaWorkerError(RuntimeError):
@@ -52,6 +56,10 @@ class LocalReplicaWorkerError(RuntimeError):
 
 class LocalReplicaWorkerCancelled(LocalReplicaWorkerError):
     """The worker operation was intentionally cancelled by client shutdown."""
+
+
+class LocalReplicaCleanupPending(LocalReplicaWorkerError):
+    """A previous worker's cleanup is still in progress. No sync was started."""
 
 
 class LocalReplicaWorkerTimeout(LocalReplicaWorkerError):
@@ -153,8 +161,10 @@ class _DeltaCoordinationProbe:
         self.probe_count += 1
         try:
             _yield_to_writer(self.writer_lock_path)
-            if self.rotation_lock_path and os.path.exists(self.rotation_lock_path):
-                raise LocalReplicaRotationBusy()
+            if self.rotation_lock_path:
+                with replica_probe("rotation"):
+                    if os.path.exists(self.rotation_lock_path):
+                        raise LocalReplicaRotationBusy()
         finally:
             self.probe_ms += (time.perf_counter() - started) * 1000.0
             self._next_probe_at = time.monotonic() + WRITER_LOCK_PROBE_INTERVAL_SEC
@@ -482,6 +492,7 @@ def _sync_snapshot(
                 raise sqlite3.DatabaseError(
                     f"local replica quick_check failed: {quick_row[0] if quick_row else 'empty'}"
                 )
+            mark_replica_phase("replica_local_state")
             snapshot_state = diagnostics.call("local_state", _read_database_state, temp_conn)
             temp_conn.close()
         temp_conn = None
@@ -521,18 +532,23 @@ def _sync_snapshot(
 
 
 def _yield_to_writer(writer_lock_path: str) -> None:
-    if writer_lock_path and current_copy().call("writer_probe", db_writer_busy, writer_lock_path):
-        raise LocalReplicaWriterBusy()
+    if writer_lock_path:
+        with replica_probe("writer"):
+            if current_copy().call("writer_probe", db_writer_busy, writer_lock_path):
+                raise LocalReplicaWriterBusy()
 
 
 def _sync_snapshot_with_network_lease(
     message: dict[str, Any],
     *,
+    worker_trace: ReplicaWorkerTrace | None = None,
     progress_callback: Callable[[str], None] | None = None,
     backup_progress_callback: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     with observe("replica_snapshot", resource=message.get("central_db_path"), stage="replica_lease_wait") as op:
         op.payload["sync_id"] = message.get("sync_id")
+        op.replica_trace = worker_trace
+        op.publish_replica_step()
         result = _sync_snapshot_with_network_lease_observed(
             message,
             progress_callback=progress_callback,
@@ -702,9 +718,11 @@ def _sync_snapshot_with_network_lease_observed(
         from rem_card.app.role_admission import file_identity
         from rem_card.app.replica_source_stamp import capture_source_stamp
         with connection_lifetimes.closing_connection(diagnostics.call("source_open", _open_central_readonly, central_db_path)) as stamp_conn:
+            mark_replica_phase("replica_source_stamp")
             source_stamp = diagnostics.call("source_stamp", capture_source_stamp, stamp_conn, central_db_path)
             diagnostics.source_stamp("before", source_stamp)
         try:
+            mark_replica_phase("replica_file_identity")
             source_identity = file_identity(central_db_path)
         except ValueError:
             source_identity = {}
@@ -714,11 +732,13 @@ def _sync_snapshot_with_network_lease_observed(
             progress_callback=progress_callback,
             backup_progress_callback=backup_progress_callback,
         )
+        mark_replica_phase("replica_file_identity")
         if source_identity and file_identity(central_db_path) != source_identity:
             _remove_with_sidecars(str(message["temp_db_path"]))
             raise LocalReplicaRotationBusy()
         result["source_identity"] = source_identity
         with connection_lifetimes.closing_connection(diagnostics.call("source_open", _open_central_readonly, central_db_path)) as stamp_conn:
+            mark_replica_phase("replica_source_stamp")
             final_stamp = diagnostics.call("source_stamp", capture_source_stamp, stamp_conn, central_db_path)
             diagnostics.source_stamp("after", final_stamp)
             result["source_stamp"] = source_stamp if final_stamp == source_stamp else None
@@ -814,11 +834,11 @@ def _cleanup_stopped_worker_entry(
     try:
         for path, source in paths_and_sources:
             try:
-                result[source] = bool(
-                    FileWriteLock(path).cleanup_stopped_local_owner(
-                        owner_pid=worker_pid,
-                        owner_source=source,
-                    )
+                lock = FileWriteLock(path)
+                result[source] = lock.cleanup_stopped_local_owner(
+                    owner_pid=worker_pid, owner_source=source,
+                ) or lock.stopped_local_owner_absent(
+                    owner_pid=worker_pid, owner_source=source,
                 )
             except Exception:
                 result[source] = False
@@ -832,7 +852,7 @@ def _cleanup_stopped_worker_entry(
             pass
 
 
-def _worker_main(pipe) -> None:
+def _worker_main(pipe, worker_trace=None) -> None:
     while True:
         try:
             message = pipe.recv()
@@ -849,6 +869,7 @@ def _worker_main(pipe) -> None:
         def send_progress(stage):
             nonlocal last_stage
             last_stage = str(stage or "")
+            mark_replica_phase(f"replica_{last_stage}")
             pipe.send({"progress": last_stage})
 
         try:
@@ -857,6 +878,7 @@ def _worker_main(pipe) -> None:
                     "ok": True,
                     **_sync_snapshot_with_network_lease(
                         message,
+                        worker_trace=worker_trace,
                         progress_callback=send_progress,
                         backup_progress_callback=lambda remaining, total: pipe.send(
                             {
@@ -917,12 +939,15 @@ class LocalReplicaWorkerClient:
         self._closing = threading.Event()
         self._process = None
         self._pipe = None
+        self._worker_trace = None
         self._fenced = False
         self._active_temp_path = ""
         self._cleanup_process = None
         self._cleanup_pipe = None
         self._cleanup_required_pid: int | None = None
         self._cleanup_completed_pid: int | None = None
+        self._cleanup_started_at: float | None = None
+        self._cleanup_failure_pending = False
         self.local_writer_pending: Callable[[], bool] | None = None
 
     def _pending_cleanup_stage(self):
@@ -938,32 +963,20 @@ class LocalReplicaWorkerClient:
                 raise LocalReplicaWorkerCancelled(
                     "Процесс локальной реплики останавливается"
                 )
-            if self._fenced:
-                if not self._terminate_locked():
-                    raise LocalReplicaWorkerError(
-                        "Предыдущий процесс локальной реплики не завершён; новый запуск запрещён",
-                        stage=self._pending_cleanup_stage(),
-                    )
-            if not self._reap_cleanup_locked():
-                raise LocalReplicaWorkerError(
-                    "Очистка предыдущего процесса локальной реплики не завершена", stage="lock_cleanup",
-                )
             if (
-                self._process is not None
+                not self._fenced and self._cleanup_required_pid is None
+                and self._cleanup_process is None and self._process is not None
                 and self._is_alive(self._process)
                 and self._pipe is not None
             ):
                 return
-            if not self._terminate_locked():
-                raise LocalReplicaWorkerError(
-                    "Предыдущий процесс локальной реплики не удалось завершить",
-                    stage=self._pending_cleanup_stage(),
-                )
+            self._prepare_worker_restart()
             context = multiprocessing.get_context("spawn")
             parent_pipe, child_pipe = context.Pipe(duplex=True)
+            self._worker_trace = ReplicaWorkerTrace.create(context)
             process = context.Process(
                 target=_worker_main,
-                args=(child_pipe,),
+                args=(child_pipe, self._worker_trace),
                 name="RemCardLocalReplicaWorker",
                 daemon=True,
             )
@@ -979,6 +992,22 @@ class LocalReplicaWorkerClient:
             # Process IDs may be reused. A new worker must never inherit the
             # previous owner's completed cleanup marker.
             self._cleanup_completed_pid = None
+
+    def _prepare_worker_restart(self) -> None:
+        # A late rejection must reach the scheduler once, before another
+        # attempt can replace it with a new in-progress cleanup.
+        reaped = self._reap_cleanup_locked()
+        if reaped and not self._cleanup_failure_pending and self._terminate_locked():
+            return
+        if self._cleanup_process is not None:
+            raise LocalReplicaCleanupPending(
+                "Идёт очистка блокировок предыдущего процесса реплики", stage="lock_cleanup",
+            )
+        self._cleanup_failure_pending = False
+        raise LocalReplicaWorkerError(
+            "Не удалось подтвердить остановку и очистку предыдущего процесса реплики",
+            stage=self._pending_cleanup_stage(),
+        )
 
     @staticmethod
     def _is_alive(process) -> bool:
@@ -1091,15 +1120,10 @@ class LocalReplicaWorkerClient:
         *,
         deadline: float | None = None,
     ) -> bool:
-        if not self._reap_cleanup_locked(
-            stop_if_alive=False,
-            deadline=deadline,
-        ):
+        if not self._reap_cleanup_locked(deadline=deadline):
             return False
         if self._cleanup_completed_pid == worker_pid:
             return True
-        if deadline is not None and time.monotonic() >= deadline:
-            return False
         if deadline is not None and deadline - time.monotonic() < 0.05:
             return False
         self._cleanup_completed_pid = None
@@ -1115,9 +1139,11 @@ class LocalReplicaWorkerClient:
             name="RemCardReplicaLockCleanup",
             daemon=True,
         )
+        self._cleanup_started_at = time.monotonic()
         try:
             cleanup.start()
         except Exception:
+            self._cleanup_started_at = None
             receiving.close()
             sending.close()
             logging.getLogger(__name__).warning(
@@ -1129,84 +1155,102 @@ class LocalReplicaWorkerClient:
         sending.close()
         self._cleanup_process = cleanup
         self._cleanup_pipe = receiving
-        try:
-            receiving.poll(
-                self._remaining(deadline, STOPPED_WORKER_CLEANUP_TIMEOUT_SEC)
-            )
-        except Exception:
-            pass
-        reaped = self._reap_cleanup_locked(
-            stop_if_alive=True,
-            deadline=deadline,
-        )
+        # A short foreground wait only bounds the caller. A slow Windows spawn
+        # or SMB request can finish during backoff, without a second process.
+        wait_until = deadline if deadline is not None else self._cleanup_started_at + _CLEANUP_INITIAL_WAIT_SEC
+        reaped = self._reap_cleanup_locked(deadline=wait_until)
         return reaped and self._cleanup_completed_pid == worker_pid
 
-    def _reap_cleanup_locked(
-        self,
-        *,
-        stop_if_alive: bool = True,
-        deadline: float | None = None,
-    ) -> bool:
-        cleanup = self._cleanup_process
-        receiving = self._cleanup_pipe
-        if cleanup is None:
-            if receiving is not None:
-                try:
-                    receiving.close()
-                except Exception:
-                    pass
-                self._cleanup_pipe = None
-            return True
-        if receiving is not None:
-            try:
-                if receiving.poll(0):
-                    receiving.recv()
-                    self._cleanup_completed_pid = self._cleanup_required_pid
-            except (EOFError, OSError):
-                pass
-        # A previous close may have spent its budget just after terminating
-        # cleanup. Only a bounded close can wait for Windows to signal exit.
-        if not stop_if_alive and deadline is not None and self._is_alive(cleanup):
-            remaining = self._remaining(deadline, 0.2)
-            if remaining > 0:
-                try:
+    def settle_pending_cleanup(self) -> None:
+        """Service an outstanding helper during backoff on the existing sync thread."""
+        while not self._closing.is_set():
+            with self._state_lock:
+                if self._cleanup_process is None:
+                    return
+                if self._reap_cleanup_locked(deadline=time.monotonic() + WORKER_POLL_SLICE_SEC):
+                    if self._cleanup_completed_pid == self._cleanup_required_pid:
+                        self._cleanup_required_pid = None
+                    return
+                if self._cleanup_expired():
+                    # Even after kill, Windows may not have signalled process
+                    # exit. Keep the handle and let the next call reap it.
+                    return
+
+    def _cleanup_expired(self) -> bool:
+        return (self._cleanup_started_at is not None
+                and time.monotonic() - self._cleanup_started_at >= STOPPED_WORKER_CLEANUP_TIMEOUT_SEC)
+
+    def _wait_cleanup_exit(self, cleanup, deadline: float | None) -> bool:
+        try:
+            if deadline is not None and self._is_alive(cleanup):
+                remaining = self._remaining(deadline, STOPPED_WORKER_CLEANUP_TIMEOUT_SEC)
+                if self._cleanup_started_at is not None:
+                    remaining = min(remaining, self._remaining(
+                        self._cleanup_started_at + STOPPED_WORKER_CLEANUP_TIMEOUT_SEC,
+                        STOPPED_WORKER_CLEANUP_TIMEOUT_SEC,
+                    ))
+                if remaining > 0:
                     cleanup.join(timeout=remaining)
-                except (OSError, ValueError):
-                    return False
-        if self._is_alive(cleanup) and stop_if_alive:
-            try:
+            if self._is_alive(cleanup) and self._cleanup_expired():
                 cleanup.terminate()
                 cleanup.join(timeout=self._remaining(deadline, 0.2))
                 if self._is_alive(cleanup):
                     cleanup.kill()
                     cleanup.join(timeout=self._remaining(deadline, 0.2))
-            except Exception:
-                pass
-        if self._is_alive(cleanup):
-            # Retain the handle and coalesce future requests into this cleanup
-            # attempt.  Subsequent lifecycle calls can reap it once death is
-            # observable; they never spawn an overlapping cleanup process.
+        except (OSError, ValueError):
             return False
-        if receiving is not None and self._cleanup_completed_pid is None:
-            try:
-                if receiving.poll(0):
-                    receiving.recv()
-                    self._cleanup_completed_pid = self._cleanup_required_pid
-            except (EOFError, OSError):
-                pass
-        if receiving is not None:
-            try:
-                receiving.close()
-            except Exception:
-                pass
+        return not self._is_alive(cleanup)
+
+    @staticmethod
+    def _cleanup_confirmed(receiving) -> bool:
         try:
-            cleanup.close()
+            result = receiving.recv() if receiving is not None and receiving.poll(0) else None
+        except (EOFError, OSError):
+            return False
+        return (isinstance(result, dict)
+                and result.get("local_replica_snapshot_gate") is True
+                and result.get("local_replica_snapshot") is True)
+
+    def _reap_cleanup_locked(self, *, deadline: float | None = None) -> bool:
+        cleanup = self._cleanup_process
+        if cleanup is None:
+            return True
+        if not self._wait_cleanup_exit(cleanup, deadline):
+            return False
+        # The reply contains only two flags and fits in a single pipe message.
+        # A dead helper or an arbitrary reply is not proof of lock cleanup.
+        if self._cleanup_confirmed(self._cleanup_pipe):
+            self._cleanup_completed_pid = self._cleanup_required_pid
+        self._cleanup_failure_pending = self._cleanup_completed_pid != self._cleanup_required_pid
+        if self._cleanup_started_at is not None:
+            self._record_cleanup_result()
+        for handle in (self._cleanup_pipe, cleanup):
+            if handle is not None:
+                try:
+                    handle.close()
+                except (OSError, ValueError):
+                    pass
+        self._cleanup_process = self._cleanup_pipe = self._cleanup_started_at = None
+        return True
+
+    def _record_cleanup_result(self) -> None:
+        completed = self._cleanup_completed_pid == self._cleanup_required_pid
+        if not completed:
+            logging.getLogger(__name__).warning(
+                "Local replica lock cleanup not confirmed (worker_pid=%s, budget_expired=%s)",
+                self._cleanup_required_pid, self._cleanup_expired(),
+            )
+        try:
+            from rem_card.app.local_metrics import record_metric
+            record_metric(
+                "replica_worker_lock_cleanup_ms",
+                round((time.monotonic() - self._cleanup_started_at) * 1000, 3),
+                worker_pid=self._cleanup_required_pid,
+                completed=completed,
+                budget_ms=round(STOPPED_WORKER_CLEANUP_TIMEOUT_SEC * 1000),
+            )
         except Exception:
             pass
-        if self._cleanup_process is cleanup:
-            self._cleanup_process = None
-            self._cleanup_pipe = None
-        return True
 
     def can_cleanup_temp_path(self, temp_db_path: str) -> bool:
         candidate = os.path.abspath(temp_db_path)
@@ -1381,7 +1425,8 @@ class LocalReplicaWorkerClient:
             from rem_card.app.local_metrics import record_metric
             record_metric("replica_worker_interrupted", 1, sync_id=sync_id, stage=stage, outcome=outcome,
                           worker_pid=getattr(self._process, "pid", None), worker_exitcode=exitcode,
-                          budget_ms=round(budget * 1000), stage_wait_ms=round((started - stage_started) * 1000, 3))
+                          budget_ms=round(budget * 1000), stage_wait_ms=round((started - stage_started) * 1000, 3),
+                          **(self._worker_trace.snapshot(sync_id) if self._worker_trace is not None else {}))
         except Exception:
             pass
         stopped = self._terminate()

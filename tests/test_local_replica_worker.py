@@ -353,3 +353,70 @@ def test_close_reaps_previous_cleanup_within_remaining_budget(tmp_path, monkeypa
     assert client.close(timeout_sec=0.1)
     assert len(waits) == 1 and 0 < waits[0] <= 0.1
     assert client._cleanup_process is client._cleanup_required_pid is None
+
+
+@pytest.mark.parametrize("reply, confirmed", [
+    ({"local_replica_snapshot_gate": True, "local_replica_snapshot": True}, True),
+    ({"local_replica_snapshot_gate": False, "local_replica_snapshot": True}, False),
+    ({"local_replica_snapshot_gate": True, "local_replica_snapshot": False}, False),
+    ({"local_replica_snapshot_gate": True}, False),
+    (None, False),
+])
+def test_cleanup_requires_both_locks_confirmed(tmp_path, reply, confirmed):
+    from types import SimpleNamespace
+
+    client = worker.LocalReplicaWorkerClient(central_db_path=str(tmp_path / "central.db"))
+    client._cleanup_required_pid = 42
+    client._cleanup_process = SimpleNamespace(is_alive=lambda: False, close=lambda: None)
+    client._cleanup_pipe = SimpleNamespace(poll=lambda _: True, recv=lambda: reply, close=lambda: None)
+    client.settle_pending_cleanup()
+    assert (client._cleanup_required_pid is None) is confirmed
+    assert client._cleanup_process is client._cleanup_pipe is None
+
+
+def test_cleanup_worker_preserves_replaced_missing_and_invalid_locks(tmp_path, monkeypatch):
+    import json
+    import socket
+    from types import SimpleNamespace
+
+    source = "local_replica_snapshot_gate"
+    gate = tmp_path / "gate.lock"
+    lease = tmp_path / "lease.lock"
+    paths = ((str(gate), source), (str(lease), "local_replica_snapshot"))
+    results = []
+    pipe = SimpleNamespace(send=results.append, close=lambda: None)
+    monkeypatch.setattr("rem_card.app.sqlite_shared.is_local_pid_alive", lambda _: True)
+    for pid, ok in [(99, True), (42, False), (None, False)]:
+        contents = json.dumps(dict(pid=pid, host=socket.gethostname(), source=source))
+        gate.write_text(contents, encoding="utf-8")
+        worker._cleanup_stopped_worker_entry(pipe, paths, 42)
+        assert results.pop() == {source: ok, "local_replica_snapshot": True}
+        assert gate.read_text(encoding="utf-8") == contents
+        assert not lease.exists()
+    gate.write_bytes(b"{")
+    worker._cleanup_stopped_worker_entry(pipe, paths, 42)
+    assert results.pop()[source] is False
+    assert gate.read_bytes() == b"{"
+
+
+def test_pending_cleanup_only_terminated_after_its_own_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    client = worker.LocalReplicaWorkerClient(central_db_path=str(tmp_path / "central.db"))
+    client._cleanup_required_pid = 42
+    client._cleanup_started_at = worker.time.monotonic()
+    stops = []
+    client._cleanup_process = SimpleNamespace(
+        is_alive=lambda: not stops, terminate=lambda: stops.append("stop"),
+        join=lambda timeout: None, close=lambda: None,
+    )
+    monkeypatch.setattr(worker.multiprocessing, "get_context", lambda *_: pytest.fail("overlapping cleanup"))
+    with pytest.raises(worker.LocalReplicaCleanupPending):
+        client._ensure_started()
+    assert not stops
+    assert client._process is None
+    client._cleanup_started_at -= worker.STOPPED_WORKER_CLEANUP_TIMEOUT_SEC + 1
+    client.settle_pending_cleanup()
+    assert stops == ["stop"]
+    assert client._cleanup_required_pid == 42
+    assert client._cleanup_process is None

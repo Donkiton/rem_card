@@ -26,9 +26,12 @@ def _legacy_standby(tmp_path, operblock, *, version=30):
         (network / folder).mkdir()
     _write_restore_probe_client_policy(str(network / "config" / "client_policy.json"))
     with closing(sqlite3.connect(medical)) as conn, conn:
-        if version == 30:
-            conn.execute("DELETE FROM schema_migrations WHERE version=31")
-            conn.execute("UPDATE meta SET value=30 WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,))
+        if version < 32:
+            for name in schema.receipt_history.TRIGGERS:
+                conn.execute(f'DROP TRIGGER "{name}"')
+            conn.execute("DELETE FROM meta WHERE key GLOB 'receipt_history_*'")
+            conn.execute("DELETE FROM schema_migrations WHERE version > ? AND version < 1000", (version,))
+            conn.execute("UPDATE meta SET value=? WHERE key=?", (version, schema.SCHEMA_FASTPATH_META_KEY))
         if operblock:
             conn.execute("INSERT INTO schema_migrations(version,note) VALUES(?,'operblock')", (operblock,))
         legacy = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
@@ -40,7 +43,7 @@ def _legacy_standby(tmp_path, operblock, *, version=30):
 
 
 @pytest.mark.parametrize("operblock,resume", [(0, False), (1012, False), (1013, True), (1012, True)])
-@pytest.mark.parametrize("remote_version", [30, 31])
+@pytest.mark.parametrize("remote_version", [30, 31, 32])
 def test_legacy_emergency_to_reviewed_merge(tmp_path, operblock, resume, remote_version):
     store, paths = _legacy_standby(tmp_path, operblock)
     remote = paths["source_medical_db_path"]
@@ -56,15 +59,19 @@ def test_legacy_emergency_to_reviewed_merge(tmp_path, operblock, resume, remote_
     assert ctx.mode == "emergency" and Path(ctx.medical_db_path).is_relative_to(tmp_path)
     db = DatabaseManager(ctx.medical_db_path, ctx.medical_db_path, runtime_context=ctx, role="nurse")
     assert db.close(timeout_sec=5)
-    assert get_db_schema_version(meta.local_db_path) == 31
+    assert get_db_schema_version(meta.local_db_path) == 32
     assert get_db_schema_version(meta.base_snapshot_path) == 30
-    if remote_version == 30:
+    if remote_version == 31:
+        with closing(sqlite3.connect(remote)) as conn, conn:
+            conn.execute("INSERT INTO schema_migrations(version,note) VALUES(31,'previous')")
+            conn.execute("UPDATE meta SET value=31 WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,))
+    if remote_version < 32:
         legacy = EmergencyModeAMergeService(role="nurse", runtime_context=ctx, store=store, **paths)
         check = legacy._validate_remote_unchanged(meta, legacy._network_context(), whole_file=True)
         assert check["code"] == "schema_incompatible"
     with closing(sqlite3.connect(meta.local_db_path)) as conn, conn:
         conn.execute("INSERT INTO vitals(admission_id, datetime, pulse) VALUES(1,'2026-06-01T08:10:00',76)")
-    if remote_version == 31:
+    if remote_version == 32:
         with closing(sqlite3.connect(remote)) as conn, conn:
             schema.ensure_unified_schema(conn)
     probe = EmergencyRestoreProbe(role="nurse", runtime_context=ctx, store=store, session_metadata=meta,
@@ -115,7 +122,7 @@ def test_invalid_active_schema_metadata_blocks_resume(tmp_path):
         assert not decision.allowed and decision.status == "active_session_invalid"
 
 
-@pytest.mark.parametrize("base_version", [30, 31])
+@pytest.mark.parametrize("base_version", [30, 31, 32])
 def test_incompatible_remote_blocks_merge_at_final_recheck(tmp_path, base_version):
     store, paths = _legacy_standby(tmp_path, 1012, version=base_version)
     meta = store.create_active_session_from_standby(store.read_standby_metadata())
@@ -126,19 +133,19 @@ def test_incompatible_remote_blocks_merge_at_final_recheck(tmp_path, base_versio
         schema.ensure_unified_schema(conn)
         conn.commit()
         assert service._validate_remote_unchanged(meta, context)["ok"]
-        if base_version == 31:
+        if base_version == 32:
             conn.execute("INSERT INTO schema_migrations(version,note) VALUES(1013,'operblock')")
             conn.commit()
             assert service._validate_remote_unchanged(meta, context)["ok"]
             assert service._validate_remote_unchanged(meta, context, whole_file=True)["code"] == "schema_incompatible"
-        for sql in ("INSERT INTO schema_migrations(version,note) VALUES(32,'future')",
-                    "UPDATE meta SET value=32 WHERE key='unified_schema_fastpath_rev'",
+        for sql in ("INSERT INTO schema_migrations(version,note) VALUES(33,'future')",
+                    "UPDATE meta SET value=33 WHERE key='unified_schema_fastpath_rev'",
                     f'DROP TRIGGER "{schema._AUDIT_CHANGE_TRIGGERS[0]}"'):
             conn.execute("BEGIN")
             conn.execute(sql)
             conn.commit()
             check = service._validate_remote_unchanged(meta, context)
             assert check["code"] == "schema_incompatible"
-            conn.execute("DELETE FROM schema_migrations WHERE version=32")
-            conn.execute("UPDATE meta SET value=31 WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,))
+            conn.execute("DELETE FROM schema_migrations WHERE version=33")
+            conn.execute("UPDATE meta SET value=32 WHERE key=?", (schema.SCHEMA_FASTPATH_META_KEY,))
             conn.commit()

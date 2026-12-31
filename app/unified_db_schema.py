@@ -3,10 +3,11 @@ import os
 import sqlite3
 from typing import Optional
 from rem_card.app.client_build_profile import database_upgrades_disabled, require_compatible_schema
+from rem_card.app import receipt_history
 
 SCHEMA_FASTPATH_META_KEY = "unified_schema_fastpath_rev"
-SCHEMA_FASTPATH_REV = 31
-SCHEMA_MIN_MIGRATION_VERSION = 31
+SCHEMA_FASTPATH_REV = 32
+SCHEMA_MIN_MIGRATION_VERSION = 32
 # Operblock records its own migrations (1001+) in the same table.
 MEDICAL_MIGRATION_SQL = "SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000"
 # 5.1.15 deliberately advances the shared schema contract. A mistakenly
@@ -378,6 +379,8 @@ def _schema_contract_satisfied(
 
     if min_version >= 30 and not _all_sqlite_master_objects_exist(conn, "trigger", _AUDIT_CHANGE_TRIGGERS):
         return False
+    if min_version >= 32 and not _all_sqlite_master_objects_exist(conn, "trigger", tuple(receipt_history.TRIGGERS)):
+        return False
 
     if not deep_column_check:
         return True
@@ -397,8 +400,8 @@ def emergency_storage_details(conn: sqlite3.Connection, version: int) -> dict:
     return {
         "fastpath_revision": revision,
         "legacy_max_version": legacy_max,
-        "storage_compatible": version in (30, 31) and revision in (30, 31) and _schema_contract_satisfied(
-            conn, deep_column_check=True, min_migration_version=30, medical_version=version,
+        "storage_compatible": version in (30, 31, 32) and revision == version and _schema_contract_satisfied(
+            conn, deep_column_check=True, min_migration_version=version, medical_version=version,
         ),
     }
 
@@ -844,6 +847,9 @@ def _finish_schema_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR REPLACE INTO meta(key,value) SELECT 'audit_history_max_id', COALESCE(MAX(id), 0) FROM medical_audit_log")
     _mark_schema_migration(conn, 30, "track medical audit rows for incremental replica refresh")
     _mark_schema_migration(conn, 31, "mandatory 5.2.6 contract; clinical storage unchanged")
+    if not _all_sqlite_master_objects_exist(conn, "trigger", tuple(receipt_history.TRIGGERS)):
+        receipt_history.install(conn)
+    _mark_schema_migration(conn, 32, "track recent receipt inserts for incremental replica refresh")
     _set_meta_int_value(conn, SCHEMA_FASTPATH_META_KEY, SCHEMA_FASTPATH_REV)
 
 
@@ -852,9 +858,9 @@ def _apply_unified_schema(conn: sqlite3.Connection, logger: Optional[logging.Log
     if _is_fastpath_schema_ready(conn):
         return
 
-    # Add only the audit triggers and metadata to a healthy 28–30 database.
+    # Add only the history triggers and metadata to a healthy 28–31 database.
     # A changed schema fingerprint forces a new baseline, without backfilling history.
-    if SCHEMA_MIN_MIGRATION_VERSION == 31 and _schema_contract_satisfied(
+    if SCHEMA_MIN_MIGRATION_VERSION == 32 and _schema_contract_satisfied(
         conn, deep_column_check=True, min_migration_version=28,
     ):
         _finish_schema_migrations(conn)

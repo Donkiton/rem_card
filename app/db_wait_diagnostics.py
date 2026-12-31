@@ -1,6 +1,7 @@
 """Bounded observation only: no SQL, lock takeover, retries or UI notifications."""
 from __future__ import annotations
 
+import ctypes
 import functools
 import hashlib
 import logging
@@ -30,6 +31,21 @@ _REPLICA_TABLES = frozenset("""
     administrations patient_status_events order_audit_log procedures lab_orders
     procedure_consents procedure_cvc procedure_lumbar_puncture procedure_transfusion
     medical_audit_log diet_templates diet_plan diet_plan_versions oral_intake_events operating_tables
+""".split())
+_REPLICA_STEPS = frozenset("""
+    select fetch prefix events size bounds count ordered_select schema apply tail
+""".split())
+_REPLICA_STAGES = frozenset("""
+    replica_lease_wait replica_lease_acquire replica_snapshot replica_snapshot_gate_acquire
+    replica_central_probe replica_central_open replica_state_read replica_backup
+    replica_checkpoint replica_quick_check replica_fsync replica_snapshot_gate_release
+    replica_lease_release replica_delta_collect replica_delta_local_clone replica_delta_apply
+    replica_delta_quick_check replica_delta_fsync replica_delta_source_probe replica_delta_baseline
+    replica_delta_source_stamp replica_delta_local_open replica_delta_verify replica_delta_checkpoint
+    replica_source_stamp replica_file_identity replica_local_state
+    connection_uri sqlite_connect connection_configure configure_mutex_wait row_factory
+    casefold_function pragma_foreign_keys pragma_query_only pragma_journal_mode pragma_synchronous
+    pragma_temp_store pragma_cache_size pragma_mmap_size pragma_busy_timeout pragma_worker_busy_timeout
 """.split())
 _lock = threading.RLock()
 _active = {}
@@ -79,6 +95,75 @@ def _source(value):
     return family if re.fullmatch(r'[a-zA-Z_]{1,64}', family) else 'other'
 
 
+class ReplicaWorkerTrace(ctypes.Structure):
+    """Single writer, best-effort snapshot. No lock can survive a killed worker."""
+
+    _fields_ = [
+        ("sequence", ctypes.c_uint64), ("sync_id", ctypes.c_char * 33),
+        ("stage", ctypes.c_char * 65), ("started_ns", ctypes.c_uint64),
+        ("table", ctypes.c_char * 48), ("side", ctypes.c_char * 12),
+        ("step", ctypes.c_char * 32),
+        ("probe", ctypes.c_char * 16), ("probe_started_ns", ctypes.c_uint64),
+    ]
+
+    @classmethod
+    def create(cls, context):
+        try:
+            return context.RawValue(cls)
+        except Exception:
+            return None  # Diagnostics must not prevent a sync on a restricted host.
+
+    def publish(self, sync_id, stage, started_ns=0, table="", side="", step=""):
+        # A concurrent reader discards an unfinished or changing sample. Never
+        # wait for the worker and never send a message for each fetched batch.
+        self.sequence |= 1
+        self.sync_id = sync_id.encode("ascii")
+        self.stage = stage.encode("ascii") if stage in _REPLICA_STAGES else b"other"
+        self.started_ns = started_ns
+        self.table = _table_label(table).encode("ascii")
+        self.side = side.encode("ascii") if side in ("central", "local") else b"other"
+        self.step = (step if step in _REPLICA_STEPS else "other").encode("ascii") if step else b""
+        self.sequence += 1
+
+    def snapshot(self, sync_id):
+        try:
+            seq = self.sequence
+            if seq % 2 or self.sync_id != sync_id.encode("ascii"):
+                return {}
+            result = {"worker_stage": self.stage.decode("ascii")}
+            now = tick_ns()
+            if self.step:
+                result.update(replica_table=self.table.decode("ascii"), replica_side=self.side.decode("ascii"),
+                              replica_step=self.step.decode("ascii"),
+                              replica_step_ms=round(max(0, now - self.started_ns) / 1e6, 3))
+            if self.probe:
+                result.update(replica_probe=self.probe.decode("ascii"),
+                              replica_probe_ms=round(max(0, now - self.probe_started_ns) / 1e6, 3))
+            return result if seq == self.sequence else {}
+        except Exception:
+            return {}
+
+
+@contextmanager
+def replica_probe(name):
+    """Distinguish a metadata probe in SQLite's progress handler from a blocked SQL read."""
+    op = current_operation()
+    trace = getattr(op, "replica_trace", None)
+    if not isinstance(trace, ReplicaWorkerTrace):
+        yield
+        return
+    trace.sequence += 1
+    trace.probe_started_ns = tick_ns()
+    trace.probe = name.encode("ascii") if name in ("writer", "rotation") else b"other"
+    trace.sequence += 1
+    try:
+        yield
+    finally:
+        trace.sequence += 1
+        trace.probe = b""
+        trace.sequence += 1
+
+
 class Operation:
     def __init__(self, source, resource='', stage='running', connection=None, database='', mutex=None):
         self.id = uuid.uuid4().hex
@@ -94,6 +179,7 @@ class Operation:
         self.stage_started = self.started
         self.stage_started_ns = self.started_ns
         self.last_snapshot = float("-inf")
+        self.replica_trace = None
         self._connection_key = None
         if mutex is not None:
             self.payload['mutex_id'] = f'{_SESSION_ID}:{id(mutex):x}'
@@ -117,6 +203,15 @@ class Operation:
             if value in ('connection_guard_held', 'central_io_held') and 'mutex_id' in self.payload:
                 self.payload['held_mutex_stage'] = value
             self.stage_started = now
+            if self.replica_trace is not None:
+                self.publish_replica_step()
+
+    def publish_replica_step(self, *, phase=None, **step):
+        if self.replica_trace is not None:
+            try:
+                self.replica_trace.publish(self.payload["sync_id"], phase or self.payload["stage"], **step)
+            except Exception:
+                self.replica_trace = None
 
     def bind_connection(self, connection):
         # Identity only: never execute SQL or inspect a connection from the watcher.
@@ -195,6 +290,13 @@ def current_operation():
     return None
 
 
+def mark_replica_phase(phase):
+    """Track fine-grained phases without truncating the bounded stage history."""
+    op = current_operation()
+    if getattr(op, "replica_trace", None) is not None:
+        op.publish_replica_step(phase=phase)
+
+
 def active_summary(*, unavailable=None):
     # Incident collection can run on the GUI thread or in the watchdog.
     if not _lock.acquire(blocking=False):
@@ -239,6 +341,7 @@ def replica_read_step(table, side, step, *, rows=None, size=None):
     label = _table_label(table)
     with _lock:
         op.payload["replica_read"] = dict(table=label, side=side, step=step, rows=rows, bytes=size)
+        op.publish_replica_step(started_ns=started, table=label, side=side, step=step)
         totals = op.payload.setdefault("replica_tables", {}).setdefault(_table_key(table), {})
         if size is not None:
             totals[side + "_estimated_bytes"] = size
@@ -257,6 +360,7 @@ def replica_read_step(table, side, step, *, rows=None, size=None):
         elapsed = (tick_ns() - started) / 1e6
         with _lock:
             op.payload.pop("replica_read", None)
+            op.publish_replica_step()
             stage = f"{side}_{step}_ms"
             totals[stage] = round(totals.get(stage, 0) + elapsed, 3)
             key = f"replica_{side}_read_ms" if step != "apply" else "replica_apply_ms"

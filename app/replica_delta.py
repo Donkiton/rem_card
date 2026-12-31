@@ -531,6 +531,21 @@ def _classify_events(
     return {"tracked": tracked, "event_ids": event_ids}, None
 
 
+def _track_receipt_appends(source, local, context, limit):
+    from rem_card.app import receipt_history
+
+    table = receipt_history.TABLE
+    triggers = {name: sql for kind, name, owner, sql in context["source_contract"]
+                if kind == "trigger" and owner == table}
+    if any(triggers.get(name) != sql for name, sql in receipt_history.TRIGGERS.items()):
+        return
+    ids = receipt_history.appended_ids(source, local, limit)
+    if ids is not None:
+        context["tracked"].add(table)
+        context["event_ids"][table] = ids
+        replica_counts(table, tail_keys=len(ids))
+
+
 def _audit_history_state(conn):
     meta = dict(conn.execute(
         "SELECT key,value FROM meta WHERE key IN ('audit_history_generation','audit_history_max_id')"
@@ -597,6 +612,8 @@ def _prepare_collection(
     context["table_names"] = table_names
     if "medical_audit_log" in table_names:
         _track_audit_appends(source_conn, local_conn, context, max_events)
+    if "runtime_write_receipts" in table_names:
+        _track_receipt_appends(source_conn, local_conn, context, max_events)
     return context, None
 
 

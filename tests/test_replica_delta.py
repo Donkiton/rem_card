@@ -743,3 +743,100 @@ def test_medical_history_missing_proof_cannot_enable_tail_read():
     package = generous_delta(source, local)
     apply_delta(local, package)
     assert logical_dump(source) == logical_dump(local)
+
+
+_RECEIPT_INSERT = (
+    "INSERT INTO runtime_write_receipts(operation_id,source,node_id,result_json) "
+    "VALUES (?, 'synthetic', 'test', 'null')"
+)
+
+
+@pytest.fixture
+def receipt_pair():
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as source:
+        ensure_unified_schema(source, allow_local_schema_upgrades=True)
+        source.execute("INSERT INTO meta(key,value) VALUES ('db_cycle_started_at','test')")
+        source.executemany(_RECEIPT_INSERT, ((f"id-{i}",) for i in range(1200)))
+        source.commit()
+        with closing(clone(source)) as local:
+            yield source, local
+
+
+def test_receipt_tail_wraps_without_scanning_or_ordering_by_uuid_or_date(receipt_pair):
+    from rem_card.app.receipt_history import WINDOW
+
+    source, local = receipt_pair
+    for batch in (["z", "a"], [f"next-{i}" for i in range(WINDOW)], ["end"]):
+        source.executemany(_RECEIPT_INSERT, ((key,) for key in batch))
+        source.commit()
+        statements = []
+        source.set_trace_callback(statements.append)
+        package = collect_delta(source, local, max_scan_rows=500)
+        source.set_trace_callback(None)
+        assert package["status"] == "delta"
+        assert package["metrics"]["event_count"] == 0
+        assert package["metrics"]["reconciliation_rows_scanned"] < 500
+        assert not any('FROM "runtime_write_receipts"' in sql and " WHERE " not in sql for sql in statements)
+        assert {r[0] for r in package["data"]["tables"]["runtime_write_receipts"]["upserts"]} == set(batch)
+        apply_delta(local, package)
+        assert logical_dump(source) == logical_dump(local)
+        assert collect_delta(source, local, max_scan_rows=500)["status"] == "unchanged"
+    assert source.execute("SELECT COUNT(*) FROM meta WHERE key GLOB 'receipt_history_[0-9]*'").fetchone()[0] == WINDOW + 1
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE runtime_write_receipts SET result_json='1' WHERE operation_id='id-2'",
+    "DELETE FROM runtime_write_receipts WHERE operation_id='id-17'",
+    "UPDATE runtime_write_receipts SET operation_id='renamed' WHERE operation_id='id-7'",
+    "INSERT OR REPLACE INTO runtime_write_receipts(operation_id,source,node_id) VALUES('id-1','new','test')",
+    "INSERT OR REPLACE INTO runtime_write_receipts(rowid,operation_id,source,node_id) VALUES(3,'replaced','new','test')",
+    "DELETE FROM meta WHERE key='receipt_history_seq'",
+    "UPDATE meta SET value=1200 WHERE key='receipt_history_seq'",
+    "UPDATE meta SET value=substr(value,1,instr(value,':')+33) || 'missing' WHERE key='receipt_history_31'",
+    "UPDATE meta SET value=substr(value,1,instr(value,':')+33) || 'id-2' WHERE key='receipt_history_31'",
+    "DELETE FROM meta WHERE key='receipt_history_31'",
+])
+def test_receipt_history_change_or_broken_proof_requires_reconciliation(receipt_pair, statement):
+    source, local = receipt_pair
+    source.execute(_RECEIPT_INSERT, ("first",))
+    source.execute(statement)
+    source.commit()
+    assert collect_delta(source, local, max_scan_rows=500)["status"] == "full_required"
+    package = generous_delta(source, local)
+    assert package["metrics"]["reconciliation_rows_scanned"] >= 2400
+    apply_delta(local, package)
+    assert logical_dump(source) == logical_dump(local)
+
+
+def test_receipt_rollback_fork_and_expired_window(receipt_pair):
+    from rem_card.app.receipt_history import WINDOW
+
+    source, local = receipt_pair
+    source.execute(_RECEIPT_INSERT, ("rollback",))
+    source.rollback()
+    assert logical_dump(source) == logical_dump(local)
+    source.execute(_RECEIPT_INSERT, ("central",))
+    local.execute(_RECEIPT_INSERT, ("other",))
+    source.commit()
+    local.commit()
+    assert collect_delta(source, local, max_scan_rows=500)["status"] == "full_required"
+    apply_delta(local, generous_delta(source, local))
+    assert logical_dump(source) == logical_dump(local)
+    source.executemany(_RECEIPT_INSERT, ((f"batch-{i}",) for i in range(WINDOW + 1)))
+    source.commit()
+    assert collect_delta(source, local, max_scan_rows=500)["status"] == "full_required"
+    apply_delta(local, generous_delta(source, local))
+    assert logical_dump(source) == logical_dump(local)
+
+
+def test_receipt_rewound_counter_cannot_hide_entry_on_next_insert(receipt_pair):
+    source, local = receipt_pair
+    source.execute(_RECEIPT_INSERT, ("before-rewind",))
+    source.execute("UPDATE meta SET value=value-1 WHERE key='receipt_history_seq'")
+    source.execute(_RECEIPT_INSERT, ("after-rewind",))
+    source.commit()
+    assert collect_delta(source, local, max_scan_rows=500)["status"] == "full_required"
+    apply_delta(local, generous_delta(source, local))
+    assert logical_dump(source) == logical_dump(local)
