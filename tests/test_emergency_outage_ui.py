@@ -477,6 +477,7 @@ def outage_window(qt_app, monkeypatch):
 
     class Service(QObject):
         network_outage_detected = Signal(dict)
+        local_replica_sync_failed = Signal()
         prepare_runtime_outage_shutdown = DataService.prepare_runtime_outage_shutdown
         stop_data_update_monitor = DataService.stop_data_update_monitor
         queue_settles = True
@@ -571,6 +572,17 @@ def _wait_for_outage_ui(qt_app, predicate):
         qt_app.processEvents()
         time.sleep(0.001)
     assert predicate()
+
+
+def test_replica_sync_failure_does_not_create_status_bar(qt_app, outage_window):
+    from PySide6.QtWidgets import QStatusBar
+
+    window, service, events, *_ = outage_window
+    service.local_replica_sync_failed.emit()
+    qt_app.processEvents()
+
+    assert window.findChild(QStatusBar) is None
+    assert not events
 
 
 @pytest.mark.parametrize("role, queue_settles", [("nurse", True), ("nurse", False), ("doctor", True)])
