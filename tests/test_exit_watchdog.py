@@ -91,3 +91,13 @@ def test_watchdog_retries_publication_with_the_original_start_time(monkeypatch):
         assert starts == [watchdog._session.started_monotonic] * 3
     finally:
         watchdog.disarm()
+
+
+def test_session_end_notification_is_observation_only(monkeypatch):
+    from rem_card.app import exit_watchdog
+
+    stages = []
+    monkeypatch.setattr(exit_watchdog, "record_exit_stage", stages.append)
+    exit_watchdog.record_session_end_request(object())
+    exit_watchdog.record_quit_signal()
+    assert stages == ["windows_session_end_requested", "about_to_quit"]

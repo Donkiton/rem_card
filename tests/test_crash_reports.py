@@ -584,3 +584,27 @@ def test_recorded_exception_does_not_create_generic_shutdown_duplicate(tmp_path,
 
     payloads = _payloads(spool / "outbox")
     assert [payload["event_type"] for payload in payloads] == ["unhandled_python_exception"]
+
+
+def test_long_native_fault_after_watchdog_dump_keeps_safe_header_and_last_write(tmp_path, monkeypatch):
+    spool = tmp_path / "spool"
+    monkeypatch.setenv("REMCARD_CRASH_OUTBOX_DIR", str(spool))
+    monkeypatch.setattr(crash_reports.faulthandler, "enable", lambda **_: None)
+    monkeypatch.setattr(crash_reports.faulthandler, "disable", lambda: None)
+    crash_reports.initialize_crash_session(role="doctor")
+    path = crash_reports._CURRENT_NATIVE_PATH
+    path.write_text(
+        "=== REMCARD_THREAD_DUMP reason=ui_hang ts=2026-12-30T12:00:00+10:00 ===\n"
+        "Windows fatal exception: access violation\n"
+        + "frame\n" * 150 + "Fatal Python error: confidential message\n", encoding="utf-8",
+    )
+    crash_reports.finalize_crash_session(exit_code=0)
+    payload, = _payloads(spool / "outbox")
+    assert payload["event_type"] == "native_crash"
+    from rem_card.services import crash_report_processor
+    event = crash_report_processor._event(json.dumps(payload).encode(), payload["id"])
+    assert event["exception_type"] == "Windows_fatal_exception_access_violation"
+    assert "confidential" not in json.dumps(payload)
+    assert payload["details"]["native_trace_last_write_at"]
+    assert payload["timestamp_source"] != "first_watchdog_dump"
+    assert len(payload["details"]["native_trace"]) <= crash_reports.MAX_NATIVE_TRACE_LINES

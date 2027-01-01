@@ -2,7 +2,12 @@
 from datetime import datetime, timedelta
 from functools import partial
 
+from PySide6.QtCore import QTimer
+
+from rem_card.app.logger import logger
 from rem_card.data.dto.remcard_dto import PatientDTO, PatientStatus, PatientStatusEventDTO
+from rem_card.ui.shared.w1_beds_signature import build_w1_bed_row_signature
+from rem_card.ui.shared.window_transition import defer_transition_update
 from rem_card.services.shift_service import ShiftService
 
 
@@ -23,6 +28,81 @@ def accept_beds_snapshot(beds, snapshot):
         return False
     require_beds_change(beds, change_id)
     return True
+
+
+def update_bed_row(beds, row, patient, now, yesterday, runtime):
+    signature = build_w1_bed_row_signature(patient, runtime)
+    if getattr(row, "_w1_row_signature", None) != signature:
+        row.update_patient(patient, now)
+        beds._apply_runtime_state(row=row, patient=patient, now=now, yesterday=yesterday, runtime_snapshot=runtime)
+        row._w1_row_signature = signature
+
+
+def cancel_initial_bed_rows(beds):
+    build = getattr(beds, "_initial_row_build", None)
+    if build is not None:
+        beds._initial_row_build = None
+        for admission_id, row in build.rows.items():
+            # A layout error can occur after some rows have been inserted.
+            if beds._rows_by_admission_id.get(admission_id) is row:
+                del beds._rows_by_admission_id[admission_id]
+                beds.list_layout.removeWidget(row)
+                row.hide()
+            row.deleteLater()
+        build.rows.clear()
+
+
+def apply_loaded_beds(beds, snapshot):
+    """Keep the loading page until the first hidden list can be published as a whole."""
+    if beds._is_closing or not accept_beds_snapshot(beds, snapshot):
+        return
+    cancel_initial_bed_rows(beds)
+    if defer_transition_update(beds, "beds", lambda: apply_loaded_beds(beds, snapshot)):
+        return
+    patients = snapshot.get("patients") or ()
+    if beds._refresh_apply_count or beds.isVisible() or not patients:
+        beds._apply_beds_snapshot(snapshot)
+        return
+    build = _InitialBedRows(beds, snapshot, patients)
+    beds._initial_row_build = build
+    build.step()
+
+
+class _InitialBedRows:
+    """Create one unshown QWidget per event-loop turn, always on the Qt thread."""
+
+    def __init__(self, beds, snapshot, patients):
+        self.beds = beds
+        self.now = snapshot.get("now") or datetime.now()
+        self.yesterday = snapshot.get("yesterday") or self.now - timedelta(days=1)
+        self.snapshot = dict(snapshot, now=self.now, yesterday=self.yesterday)
+        self.patients = iter(patients)
+        self.rows = {}
+
+    def step(self):
+        beds = self.beds
+        if beds._initial_row_build is not self:
+            return
+        if beds._is_closing or not accept_beds_snapshot(beds, self.snapshot):
+            cancel_initial_bed_rows(beds)
+            return
+        if defer_transition_update(beds, "beds", self.step):
+            return
+        try:
+            patient = next(self.patients, None)
+            if patient is None:
+                beds._apply_beds_snapshot(self.snapshot, prepared=self)
+                return
+            if patient.id is not None:
+                adm_id = int(patient.id)
+                row = self.rows[adm_id] = beds._create_row(patient)
+                runtime = (self.snapshot.get("runtime_snapshot") or {}).get(adm_id)
+                update_bed_row(beds, row, patient, self.now, self.yesterday, runtime)
+            QTimer.singleShot(0, beds, self.step)
+        except Exception as exc:
+            cancel_initial_bed_rows(beds)
+            logger.warning("Initial bed list failed: %s (%s)", type(beds).__name__, type(exc).__name__)
+            beds._on_refresh_failed(exc)
 
 
 def load_beds_snapshot(beds, builder, *args):

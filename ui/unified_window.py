@@ -737,7 +737,10 @@ class UnifiedWindow(QMainWindow):
             return
         self.container.data_service.set_runtime_session(self.session_id, self.role)
         settings_service = self.container.settings_service
-        settings_service.invalidate_cache()
+        # The newly admitted service just primed a complete, versioned snapshot.
+        # Keep it for clinical roles instead of discarding it before the first read.
+        if self.role not in {"doctor", "nurse"}:
+            settings_service.invalidate_cache()
         self._set_institution(settings_service.get_app_setting("institution", "identity", default={}))
         from rem_card.app.startup_diagnostics import startup_attempt, startup_span
         with startup_attempt(self.session_id, self.role), startup_span("role_window_create"):
@@ -1983,11 +1986,13 @@ class UnifiedWindow(QMainWindow):
             return
         if not confirmed:
             from rem_card.ui.shared.custom_message_box import CustomMessageBox
+            record_exit_stage("confirmation_open", role=self.role, session_id=self.session_id)
             if CustomMessageBox.question(self, "Выход из программы",
                                          "Вы действительно хотите выйти из программы?") != QMessageBox.Yes:
                 record_exit_stage("cancelled")
                 self._pending_exit = False
                 return
+            record_exit_stage("confirmation_accepted", role=self.role, session_id=self.session_id)
         if self.container is not None:
             if self._defer_clinical_intake_exit(lambda: self.request_application_exit(confirmed=True)):
                 return

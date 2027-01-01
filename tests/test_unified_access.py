@@ -245,3 +245,89 @@ def test_network_unlock_error_still_closes_descriptor_and_is_reported(tmp_path, 
         os.fstat(fd)
     assert lock._fd is None
     lock.release()
+
+
+@pytest.mark.parametrize("status", ["missing", "invalid", "not_owner", "io_error"])
+def test_marker_problem_is_diagnostic_and_does_not_prevent_unlock(tmp_path, monkeypatch, status):
+    from rem_card.app import local_metrics
+
+    events = []
+    monkeypatch.setattr(local_metrics, "record_metric", lambda metric, value, **kw: events.append((metric, kw)))
+    lease = SessionLease(tmp_path, "doctor")
+    assert lease.acquire()
+    marker = lease.metadata_path
+    if status == "missing":
+        marker.unlink()
+    elif status == "invalid":
+        marker.write_text("{", encoding="utf-8")
+    elif status == "not_owner":
+        marker.write_text(json.dumps({"session_id": lease.session_id, "lease_token": "different"}), encoding="utf-8")
+    else:
+        def failed(*args, **kwargs):
+            error = OSError(5, "marker unavailable")
+            error.winerror = 59
+            raise error
+        monkeypatch.setattr(Path, "unlink", failed)
+    lease.release()
+    result, = [data for name, data in events if name == "session_release_ms"]
+    assert result["marker_status"] == status and result["outcome"] == "ok"
+    assert result["winerror"] is None and "unlock_ms" in result and "descriptor_close_ms" in result
+    if status == "io_error":
+        assert result["marker_winerror"] == 59
+    if status == "not_owner":
+        assert marker.exists()
+    assert not lease.held
+
+
+def test_lease_retains_unlock_error_when_metrics_fail(tmp_path, monkeypatch):
+    from rem_card.app import local_metrics
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("metrics unavailable")
+
+    monkeypatch.setattr(local_metrics, "record_metric", broken)
+    lease = SessionLease(tmp_path, "nurse")
+    assert lease.acquire()
+    release = lease._gate.release
+
+    def failed():
+        release()
+        error = OSError("unlock failed")
+        error.winerror = 59
+        raise error
+
+    monkeypatch.setattr(lease._gate, "release", failed)
+    with pytest.raises(OSError) as exc:
+        lease.release()
+    assert exc.value.winerror == 59
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UnlockFileEx error handling")
+def test_both_release_errors_remain_in_session_metric(tmp_path, monkeypatch):
+    import ctypes
+    from rem_card.app import unified_access, local_metrics
+
+    events = []
+    monkeypatch.setattr(local_metrics, "record_metric", lambda metric, value, **kw: events.append((metric, kw)))
+    lease = SessionLease(tmp_path, "doctor")
+    assert lease.acquire()
+    original_close = os.close
+    gate_fd = lease._gate._fd
+
+    def fail_unlock(*args):
+        ctypes.set_last_error(59)
+        return False
+
+    def fail_close(fd):
+        original_close(fd)
+        if fd == gate_fd:
+            raise ctypes.WinError(6)
+
+    monkeypatch.setattr(unified_access._kernel32, "UnlockFileEx", fail_unlock)
+    monkeypatch.setattr(os, "close", fail_close)
+    with pytest.raises(OSError) as exc:
+        lease.release()
+    assert exc.value.release_step == "close"
+    result, = [data for name, data in events if name == "session_release_ms"]
+    assert result["unlock_winerror"] == 59 and result["close_winerror"] == 6
+    assert result["outcome"] == "error"

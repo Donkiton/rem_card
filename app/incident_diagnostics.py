@@ -361,11 +361,19 @@ def access_error(step, error):
         access.update(step=step, error=error)
 
 
-def access_phase(step, started):
-    """Attach guard timing to the outer access event after the lock is released."""
+def access_details(**fields):
+    """Attach diagnostic-only metadata without affecting release of the lock."""
     try:
         access = _ACCESS.get()
         if access is not None:
-            access.setdefault("phases", {})[step] = round((tick_ns() - started) / 1e6, 3)
+            access.setdefault("phases", {}).update(fields)
+    except Exception:
+        pass
+
+
+def access_phase(step, started):
+    """Attach guard timing to the outer access event after the lock is released."""
+    try:
+        access_details(**{step: round((tick_ns() - started) / 1e6, 3)})
     except Exception:
         pass  # Timing must never interrupt the descriptor close or gate release.

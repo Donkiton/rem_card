@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from rem_card.app.incident_diagnostics import access_error, access_phase, measured, tick_ns, timed_call
+from rem_card.app.incident_diagnostics import access_details, access_error, access_phase, measured, tick_ns, timed_call
 
 
 FORMAT_VERSION = 1
@@ -177,6 +177,7 @@ class _ByteLock:
 
                 fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError as exc:
+            access_details(unlock_winerror=getattr(exc, "winerror", None), unlock_errno=exc.errno)
             exc.release_step = "unlock"
             exc.release_ms = round((tick_ns() - started) / 1e6, 3)
             raise
@@ -187,6 +188,7 @@ class _ByteLock:
             try:
                 os.close(fd)
             except OSError as exc:
+                access_details(close_winerror=getattr(exc, "winerror", None), close_errno=exc.errno)
                 exc.release_step = "close"
                 exc.release_ms = round((tick_ns() - started) / 1e6, 3)
                 raise
@@ -684,6 +686,7 @@ class SessionLease:
                     gate.release()
                     raise
             self._gate = gate
+            self._acquired_ns = tick_ns()
             self.acquired_at = _utc_now()
             self.generation = state["generation"]
             self.operation_id = state["operation_id"]
@@ -695,7 +698,14 @@ class SessionLease:
                 self.acquired_at = None
                 self.generation = None
                 raise
-            return True
+        # Log outside the state guard. Never include the ownership token.
+        try:
+            from rem_card.app.local_metrics import record_metric
+            record_metric("session_lease_acquired", 1, role=self.role, lease_id=self.session_id,
+                          acquired_at_utc=self.acquired_at)
+        except Exception:
+            pass
+        return True
 
     def release(self) -> None:
         gate = self._gate
@@ -703,23 +713,36 @@ class SessionLease:
         if gate is not None:
             timed_call("session_release_ms", "lease_release", self._release_gate, (gate,), role=self.role)
 
+    def _remove_marker(self):
+        try:
+            with self.metadata_path.open("r", encoding="utf-8") as handle:
+                current = json.load(handle)
+            if not isinstance(current, dict):
+                return {"marker_status": "invalid"}
+            if current.get("session_id") != self.session_id or current.get("lease_token") != self.lease_token:
+                return {"marker_status": "not_owner"}
+            self.metadata_path.unlink()
+            return {"marker_status": "removed"}
+        except FileNotFoundError:
+            return {"marker_status": "missing"}
+        except OSError as exc:
+            return {"marker_status": "io_error", "marker_winerror": getattr(exc, "winerror", None),
+                    "marker_errno": exc.errno}
+        except (ValueError, TypeError):
+            return {"marker_status": "invalid"}
+
     def _release_gate(self, gate: _ByteLock) -> None:
         started = tick_ns()
         try:
+            marker = self._remove_marker()
+            access_phase("session_marker_ms", started)
             try:
-                with self.metadata_path.open("r", encoding="utf-8") as handle:
-                    current = json.load(handle)
-                if (
-                    isinstance(current, dict)
-                    and current.get("session_id") == self.session_id
-                    and current.get("lease_token") == self.lease_token
-                ):
-                    self.metadata_path.unlink()
-            except (FileNotFoundError, OSError, ValueError, TypeError, json.JSONDecodeError):
-                # Marker loss/corruption has no bearing on the OS-lock proof.
+                access_details(lease_id=self.session_id, acquired_at_utc=self.acquired_at,
+                               lease_age_ms=round((started - self._acquired_ns) / 1e6, 3), **marker)
+            except Exception:
                 pass
         finally:
-            access_phase("session_marker_ms", started)
+            # Marker loss/corruption has no bearing on the OS-lock proof.
             gate.release()
 
     def __enter__(self) -> "SessionLease":

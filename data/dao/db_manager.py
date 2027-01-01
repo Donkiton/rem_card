@@ -628,6 +628,9 @@ class DatabaseManager:
         self._last_heavy_maintenance_ts = time.time()
         self._last_heavy_maintenance_source = str(source or "maintenance")
 
+    def local_writer_pending(self) -> bool:
+        return self._write_activity_defer_reason(idle_grace_sec=0.0) is not None
+
     def _write_activity_defer_reason(self, *, idle_grace_sec: float = LOCAL_READ_AFTER_WRITE_GRACE_SEC) -> str | None:
         lock = getattr(self, "_write_activity_lock", None)
         if lock is not None:

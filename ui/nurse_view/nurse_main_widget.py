@@ -2861,7 +2861,11 @@ class NurseMainWidget(QWidget):
     def on_exit_clicked(self):
         from rem_card.ui.shared.custom_message_box import CustomMessageBox
 
+        from rem_card.app.exit_watchdog import record_exit_stage
+
+        record_exit_stage("confirmation_open", role="nurse")
         reply = CustomMessageBox.question(self, "Подтверждение", "Выйти из программы?", CustomMessageBox.Yes | CustomMessageBox.No, CustomMessageBox.No)
+        record_exit_stage("confirmation_accepted" if reply == CustomMessageBox.Yes else "cancelled", role="nurse")
         if reply == CustomMessageBox.Yes:
             controller = getattr(self.window(), "unified_controller", None)
             if controller is not None:

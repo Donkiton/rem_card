@@ -12,7 +12,11 @@ from .constants import PATIENT_BED_MANAGEMENT_MODE
 
 class DoctorNavigationMixin:
     def on_exit_clicked(self):
+        from rem_card.app.exit_watchdog import record_exit_stage
+
+        record_exit_stage("confirmation_open", role="doctor")
         reply = CustomMessageBox.question(self, "Подтверждение", "Выйти из программы?", CustomMessageBox.Yes | CustomMessageBox.No, CustomMessageBox.No)
+        record_exit_stage("confirmation_accepted" if reply == CustomMessageBox.Yes else "cancelled", role="doctor")
         if reply == CustomMessageBox.Yes:
             controller = getattr(self.window(), "unified_controller", None)
             if controller is not None:

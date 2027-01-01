@@ -88,8 +88,12 @@ def test_fresh_local_transfer_is_one_durable_invitation_and_requires_explicit_be
     db.run_write_operation(publish)
 
     service = OperBlockLocalRaoHandoffService(db)
+    db.local_writer_pending = lambda: True
+    assert service.list_pending() == []
+    db.local_writer_pending = lambda: False
     pending = service.list_pending(include_snoozed=True)
     assert len(pending) == 1
+    assert service.list_pending()[0]["id"] == pending[0]["id"]
     assert db.fetch_one_remcard("SELECT COUNT(*) AS n FROM admissions")["n"] == 1
     db.conn.execute("INSERT INTO beds (bed_number, status, current_admission_id) VALUES (7, 'FREE', NULL)")
     db.conn.commit()
@@ -367,3 +371,31 @@ def test_local_rao_claim_queue_does_not_create_missing_database(tmp_path):
 
     assert read_local_rao_claim_queue(str(missing)) == (set(), [])
     assert not missing.exists()
+
+
+def test_pending_poll_yields_to_writer_before_open_and_between_reads(monkeypatch):
+    import threading
+    from rem_card.data.dao.db_manager import DatabaseManager
+
+    db = _Db()
+    manager = object.__new__(DatabaseManager)
+    manager._write_activity_lock = threading.Lock()
+    db.local_writer_pending = manager.local_writer_pending
+    service = OperBlockLocalRaoHandoffService(db)
+    calls = []
+    monkeypatch.setattr(db, "fetch_one_remcard", lambda *_: calls.append("schema") or True)
+    monkeypatch.setattr(db, "fetch_all_remcard", lambda *_: calls.append("rows") or [])
+    with manager._mark_write_activity():
+        assert service.list_pending() == []
+    manager._write_queue_idle_probe = lambda: False
+    assert service.list_pending() == []
+    manager._write_queue_idle_probe = lambda: True
+    assert calls == []
+    busy = iter([False, True])
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "local_writer_pending", lambda: next(busy))
+        assert service.list_pending() == []
+    assert calls == ["schema"]
+    service.list_pending()
+    assert calls == ["schema", "schema", "rows"]
+    db.conn.close()

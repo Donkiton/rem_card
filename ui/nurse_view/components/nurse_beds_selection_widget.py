@@ -8,7 +8,9 @@ from .nurse_patient_bed_row import NursePatientBedRow
 from rem_card.app.logger import logger
 from rem_card.ui.shared.background_settings import get_active_background_path
 from rem_card.ui.shared.w1_bed_sorting import sort_patients_for_w1
-from rem_card.ui.shared.w1_bed_sync import accept_beds_snapshot, load_beds_snapshot
+from rem_card.ui.shared.w1_bed_sync import (
+    accept_beds_snapshot, apply_loaded_beds, cancel_initial_bed_rows, load_beds_snapshot, update_bed_row,
+)
 from rem_card.ui.shared.w1_beds_signature import build_w1_bed_row_signature
 from rem_card.ui.shared.pdf_opener import open_pdf_file
 from rem_card.ui.shared.pdf_report_jobs import ReportDataWorker, report_jobs, shutdown_report_jobs
@@ -194,7 +196,7 @@ class NurseBedsSelectionWidget(QWidget):
         self._refresh_pending = False
         worker = AsyncCallThread(self._load_beds_snapshot)
         self._refresh_worker = worker
-        worker.succeeded.connect(self._apply_beds_snapshot)
+        worker.succeeded.connect(self._on_beds_snapshot_loaded)
         worker.failed.connect(self._on_refresh_failed)
         worker.finished.connect(self._on_refresh_finished)
         worker.start()
@@ -285,15 +287,21 @@ class NurseBedsSelectionWidget(QWidget):
             "requested_admission_ids": ids,
         }
 
-    def _apply_beds_snapshot(self, snapshot):
-        if self._is_closing:
+    def _on_beds_snapshot_loaded(self, snapshot):
+        apply_loaded_beds(self, snapshot)
+
+    def _apply_beds_snapshot(self, snapshot, *, prepared=None):
+        if self._is_closing or (prepared is not None and self._initial_row_build is not prepared):
             return
         from rem_card.ui.shared.window_transition import defer_transition_update
-        if defer_transition_update(self, 'beds', lambda: self._apply_beds_snapshot(snapshot)):
+        if defer_transition_update(self, 'beds', lambda: self._apply_beds_snapshot(snapshot, prepared=prepared)):
             return
         if not accept_beds_snapshot(self, snapshot):
+            if prepared is not None:
+                cancel_initial_bed_rows(self)
             return
-        self._refresh_apply_count += 1
+        if prepared is None:
+            cancel_initial_bed_rows(self)
         active_patients = list(snapshot.get("patients") or [])
         now = snapshot.get("now") or datetime.datetime.now()
         yesterday = snapshot.get("yesterday") or (now - datetime.timedelta(days=1))
@@ -316,6 +324,8 @@ class NurseBedsSelectionWidget(QWidget):
             )
         )
         if ordered_signatures == self._last_ordered_row_signatures:
+            cancel_initial_bed_rows(self)
+            self._refresh_apply_count += 1  # Includes a confirmed empty ward.
             return
 
         ordered_ids_tuple = tuple(ordered_ids)
@@ -337,23 +347,14 @@ class NurseBedsSelectionWidget(QWidget):
             if adm_id is None:
                 continue
             adm_id = int(adm_id)
-            row_signature = build_w1_bed_row_signature(patient, runtime_snapshot.get(adm_id))
             row = self._rows_by_admission_id.get(adm_id)
             if row is None:
-                row = self._create_row(patient)
+                row = prepared.rows[adm_id] if prepared is not None else self._create_row(patient)
                 self._rows_by_admission_id[adm_id] = row
                 layout_order_changed = True
 
-            if getattr(row, "_w1_row_signature", None) != row_signature:
-                row.update_patient(patient, now)
-                self._apply_runtime_state(
-                    row=row,
-                    patient=patient,
-                    now=now,
-                    yesterday=yesterday,
-                    runtime_snapshot=runtime_snapshot.get(adm_id),
-                )
-                row._w1_row_signature = row_signature
+            if prepared is None:
+                update_bed_row(self, row, patient, now, yesterday, runtime_snapshot.get(adm_id))
 
             top_margin = 5 if i == 0 else 0
             margins = row.contentsMargins()
@@ -369,6 +370,8 @@ class NurseBedsSelectionWidget(QWidget):
 
         self._last_ordered_row_ids = ordered_ids_tuple
         self._last_ordered_row_signatures = ordered_signatures
+        self._initial_row_build = None
+        self._refresh_apply_count += 1
 
     def _apply_beds_partial_snapshot(self, snapshot):
         if self._is_closing:
@@ -454,7 +457,7 @@ class NurseBedsSelectionWidget(QWidget):
         if worker is None:
             return
         for signal, slot in (
-            (worker.succeeded, self._apply_beds_snapshot),
+            (worker.succeeded, self._on_beds_snapshot_loaded),
             (worker.succeeded, self._apply_beds_partial_snapshot),
             (worker.failed, self._on_refresh_failed),
             (worker.failed, self._on_partial_refresh_failed),
@@ -467,6 +470,7 @@ class NurseBedsSelectionWidget(QWidget):
 
     def shutdown(self, timeout_ms: int = 1200):
         self._is_closing = True
+        cancel_initial_bed_rows(self)
         shutdown_report_jobs(self)
         self._outcome_release_monitor.stop()
         self._refresh_pending = False

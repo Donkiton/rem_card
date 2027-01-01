@@ -35,7 +35,7 @@ from rem_card.services.shift_service import ShiftService
 _METHODS = {
     "facade": frozenset({
         "add_vital", "add_vital_from_card", "undo_vital_change", "undo_latest_vital", "delete_last_vital",
-        "save_vital_settings", "create_empty_card", "create_plan_card",
+        "save_vital_settings", "create_empty_card", "create_plan_card", "save_emergency_notice",
         "set_nurse_order_mark", "cancel_nurse_order_mark",
         "set_doctor_order_mark", "cancel_doctor_order_mark", "mark_lab_order_completed",
         "commit_local_order_draft_for_refresh", "commit_local_order_followup",
@@ -71,6 +71,7 @@ _TYPES = {
 }
 _SCALARS = {cls.__name__: cls for cls in (datetime, date, time, Decimal)}
 _ADMISSION_METHODS = frozenset({
+    "save_emergency_notice",
     "save_vital_settings", "create_empty_card", "create_plan_card", "delete_last_vital",
     "commit_local_order_draft_for_refresh", "commit_local_order_followup", "commit_local_order_draft", "finalize_order_card",
     "clear_order_drafts", "create_case", "create_empty_cvc_procedure", "create_empty_lumbar_puncture_procedure",
@@ -102,6 +103,7 @@ _BALANCE_FIELDS = {
 def clinical_action_label(description: str) -> str:
     code = description.partition(":")[0].lower()
     domains = (
+        (("emergency_notice",), "Номер экстренного извещения"),
         (("balance", "fluid"), "Баланс жидкости"),
         (("vital",), "Витальные показатели"),
         (("ivl", "ventilation"), "ИВЛ"),
@@ -130,7 +132,7 @@ def clinical_action_context(method, args, kwargs):
     entity_id = first if isinstance(first, int) and method in _ENTITY_ADMISSION else None
     context = {}
     when = getattr(first, "timestamp", None) or next((
-        kwargs[key] for key in ("event_time", "marked_at", "completed_at", "shift_date", "timestamp")
+        kwargs[key] for key in ("event_time", "marked_at", "completed_at", "submitted_at", "shift_date", "timestamp")
         if isinstance(kwargs.get(key), datetime)
     ), None)
     if when is None and method in _ADMISSION_METHODS:
@@ -662,6 +664,11 @@ class ClinicalWriteCoordinator:
             if method == "rollback_last_status" and not guarded_status("expected_latest_event_id", "expected_latest_revision"):
                 raise DataConflictError(refresh_message)
 
+        if method == "save_emergency_notice" and (
+            not isinstance(kwargs.get("expected_number"), str) or not isinstance(kwargs.get("submitted_at"), datetime)
+            or type(kwargs.get("expected_revision")) is not int
+        ):
+            raise DataConflictError(refresh_message)
         if target == "facade" and method == "assign_diet_version" and kwargs.get("expected_version") is None:
             if kwargs.get("version_id") is not None:
                 raise DataConflictError(refresh_message)

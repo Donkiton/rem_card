@@ -852,6 +852,87 @@ class PlanCardTest(unittest.TestCase):
         self.assertEqual(results[0]["report_title"], "РЕАНИМАЦИОННАЯ КАРТА")
         self.assertEqual(results[1]["report_title"], "ПЛАНИРУЕМАЯ РЕАНИМАЦИОННАЯ КАРТА")
 
+    def test_notice_queued_once_and_only_confirmed_for_the_original_context(self):
+        writes, saved = [], []
+        service = SimpleNamespace(enqueue_write=lambda **request: writes.append(request))
+        widget = Sector7vit_b()
+        self.addCleanup(widget.shutdown)
+        widget.notice_saved.connect(saved.append)
+        with patch.object(notice_module, "AsyncCallThread", _DeferredNoticeWorker):
+            widget.set_context(service, 11)
+            read = _DeferredNoticeWorker.instances[-1]
+            widget.set_notice_data("old")
+            widget.notice_edit.setText("new")
+            self.assertFalse(widget.save_btn.isEnabled())
+            widget.set_notice_data("old", revision=3)
+            widget.notice_edit.setText("new")
+            widget._save_notice()
+            widget._save_notice()
+            request, = writes
+            self.assertEqual(request["operation"].args, (11, "new"))
+            self.assertEqual(request["operation"].kwargs["expected_number"], "old")
+            self.assertEqual(request["operation"].kwargs["expected_revision"], 3)
+            self.assertIsInstance(request["operation"].kwargs["submitted_at"], datetime)
+            self.assertFalse(widget.notice_edit.isEnabled())
+            self.assertFalse(saved)
+            read.succeeded.emit({"number": "late"})
+            widget.set_notice_data("late")
+            self.assertEqual(widget.notice_edit.text(), "new")
+            request["on_success"](None)  # acknowledgement by receipt
+            self.assertEqual(saved, [{"number": "new"}])
+            self.assertFalse(widget.has_unsaved_changes())
+            _DeferredNoticeWorker.instances[-1].succeeded.emit({"number": "new", "revision": 4})
+            widget.set_notice_data("replica")
+            self.assertEqual(widget.notice_edit.text(), "new")
+            widget.notice_edit.setText("another")
+            widget._save_notice()
+            widget.set_context(service, 12)
+            widget.set_context(service, 11)
+            widget.set_notice_data("current", revision=4)
+            pending_read = _DeferredNoticeWorker.instances[-1]
+            writes[-1]["on_success"]({"number": "another"})
+            pending_read.succeeded.emit({"number": "late", "revision": 4})
+            self.assertEqual(widget.notice_edit.text(), "current")
+            refreshed = _DeferredNoticeWorker.instances[-1]
+            self.assertIsNot(refreshed, pending_read)
+            refreshed.succeeded.emit({"number": "fresh", "revision": 6})
+            self.assertEqual(widget.notice_edit.text(), "fresh")
+            self.assertEqual(len(saved), 1)
+            widget.notice_edit.setText("last")
+            widget._save_notice()
+            widget.shutdown()
+            writes[-1]["on_success"](None)
+            self.assertEqual(len(saved), 1)
+
+    def test_notice_conflict_keeps_draft_and_unknown_result_prevents_resubmission(self):
+        from rem_card.services.concurrency import DataConflictError
+
+        writes = []
+        service = SimpleNamespace(enqueue_write=lambda **request: writes.append(request))
+        widget = Sector7vit_b()
+        self.addCleanup(widget.shutdown)
+        with patch.object(notice_module, "AsyncCallThread", _DeferredNoticeWorker), \
+                patch.object(notice_module, "show_clinical_write_failure") as dialog:
+            widget.set_context(service, 11)
+            widget.set_notice_data("old", revision=3)
+            widget.notice_edit.setText("draft")
+            widget._save_notice()
+            dialog.side_effect = lambda *a, **kw: kw["refresh"]()
+            writes[0]["on_error"](DataConflictError("conflict"))
+            _DeferredNoticeWorker.instances[-1].succeeded.emit({"number": "other", "revision": 4})
+            self.assertEqual(widget.notice_edit.text(), "draft")
+            self.assertEqual(widget._loaded_number, "other")
+            widget._save_notice()
+            self.assertEqual(writes[-1]["operation"].kwargs["expected_number"], "other")
+            dialog.side_effect = None
+            error = RuntimeError()
+            error.outcome_unknown = True
+            writes[-1]["on_error"](error)
+            widget._save_notice()
+            self.assertEqual(len(writes), 2)
+            self.assertFalse(widget.save_btn.isEnabled())
+            self.assertIn("не подтверждён", widget.status_label.text())
+
     def test_notice_read_is_deferred_and_stale_result_cannot_replace_new_context(self):
         _DeferredNoticeWorker.instances.clear()
         first = SimpleNamespace(get_emergency_notice=lambda *_args, **_kwargs: self.fail("UI called central read"))
@@ -919,7 +1000,7 @@ class PlanCardTest(unittest.TestCase):
                 widget.set_context(SimpleNamespace(), 11)
                 worker = _DeferredNoticeWorker.instances[-1]
                 widget.notice_edit.setText("123")
-                worker.succeeded.emit({"number": ""})
+                worker.succeeded.emit({"number": "", "revision": 0})
                 worker.finished.emit()
                 self.assertEqual(widget.notice_edit.text(), "123")
                 self.assertTrue(widget.save_btn.isEnabled())
