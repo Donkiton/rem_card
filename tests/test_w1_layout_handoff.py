@@ -325,3 +325,85 @@ class W1LayoutHandoffTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_first_bed_list_only_publishes_complete_current_snapshot_for_both_roles():
+    from rem_card.ui.doctor_view.components.beds_selection_widget import BedsSelectionWidget
+    from rem_card.ui.nurse_view.components.nurse_beds_selection_widget import NurseBedsSelectionWidget
+    from rem_card.ui.shared.w1_bed_sync import require_beds_change, show_committed_admission
+
+    app = QApplication.instance() or QApplication([])
+    snapshots = []
+    source = SimpleNamespace(_is_closing=False, _rows_by_admission_id={}, refresh=lambda: None,
+                             _apply_beds_snapshot=snapshots.append)
+    for i in range(1, 4):
+        bed = dict(current_admission_id=i, bed_number=i, full_name="Тест", history_number="QA",
+                   admission_datetime="2026-10-10 13:30", birth_date=None, patient_age=40,
+                   patient_months=None, patient_age_unit="years", patient_gender="male",
+                   diagnosis_code="", diagnosis_text="", current_status="ACTIVE")
+        show_committed_admission(source, dict(change_id=10, bed=bed))
+    snapshot = dict(snapshots[0], patients=[s["patients"][0] for s in snapshots],
+                    runtime_snapshot={i: s["runtime_snapshot"][i] for i, s in enumerate(snapshots, 1)})
+    for cls in (BedsSelectionWidget, NurseBedsSelectionWidget):
+        beds = cls(SimpleNamespace(), SimpleNamespace(), auto_initial_refresh=False)
+        try:
+            beds._on_beds_snapshot_loaded(snapshot)
+            assert len(beds._initial_row_build.rows) == 1
+            require_beds_change(beds, 1, reset=True)
+            app.processEvents()
+            assert beds._initial_row_build is None and not beds._refresh_apply_count
+            beds._on_beds_snapshot_loaded(dict(snapshot, _read_epoch=1))
+            newer = dict(snapshot, change_id=11, _read_epoch=1, patients=snapshot["patients"][1:])
+            beds._on_beds_snapshot_loaded(newer)
+            beds._on_beds_snapshot_loaded(dict(snapshot, _read_epoch=1))
+            deadline = time.monotonic() + 3
+            while not beds._refresh_apply_count:
+                assert not beds._rows_by_admission_id
+                assert time.monotonic() < deadline
+                app.processEvents()
+            assert beds._refresh_apply_count == 1
+            assert set(beds._rows_by_admission_id) == {2, 3}
+            assert beds._initial_row_build is None
+        finally:
+            beds.shutdown()
+            beds.deleteLater()
+        failed = cls(SimpleNamespace(), SimpleNamespace(), auto_initial_refresh=False)
+        failed._apply_runtime_state = MagicMock(side_effect=[None, RuntimeError("QA")])
+        failed._on_refresh_failed = MagicMock()
+        failed._on_beds_snapshot_loaded(snapshot)
+        deadline = time.monotonic() + 3
+        while failed._initial_row_build is not None:
+            assert time.monotonic() < deadline
+            app.processEvents()
+        failed._on_refresh_failed.assert_called_once()
+        assert failed._refresh_apply_count == 0 and not failed._rows_by_admission_id
+        failed._on_beds_snapshot_loaded(dict(snapshot, change_id=12, patients=[]))
+        assert failed._refresh_apply_count == 1 and not failed._rows_by_admission_id
+        failed.shutdown()
+        failed.deleteLater()
+        interrupted = cls(SimpleNamespace(), SimpleNamespace(), auto_initial_refresh=False)
+        insert = interrupted.list_layout.insertWidget
+
+        def fail_second(index, row):
+            if index == 1:
+                raise RuntimeError("QA layout")
+            insert(index, row)
+
+        with patch.object(interrupted.list_layout, "insertWidget", side_effect=fail_second):
+            interrupted._on_beds_snapshot_loaded(snapshot)
+            deadline = time.monotonic() + 3
+            while interrupted._initial_row_build is not None:
+                assert time.monotonic() < deadline
+                app.processEvents()
+        assert interrupted._refresh_apply_count == 0
+        interrupted._on_beds_snapshot_loaded(dict(snapshot, change_id=12, patients=[]))
+        assert interrupted._refresh_apply_count == 1 and not interrupted._rows_by_admission_id
+        assert not any(interrupted.list_layout.itemAt(i).widget() for i in range(interrupted.list_layout.count()))
+        interrupted.shutdown()
+        interrupted.deleteLater()
+        closing = cls(SimpleNamespace(), SimpleNamespace(), auto_initial_refresh=False)
+        closing._on_beds_snapshot_loaded(snapshot)
+        closing.shutdown()
+        app.processEvents()
+        assert closing._initial_row_build is None and not closing._refresh_apply_count
+        closing.deleteLater()

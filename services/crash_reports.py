@@ -180,9 +180,24 @@ def _traceback_frames(tb) -> list[dict[str, Any]]:
     return frames
 
 
+_FATAL_HEADER = re.compile(r"^(Windows fatal exception|Fatal Python error):[^\r\n]*", re.MULTILINE)
+
+
+def _safe_fatal_header(match: re.Match) -> str:
+    # Never promote arbitrary exception messages into a shared report.
+    kind = match.group(1)
+    reason = match.group(0).partition(":")[2].strip().lower()
+    if reason in {"access violation", "stack overflow", "illegal instruction", "integer divide by zero",
+                  "segmentation fault", "aborted", "bus error", "floating point exception"}:
+        return f"{kind}: {reason}"
+    if re.fullmatch(r"code 0x[0-9a-f]{1,8}", reason):
+        return f"{kind}: {reason}"
+    return kind
+
+
 def _native_trace_payload(content: str) -> list[str]:
     lines = []
-    for raw_line in str(content or "").splitlines()[-MAX_NATIVE_TRACE_LINES:]:
+    for raw_line in _FATAL_HEADER.sub(_safe_fatal_header, content).splitlines()[-MAX_NATIVE_TRACE_LINES:]:
         line = _sanitize_text(raw_line, max_chars=1000).strip()
         if line:
             lines.append(line)
@@ -191,10 +206,20 @@ def _native_trace_payload(content: str) -> list[str]:
     return lines
 
 
-def _native_trace_event_type(content: str) -> str:
-    if "=== REMCARD_THREAD_DUMP" in str(content or ""):
-        return "ui_hang"
-    return "native_crash"
+def _capture_native_trace(content, path, *, role, session_id, subject=None):
+    fatal = _FATAL_HEADER.search(content)
+    event = "ui_hang" if not fatal and "=== REMCARD_THREAD_DUMP" in content else "native_crash"
+    details = _native_trace_details(content)
+    if subject is not None:
+        details["previous_session_unclean"] = True
+    if event == "native_crash":
+        # The file can include several dumps. mtime is not the time of the first fault.
+        try:
+            details["native_trace_last_write_at"] = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat()
+        except (OSError, ValueError, OverflowError):
+            pass
+    return capture_crash_event(event, role=role, session_id=session_id, subject=subject, details=details,
+                               exception_type=re.sub(r"[: ]+", "_", _safe_fatal_header(fatal)) if fatal else "")
 
 
 def _iso_timestamp(value: object) -> str:
@@ -300,7 +325,7 @@ def _allowed_details(details: dict[str, Any] | None) -> dict[str, Any]:
         value = source.get(key)
         if isinstance(value, str) and re.fullmatch(pattern, value):
             result[key] = value
-    for key in ("first_dump_at", "ui_resumed_at"):
+    for key in ("first_dump_at", "ui_resumed_at", "native_trace_last_write_at"):
         value = _iso_timestamp(source.get(key))
         if value:
             result[key] = value
@@ -608,15 +633,9 @@ def _process_stale_sessions() -> None:
             "started_at": marker.get("started_at") or "",
         }
         if native_content.strip():
-            report_path = capture_crash_event(
-                _native_trace_event_type(native_content),
-                role=str(marker.get("role") or "unknown"),
-                details={
-                    **_native_trace_details(native_content),
-                    "previous_session_unclean": True,
-                },
-                session_id=str(marker.get("session_id") or ""),
-                subject=subject,
+            report_path = _capture_native_trace(
+                native_content, native_path, role=str(marker.get("role") or "unknown"),
+                session_id=str(marker.get("session_id") or ""), subject=subject,
             )
         else:
             report_path = capture_crash_event(
@@ -871,12 +890,7 @@ def finalize_crash_session(exit_code: int | None = None, *, crash_recorded: bool
     report_path = None
     if native_content.strip():
         report_required = True
-        report_path = capture_crash_event(
-            _native_trace_event_type(native_content),
-            role=role,
-            details=_native_trace_details(native_content),
-            session_id=session_id,
-        )
+        report_path = _capture_native_trace(native_content, native_path, role=role, session_id=session_id)
     elif exit_code not in (None, 0) and not crash_recorded:
         report_required = True
         report_path = capture_crash_event(

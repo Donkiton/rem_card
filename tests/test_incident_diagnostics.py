@@ -258,6 +258,11 @@ def test_fast_lease_release_separates_marker_unlock_and_close(logs, tmp_path):
     lease.release()
     lease.release()
     event, = [r for r in logs() if r["metric"] == "session_release_ms"]
+    acquired, = [r for r in logs() if r["metric"] == "session_lease_acquired"]
+    assert event["lease_id"] == acquired["lease_id"] == lease.session_id
+    assert event["acquired_at_utc"] == acquired["acquired_at_utc"] == lease.acquired_at
+    assert event["lease_age_ms"] >= 0 and event["marker_status"] == "removed"
+    assert lease.lease_token not in repr((acquired, event))
     assert event["role"] == "doctor"
     assert event["outcome"] == "ok"
     for phase in ("session_marker_ms", "unlock_ms", "descriptor_close_ms"):

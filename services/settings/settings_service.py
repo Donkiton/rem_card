@@ -1090,8 +1090,16 @@ class SettingsService:
         return tuple(key for key, group in APP_SETTING_GROUPS.items() if cache and cache.snapshot(group))
 
     def _prime_app_setting_cache(self) -> None:
+        from rem_card.app.startup_check_worker import current_startup_check_runner
+
         excluded_keys = self._startup_app_setting_keys()
-        rows, change_id = _read_complete_app_settings(self.db, excluded_keys=excluded_keys)
+        run = getattr(current_startup_check_runner(), "read_settings", None) if self.use_startup_cache else None
+
+        def read():
+            # The worker opens and closes its own read-only connection.
+            return _read_complete_app_settings(self.db, excluded_keys=excluded_keys)
+
+        rows, change_id = run(read) if callable(run) else read()
         self._install_app_setting_cache(rows, change_id=change_id)
 
     def _install_app_setting_cache(

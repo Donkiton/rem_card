@@ -1357,3 +1357,45 @@ def test_write_validation_logging_preserves_failure(queued_lab, monkeypatch, rea
         recorded.error.assert_not_called()
         assert "validation_rejected" in str(recorded.info.call_args_list)
         assert "12345" not in str(recorded.info.call_args_list)
+
+
+def test_emergency_notice_receipt_survives_lost_ack_and_blocks_conflicting_number(client):
+    from functools import partial
+    from rem_card.services.remcard_facade import RemCardService
+
+    db, start, _ = client
+    writer = start()
+    with closing(sqlite3.connect(db.db_path)) as conn, conn:
+        conn.execute("INSERT INTO patients (id, full_name) VALUES (1, 'QA')")
+        conn.execute("""INSERT INTO admissions (id, patient_id, bed_number, history_number, admission_datetime,
+                     patient_gender, diagnosis_code, diagnosis_text, department_profile, revision)
+                     VALUES (12, 1, 1, 'QA', '2026-11-06 09:00', 'male', '', '', '', 1)""")
+    facade = writer.facade
+    facade._row_value = RemCardService._row_value
+    facade.run_write = lambda _, op: op(db.connection.cursor())
+    facade.get_day_period = lambda when: (when.replace(hour=8, minute=0), when)
+    facade.save_emergency_notice = partial(RemCardService.save_emergency_notice, facade)
+    submitted = datetime(2026, 11, 6, 9, 15)
+
+    def command(number, expected_number=""):
+        return clinical_write(facade, "save_emergency_notice", 12, number, expected_number=expected_number,
+                              expected_revision=1, submitted_at=submitted)
+
+    action = command("42")
+    invoke = writer.prepare(action, "emergency_notice_save:12")
+    assert action.is_journaled
+    db.lose_reply = True
+    with pytest.raises(AckLost) as lost:
+        invoke()
+    assert writer.failed(action.operation_id, lost.value) == "unknown"
+    db.lose_reply = False
+    assert start().recover() == []
+    with pytest.raises(DataConflictError):
+        writer.prepare(command("43"), "emergency_notice_save:12")()
+    with pytest.raises(DataConflictError):
+        writer.prepare(command("44", "42"), "emergency_notice_save:12")()
+    assert db.state()[1] == 1
+    with closing(sqlite3.connect(db.db_path)) as conn:
+        row = conn.execute("""SELECT emergency_notice_number, emergency_notice_entered_at, updated_at, revision
+                              FROM admissions WHERE id=12""").fetchone()
+        assert row == ("42", "2026-11-06T08:00:00", submitted.isoformat(), 2)

@@ -26,6 +26,11 @@ def record_exit_stage(stage, **fields):
         pass
 
 
+def record_session_end_request(_manager):
+    # Observational only. Qt retains control of session management and cancellation.
+    record_exit_stage("windows_session_end_requested")
+
+
 def record_quit_signal():
     record_exit_stage("about_to_quit")
 

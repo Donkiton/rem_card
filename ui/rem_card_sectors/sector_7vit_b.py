@@ -1,12 +1,18 @@
 from rem_card.ui.styles.theme_runtime import set_widget_style
 from html import escape
+from datetime import datetime
+from shiboken6 import isValid
+from rem_card.services.clinical_write import clinical_write
+from rem_card.services.write_dispatch import service_write_failure_state
+from rem_card.ui.shared.clinical_write_dialog import (
+    show_clinical_write_failure, show_detached_clinical_write_failure, submit_clinical_write,
+)
 
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton
 from PySide6.QtCore import Qt, QTimer, Signal
 from rem_card.app.logger import logger
 from rem_card.ui.shared.base_sector import BaseSectorWidget
 from rem_card.ui.shared.async_call import AsyncCallThread
-from rem_card.ui.shared.custom_message_box import CustomMessageBox
 from rem_card.ui.styles.context_menu_style import install_russian_line_edit_context_menu
 from rem_card.ui.styles.theme import COLOR_DANGER
 
@@ -22,10 +28,14 @@ class Sector7vit_b(BaseSectorWidget):
         self.shift_date = None
         self._forced_read_only = False
         self._loaded_number = ""
+        self._loaded_revision = None
         self._notice_generation = 0
         self._notice_worker = None
         self._notice_request = None
         self._notice_closed = False
+        self._notice_save = None
+        self._saved_timer = QTimer(self)
+        self._saved_timer.setSingleShot(True)
         self.label.hide() # Скрываем стандартный заголовок
         self.setFrameStyle(BaseSectorWidget.NoFrame)
         set_widget_style(self, "background: transparent;")
@@ -53,6 +63,7 @@ class Sector7vit_b(BaseSectorWidget):
         self.data_layout.setContentsMargins(8, 7, 8, 7)
         self.data_layout.setSpacing(6)
         self._init_notice_controls()
+        self._saved_timer.timeout.connect(self.status_label.clear)
         
         self.main_layout_v.addWidget(self.data_area, 1)
 
@@ -167,15 +178,14 @@ class Sector7vit_b(BaseSectorWidget):
     def _on_text_changed(self):
         if not self.editable:
             return
-        changed = self.notice_edit.text().strip() != self._loaded_number
-        self.save_btn.setEnabled(changed and not self._forced_read_only and bool(self.admission_id))
+        self._apply_enabled_state()
 
     def _apply_enabled_state(self):
-        can_edit = self.editable and not self._forced_read_only and bool(self.admission_id)
+        can_edit = self.editable and not self._forced_read_only and bool(self.admission_id) and self._notice_save is None
         if hasattr(self, "notice_edit"):
             self.notice_edit.setEnabled(can_edit)
         if hasattr(self, "save_btn"):
-            self.save_btn.setEnabled(can_edit and self.notice_edit.text().strip() != self._loaded_number)
+            self.save_btn.setEnabled(can_edit and self._loaded_revision is not None and self.has_unsaved_changes())
 
     def has_unsaved_changes(self) -> bool:
         return bool(self.editable and self.notice_edit.text().strip() != self._loaded_number)
@@ -195,6 +205,9 @@ class Sector7vit_b(BaseSectorWidget):
         self.shift_date = shift_date
         if context_changed:
             self._notice_generation += 1
+            self._notice_save = None
+            self._loaded_revision = None
+            self._saved_timer.stop()
             # A number belongs to the preceding admission until a fresh
             # snapshot or authoritative read arrives.  Never relabel it as
             # the new patient's number during that interval.
@@ -210,7 +223,13 @@ class Sector7vit_b(BaseSectorWidget):
             return self.refresh(force=True)
         return False
 
-    def set_notice_data(self, number: str = "", entered_at=None):
+    def set_notice_data(self, number: str = "", entered_at=None, *, revision=None):
+        # The card snapshot is display-only until the central read supplies a
+        # revision. A late replica snapshot cannot supersede a confirmed value.
+        if self._notice_save is not None or (revision is None and self._loaded_revision is not None):
+            return
+        self._loaded_revision = revision
+        self._saved_timer.stop()
         value = str(number or "").strip()
         title_text = self._format_notice_text(value)
         edit_text = self.notice_edit.text().strip() if self.editable else value
@@ -240,11 +259,13 @@ class Sector7vit_b(BaseSectorWidget):
             )
         return f"№ извещения: {value or '—'}"
 
-    def refresh(self, *, force: bool = False):
+    def refresh(self, *, force: bool = False, reconcile_draft=False):
+        if self._notice_save is not None or self._notice_closed:
+            return False
         if not self.remcard_service or not self.admission_id:
             self.set_notice_data("")
             return True
-        if self.has_unsaved_changes() and not force:
+        if self.has_unsaved_changes() and self._loaded_revision is not None and not force:
             self._apply_enabled_state()
             return False
         request = self._notice_request
@@ -258,6 +279,7 @@ class Sector7vit_b(BaseSectorWidget):
             return False
 
         request = {
+            "reconcile_draft": reconcile_draft,
             "generation": self._notice_generation,
             "service": self.remcard_service,
             "admission_id": self.admission_id,
@@ -302,11 +324,16 @@ class Sector7vit_b(BaseSectorWidget):
         request = getattr(worker, "_sector_7vit_b_request", None)
         if not self._notice_request_is_current(request, worker):
             return
+        data = data or {}
         if self.has_unsaved_changes():
+            if request["reconcile_draft"] or self._loaded_revision is None:
+                self._loaded_revision = data.get("revision")
+                self._loaded_number = str(data.get("number") or "").strip()
+                self.notice_value.setText(self._format_notice_text(self._loaded_number))
             self.status_label.setText("")
             self._apply_enabled_state()
             return
-        self.set_notice_data((data or {}).get("number", ""))
+        self.set_notice_data(data.get("number", ""), revision=data.get("revision"))
 
     def _on_notice_failed(self, exc):
         worker = self.sender()
@@ -326,6 +353,7 @@ class Sector7vit_b(BaseSectorWidget):
             self._notice_request = None
 
     def shutdown(self):
+        self._saved_timer.stop()
         self._notice_closed = True
         self._notice_generation += 1
         worker = self._notice_worker
@@ -342,25 +370,79 @@ class Sector7vit_b(BaseSectorWidget):
         super().closeEvent(event)
 
     def _save_notice(self):
-        if not self.editable or self._forced_read_only or not self.remcard_service or not self.admission_id:
+        if (self._notice_closed or self._notice_save is not None or not self.save_btn.isEnabled()
+                or not self.remcard_service or not self.admission_id or not self.has_unsaved_changes()):
             return
+        service, admission_id = self.remcard_service, self.admission_id
         number = self.notice_edit.text().strip()
-        self.save_btn.setEnabled(False)
+        command = clinical_write(
+            service, "save_emergency_notice", admission_id, number,
+            shift_date=self.shift_date, submitted_at=datetime.now(), expected_number=self._loaded_number,
+            expected_revision=self._loaded_revision,
+        )
+        self._notice_generation += 1  # Ignore any read issued before this write.
+        self._saved_timer.stop()
+        self._notice_save = command
+        self._apply_enabled_state()
         self.status_label.setText("Сохранение...")
-        try:
-            result = self.remcard_service.save_emergency_notice(
-                self.admission_id,
-                number,
-                self.shift_date,
-            )
-        except Exception as exc:
-            logger.error("Не удалось сохранить номер экстренного извещения: %s", exc, exc_info=True)
-            self.status_label.setText("Ошибка сохранения")
-            self._apply_enabled_state()
-            CustomMessageBox.warning(self, "Ошибка", f"Не удалось сохранить номер извещения:\n{exc}")
-            return
 
-        self.set_notice_data(result.get("number", number))
-        self.status_label.setText("Сохранено")
-        QTimer.singleShot(2500, lambda: self.status_label.setText(""))
-        self.notice_saved.emit(dict(result or {}))
+        def current():
+            return isValid(self) and not self._notice_closed and self._notice_save is command
+
+        def success(result):
+            if not current():
+                # A reopened before the first A committed. Re-read its current
+                # central state without applying an old callback to the new UI.
+                if (isValid(self) and not self._notice_closed and self._notice_save is None
+                        and self.remcard_service is service and self.admission_id == admission_id
+                        and not self.has_unsaved_changes()):
+                    self._notice_generation += 1
+                    self.refresh(force=True)
+                return
+            self._notice_save = None
+            saved = dict(result or {})
+            saved.setdefault("number", number)
+            self._loaded_revision = None
+            self.set_notice_data(saved["number"], revision=saved.get("revision"))
+            if self._loaded_revision is None:
+                self.refresh(force=True)
+            self.status_label.setText("Сохранено")
+            self._saved_timer.start(2500)
+            self.notice_saved.emit(saved)
+
+        def failure(error):
+            if not isValid(self) or self._notice_closed:
+                return
+            message = "Не удалось сохранить номер экстренного извещения."
+            if not current():
+                show_detached_clinical_write_failure(self, error, message=message, admission_id=admission_id)
+                return
+            self.status_label.setText("Ошибка сохранения")
+            retry = getattr(error, "retry_clinical_write", None)
+            retrying = False
+
+            def repeat():
+                nonlocal retrying
+                if current():
+                    retrying = True
+                    self.status_label.setText("Сохранение...")
+                    retry()
+
+            def reload_notice():
+                if current():
+                    self._notice_save = None
+                    self._loaded_revision = None
+                    self._apply_enabled_state()
+                    self.refresh(force=True, reconcile_draft=True)
+
+            show_clinical_write_failure(
+                self, error, message=message, refresh=reload_notice, retry=repeat if retry else None,
+            )
+            if current() and not retrying:
+                if service_write_failure_state(error) == "unknown":
+                    self.status_label.setText("Результат не подтверждён. Проверьте при повторном входе.")
+                    return
+                self._notice_save = None
+                self._apply_enabled_state()
+
+        submit_clinical_write(service, f"emergency_notice_save:{admission_id}", command, success, failure)

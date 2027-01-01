@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 import json
 import re
@@ -61,8 +62,18 @@ class OperBlockLocalRaoHandoffService:
         return _table_exists_in_db(self.db, self._TABLE)
 
     def list_pending(self, *, include_snoozed: bool = False) -> list[dict[str, Any]]:
-        if not self.available():
+        # This is an advisory notification. During a write, leave invitations
+        # untouched for the next refresh instead of opening a competing reader.
+        busy = getattr(self.db, "local_writer_pending", None)
+        if callable(busy) and busy():
             return []
+        scope = getattr(self.db, "central_read_cancel_scope", None)
+        with scope(None, defer_to_writer=True) if callable(scope) else nullcontext():
+            if not self.available() or (callable(busy) and busy()):
+                return []
+            return self._pending_rows(include_snoozed)
+
+    def _pending_rows(self, include_snoozed):
         where = "status = 'pending'"
         params: tuple[Any, ...] = ()
         if not include_snoozed:

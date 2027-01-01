@@ -1568,7 +1568,7 @@ class RemCardService(QObject):
 
     def get_emergency_notice(self, admission_id: int, *, force_central: bool = False) -> Dict[str, Any]:
         query = """
-            SELECT emergency_notice_number, emergency_notice_entered_at
+            SELECT emergency_notice_number, emergency_notice_entered_at, COALESCE(revision, 0) AS revision
             FROM admissions
             WHERE id = ?
         """
@@ -1589,6 +1589,7 @@ class RemCardService(QObject):
         return {
             "number": str(self._row_value(row, "emergency_notice_number", 0) or "").strip(),
             "entered_at": self._row_value(row, "emergency_notice_entered_at", 1),
+            "revision": self._row_value(row, "revision", 2),
         }
 
     def save_emergency_notice(
@@ -1596,17 +1597,23 @@ class RemCardService(QObject):
         admission_id: int,
         number: str,
         shift_date: Optional[datetime] = None,
+        *,
+        expected_number: str,
+        expected_revision: int,
+        submitted_at: datetime,
     ) -> Dict[str, Any]:
+        from rem_card.services.concurrency import DataConflictError
+
         admission_id = int(admission_id)
         normalized = str(number or "").strip()
-        shift_start, _shift_end = self.get_day_period(shift_date or datetime.now())
+        shift_start, _shift_end = self.get_day_period(shift_date or submitted_at)
         default_entered_at = shift_start.replace(microsecond=0).isoformat()
-        now_text = datetime.now().replace(microsecond=0).isoformat()
+        now_text = submitted_at.replace(microsecond=0).isoformat()
 
         def operation(cursor):
             cursor.execute(
                 """
-                SELECT emergency_notice_number, emergency_notice_entered_at
+                SELECT emergency_notice_number, emergency_notice_entered_at, COALESCE(revision, 0) AS revision
                 FROM admissions
                 WHERE id = ?
                 """,
@@ -1617,6 +1624,8 @@ class RemCardService(QObject):
                 raise ValueError("Госпитализация пациента не найдена.")
 
             old_number = str(self._row_value(row, "emergency_notice_number", 0) or "").strip()
+            if old_number != expected_number or self._row_value(row, "revision", 2) != expected_revision:
+                raise DataConflictError("Данные госпитализации уже изменены.")
             old_entered_at = self._row_value(row, "emergency_notice_entered_at", 1)
 
             if normalized:
@@ -1628,7 +1637,7 @@ class RemCardService(QObject):
 
             stored_number = normalized or None
             if old_number == normalized and (old_entered_at or None) == (entered_at or None):
-                return {"number": normalized, "entered_at": entered_at}
+                return {"number": normalized, "entered_at": entered_at, "revision": expected_revision}
 
             cursor.execute(
                 """
@@ -1641,7 +1650,7 @@ class RemCardService(QObject):
                 """,
                 (stored_number, entered_at, now_text, admission_id),
             )
-            return {"number": normalized, "entered_at": entered_at}
+            return {"number": normalized, "entered_at": entered_at, "revision": expected_revision + 1}
 
         result = self.run_write(f"emergency_notice_save:{admission_id}", operation)
         return dict(result or {"number": normalized, "entered_at": None})

@@ -238,3 +238,46 @@ def test_valid_sqlite_with_damaged_catalog_payload_refetches_only_that_group(set
     assert SettingsService(db).list_diet_templates() == []
     assert restored.refresh()
     assert restored.snapshot("diet_templates") == cache.snapshot("diet_templates")
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_role_settings_read_keeps_qt_responsive_and_publishes_only_after_success(settings_source, monkeypatch, cancelled):
+    import threading
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+    from rem_card.app.startup_check_worker import StartupCheckAborted, startup_check_runner
+    from rem_card.ui.shared.startup_check import role_startup_check_runner
+
+    app = QApplication.instance() or QApplication([])
+    _, db, service = settings_source
+    service.invalidate_cache()
+    gui = threading.get_ident()
+    cancel, ticked = threading.Event(), threading.Event()
+    reads = []
+    original = db.read_connection
+
+    @contextmanager
+    def read():
+        reads.append(threading.get_ident())
+        assert ticked.wait(2)
+        with original() as conn:
+            yield conn
+
+    def tick():
+        assert threading.get_ident() == gui
+        if cancelled:
+            cancel.set()
+        ticked.set()
+
+    monkeypatch.setattr(db, "read_connection", read)
+    QTimer.singleShot(0, app, tick)
+    with startup_check_runner(role_startup_check_runner(cancel, lambda *_: None)):
+        if cancelled:
+            with pytest.raises(StartupCheckAborted):
+                service._prime_app_setting_cache()
+            assert not service._app_setting_cache_complete
+        else:
+            service._prime_app_setting_cache()
+            assert service.get_app_setting("shared", "display_settings") == {"compact": True}
+            assert service.get_app_setting("institution", "identity", default={}) == {}
+    assert len(reads) == 1 and reads[0] != gui

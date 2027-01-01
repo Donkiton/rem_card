@@ -42,6 +42,8 @@ def _run_responsive_startup_work(operation, *, update_progress=None):
             outcome.append((False, exc))
         finally:
             finished.set()
+            if update_progress is None:
+                QTimer.singleShot(0, loop, loop.quit)
 
     context = copy_context()
     thread = threading.Thread(target=lambda: context.run(run), name="RemCardStartupWorker", daemon=True)
@@ -170,6 +172,15 @@ def role_startup_check_runner(cancel, preparing):
         check_cancelled()
         return result
 
+    def read_settings(operation):
+        if threading.get_ident() != gui_thread:
+            return operation()
+        check_cancelled()
+        result = _run_responsive_startup_work(operation)
+        check_cancelled()
+        return result
+
+    check.read_settings = read_settings
     check.check_cancelled = check_cancelled
     check.wait_for_migration = wait_for_migration
     check.recover_rollback_journal = recover_rollback_journal
