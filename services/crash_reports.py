@@ -206,9 +206,16 @@ def _native_trace_payload(content: str) -> list[str]:
     return lines
 
 
+def _native_trace_event_type(content: str) -> str:
+    # A fatal exception can follow a watchdog dump in the same session file.
+    if "=== REMCARD_THREAD_DUMP" in content and not _FATAL_HEADER.search(content):
+        return "ui_hang"
+    return "native_crash"
+
+
 def _capture_native_trace(content, path, *, role, session_id, subject=None):
-    fatal = _FATAL_HEADER.search(content)
-    event = "ui_hang" if not fatal and "=== REMCARD_THREAD_DUMP" in content else "native_crash"
+    event = _native_trace_event_type(content)
+    fatal = _FATAL_HEADER.search(content) if event == "native_crash" else None
     details = _native_trace_details(content)
     if subject is not None:
         details["previous_session_unclean"] = True
