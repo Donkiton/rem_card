@@ -1,0 +1,15 @@
+# Только Python-код приложения и тесты. Остальные каталоги закрыты по умолчанию.
+/*
+!/app/
+!/services/
+!/ui/
+!/data/
+!/rem_card/
+!/tests/
+!/*.py
+/data/*
+!/data/dao/
+!/data/dto/
+!/data/settings/
+*.*
+!*.py

@@ -39,3 +39,6 @@ Rao_jornal/
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+
+# Локальная карта кода Graphify
+/graphify-out/
